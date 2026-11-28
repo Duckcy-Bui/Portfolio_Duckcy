@@ -15,6 +15,13 @@ bui_hai_duc_cv.tex
 !tests/
 !tests/**
 
+# Astro outputs and reproducible QA artifacts
+dist/
+.astro/
+artifacts/
+playwright-report/
+test-results/
+
 # Sao luu GitHub 28/11/2026: chi ma nguon va tai lieu
 build/
 dist/

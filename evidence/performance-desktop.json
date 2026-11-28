@@ -40,7 +40,7 @@
       "notes": "The collector discards this nominal projection, recomputes effectiveProfileScore from its measured slowdown, and fails before FPS sampling unless the measured profile is no stronger than the reference. V8 old-space is capped below 8 GB.",
       "observedCpuSlowdown": 2.8071065994704827
     },
-    "commit": "3cf03702d7d95363f5d7381da986f5a66863085a",
+    "commit": "ab820b3065ce02e2dd769963d17e9ed6020a7af1",
     "sourceDigest": "e16dbd2cdc7cbfecec21c5d619a58bb7bded72efa68461eea30d0f14b9fda6e6",
     "sourceScope": "fc-source-v1",
     "browserVersion": "Google Chrome for Testing 149.0.7827.55",
