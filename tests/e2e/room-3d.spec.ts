@@ -98,6 +98,8 @@ test('picks all 17 objects with reduced motion and returns to overview on Escape
 });
 
 test('keeps a pickable placeholder after a GLB 404 while another model loads', async ({ page }) => {
+  // Các GLB thật của phòng (src/room/models) không được thay placeholder trong ca này.
+  await page.route('**/_astro/*.glb', (route) => route.abort());
   await page.route('**/room-task6-missing.glb', (route) => route.fulfill({ status: 404, body: 'Not found' }));
   await page.route('**/room-task6-fixture.glb', (route) => route.fulfill({
     contentType: 'model/gltf-binary', body: roomGlb(),
