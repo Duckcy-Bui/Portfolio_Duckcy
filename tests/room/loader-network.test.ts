@@ -322,7 +322,7 @@ it('loads glTF JSON with a self-contained data buffer', async () => {
   expect(loaded).toHaveBeenCalledTimes(1);
 });
 
-it('weights streamed lengths, counts unknown sizes on completion, and isolates a body stream error', async () => {
+it.each(['known', 'unknown'] as const)('uses indeterminate progress across a stream error when %s finishes first', async (first) => {
   const bytes = Uint8Array.from(roomGlb());
   function response(knownLength: boolean) {
     let body!: ReadableStreamDefaultController<Uint8Array>;
@@ -333,31 +333,51 @@ it('weights streamed lengths, counts unknown sizes on completion, and isolates a
   const known = response(true);
   const broken = response(true);
   const unknown = response(false);
-  const replies = new Map([['/known.glb', known.response], ['/broken.glb', broken.response], ['/unknown.glb', unknown.response]]);
-  const fetch = vi.fn<typeof globalThis.fetch>(async (url) => replies.get(String(url))!);
-  const onProgress = vi.fn<(n: number) => void>();
+  const replies = { '/known.glb': known.response, '/broken.glb': broken.response, '/unknown.glb': unknown.response };
+  const fetch = vi.fn<typeof globalThis.fetch>(async (url) => replies[String(url) as keyof typeof replies]);
+  const onProgress = vi.fn<(n: number | null) => void>();
   const onModel = vi.fn((_id: string, root: Group) => disposeObject(root));
   const done = loadModels(['duck', 'arcade', 'cv'], {
     duck: '/known.glb', arcade: '/broken.glb', cv: '/unknown.glb',
   }, { fetch, onProgress, onModel });
-  known.body.enqueue(bytes.subarray(0, bytes.length / 2));
-  await vi.waitFor(() => expect(onProgress).toHaveBeenLastCalledWith(0.5));
+  const streams = { known, unknown };
+  const other = streams[first === 'known' ? 'unknown' : 'known'];
+  streams[first].body.enqueue(bytes);
+  streams[first].body.close();
+  other.body.enqueue(bytes.subarray(0, bytes.length / 2));
   broken.body.enqueue(bytes.subarray(0, bytes.length / 4));
-  unknown.body.enqueue(bytes);
-  await new Promise((resolve) => setTimeout(resolve, 0));
-  expect(onProgress).toHaveBeenLastCalledWith(0.5);
+  await vi.waitFor(() => expect(onModel).toHaveBeenCalledTimes(1));
+  if (first === 'known') expect.soft(onProgress).toHaveBeenLastCalledWith(null);
+  else expect.soft(onProgress.mock.lastCall![0]).toBeCloseTo((1 + 0.5 + 0.25) / 3);
   broken.body.error(new Error('Stream interrupted'));
-  unknown.body.close();
-  await vi.waitFor(() => expect(onModel.mock.calls.map(([id]) => id)).toEqual(['cv']));
-  expect(onProgress.mock.lastCall![0]).toBeCloseTo((0.5 + 0.25 + 1) / 3);
-  known.body.enqueue(bytes.subarray(bytes.length / 2));
-  known.body.close();
-
+  other.body.enqueue(bytes.subarray(bytes.length / 2));
+  other.body.close();
   expect(await done).toEqual({ loaded: ['duck', 'cv'], failed: [{ id: 'arcade', reason: 'load-error' }] });
   const fractions = onProgress.mock.calls.map(([value]) => value);
-  expect(fractions).toEqual([...fractions].sort((a, b) => a - b));
+  expect(fractions[0]).toBeNull();
   expect(fractions.at(-1)).toBe(1);
-  expect(fractions.filter((value) => value === 1)).toHaveLength(1);
+  expect(fractions.slice(0, -1).every((value) => value === null || value < 0.99)).toBe(true);
+});
+
+it('aborts an oversized stream that never ends and does not parse it', async () => {
+  let aborted = false;
+  const parse = parseStub();
+  const cancel = vi.fn();
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) { controller.enqueue(new Uint8Array(3_000_001)); },
+    cancel,
+  });
+  const fetch = vi.fn<typeof globalThis.fetch>(async (_url, options) => {
+    options!.signal!.addEventListener('abort', () => { aborted = true; });
+    return new Response(stream);
+  });
+  const result = await loadModels(['duck'], { duck: '/oversized.glb' }, {
+    fetch, parse, onModel: vi.fn(), onProgress: vi.fn(), timeoutMs: 120,
+  });
+  expect(result).toEqual({ loaded: [], failed: [{ id: 'duck', reason: 'too-large' }] });
+  expect(aborted).toBe(true);
+  expect(cancel).toHaveBeenCalledOnce();
+  expect(parse).not.toHaveBeenCalled();
 });
 
 it('rejects a GLB with a second JSON chunk before the parser can read it', async () => {

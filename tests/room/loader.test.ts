@@ -183,7 +183,7 @@ describe('loadModels', () => {
       expect(request.signal.aborted).toBe(true);
       expect(parse).not.toHaveBeenCalled();
       expect(onModel).not.toHaveBeenCalled();
-      expect(onProgress.mock.calls).toEqual([[0], [1]]);
+      expect(onProgress.mock.calls).toEqual([[null], [1]]);
     } finally {
       parse.mockRestore();
     }

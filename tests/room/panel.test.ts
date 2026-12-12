@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { initSite, setTheme } from '../../src/scripts/site';
 import { bindRoomUi } from '../../src/room/a11y';
@@ -63,6 +64,24 @@ function escape(target: EventTarget, prevented = false) {
 }
 
 describe('room panel', () => {
+  it('passes object names and language to the native list links and describes the hidden canvas', () => {
+    const source = readFileSync('src/pages/room.astro', 'utf8');
+    expect(source).toContain('aria-describedby="room-scene-description"');
+    expect(source).toMatch(/id="room-scene-description">[^<]+/);
+    expect(source).toContain('aria-label={roomTwoDName(content[id].twoDLabel, label)}');
+    expect(source).toContain('lang="vi">{content[id].twoDLabel}');
+  });
+
+  it('downloads the CV and keeps the separately labelled 2D route', () => {
+    const { panel } = panelFixture();
+    panel.open('cv');
+    const [download, twoD] = [...element('room-panel-links').querySelectorAll('a')];
+    expect(download.hasAttribute('download')).toBe(true);
+    expect(twoD.hasAttribute('download')).toBe(false);
+    expect(twoD.getAttribute('lang')).toBe('vi');
+    expect(twoD.getAttribute('aria-label')).toBe('Xem bản 2D · Download CV');
+  });
+
   it.each(ROOM_OBJECTS)('shows the allow-listed content and 2D link for $id', ({ id }) => {
     const { panel } = panelFixture();
     const data = content[id];

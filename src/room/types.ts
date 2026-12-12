@@ -8,6 +8,7 @@ export interface PanelLink {
   label: string;
   href: string;
   external?: boolean;
+  download?: boolean;
 }
 
 export interface PanelContent {

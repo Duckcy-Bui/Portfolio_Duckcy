@@ -158,6 +158,66 @@ describe('mountRoom', () => {
     localStorage.removeItem(introKey);
   });
 
+  it.each(['orbit', 'pan'] as const)('resets a closed-panel camera after %s on Escape', async (gesture) => {
+    const rig = vi.spyOn(roomCamera, 'createCameraRig');
+    history.replaceState(null, '', '/room/?room-test');
+    document.documentElement.dataset.motionPreference = 'paused';
+    cleanups.push((await mountRoom(root, {})).dispose);
+    const overview = window.__room!.cameraPose();
+    const { controls } = rig.mock.results[0].value!;
+    if (gesture === 'orbit') controls.object.position.x = 1;
+    else controls.target.set(1.2, 0.5, 0.3);
+    controls.update();
+    const changed = window.__room!.cameraPose();
+    expect(changed).not.toEqual(overview);
+    const input = document.createElement('input');
+    document.body.append(input);
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    expect(window.__room!.cameraPose()).toEqual(changed);
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', cancelable: true }));
+    expect(window.__room!.cameraPose()).toEqual(overview);
+  });
+
+  it('updates DPR on resolution change without resize and removes the listener', async () => {
+    const ratio = vi.spyOn(window, 'devicePixelRatio', 'get').mockReturnValue(1);
+    const queries: EventTarget[] = [];
+    vi.spyOn(window, 'matchMedia').mockImplementation((query) => {
+      const target = Object.assign(new EventTarget(), { matches: false, media: query }) as MediaQueryList;
+      if (query.startsWith('(resolution:')) queries.push(target);
+      return target;
+    });
+    const app = await mountRoom(root, {});
+    cleanups.push(app.dispose);
+    ratio.mockReturnValue(1.25);
+    queries[0]?.dispatchEvent(new Event('change'));
+    expect(renderer.setPixelRatio).toHaveBeenLastCalledWith(1.25);
+    app.dispose();
+    ratio.mockReturnValue(1.4);
+    queries.at(-1)?.dispatchEvent(new Event('change'));
+    expect(renderer.setPixelRatio).toHaveBeenLastCalledWith(1.25);
+  });
+
+  it('exposes indeterminate loading as busy without a numeric value', async () => {
+    root.insertAdjacentHTML('afterbegin', '<div id="room-loading"><progress hidden aria-label="Loading"></progress></div>');
+    const response = Promise.withResolvers<Response>();
+    vi.stubGlobal('fetch', vi.fn(() => response.promise));
+    history.replaceState(null, '', '/room/?room-test');
+    cleanups.push((await mountRoom(root, {})).dispose);
+    const pending = window.__room!.loadModels({ duck: '/duck.glb' });
+    const bar = root.querySelector('progress')!;
+    try {
+      await vi.waitFor(() => expect(bar.getAttribute('aria-busy')).toBe('true'));
+      expect(bar.hasAttribute('value')).toBe(false);
+      expect(bar.hidden).toBe(false);
+    } finally {
+      response.resolve(new Response(null, { status: 404 }));
+      await pending;
+    }
+    expect(bar.getAttribute('aria-busy')).toBe('false');
+    expect(bar.value).toBe(1);
+    expect(bar.hidden).toBe(true);
+  });
+
   it('uses the low-end profile, renders the first frame and reads the theme from html', async () => {
     cleanups.push((await mountRoom(root, {})).dispose);
     expect(renderer.construct).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ antialias: false, canvas }));

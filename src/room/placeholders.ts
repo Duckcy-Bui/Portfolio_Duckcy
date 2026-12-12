@@ -4,8 +4,6 @@ import {
 } from 'three';
 import type { RoomObjectDef } from './types';
 
-export const WINDOW_PANE_NAME = 'room-window-pane';
-
 export function makePlaceholder(def: RoomObjectDef): Group {
   const [width, height, depth] = def.size;
   const group = new Group();
@@ -25,15 +23,13 @@ export function makePlaceholder(def: RoomObjectDef): Group {
   };
 
   if (def.id === 'theme-lamp') {
-    const opening = new MeshStandardMaterial({ color, emissive: color, emissiveIntensity: 0.65 });
     add(new BoxGeometry(width, height * 0.14, depth), height * 0.07);
     add(new BoxGeometry(width * 0.17, height * 0.39, depth * 0.17), height * 0.32);
     for (const side of [-1, 1]) {
       add(new BoxGeometry(width, height * 0.05, depth * 0.18), height * (0.74 + side * 0.235));
       add(new BoxGeometry(width * 0.09, height * 0.42, depth * 0.18), height * 0.74, side * width * 0.455);
     }
-    const pane = add(new BoxGeometry(width * 0.82, height * 0.42, depth * 0.09), height * 0.74, 0, 0, opening);
-    pane.name = WINDOW_PANE_NAME;
+    add(new BoxGeometry(width * 0.82, height * 0.42, depth * 0.09), height * 0.74);
     return group;
   }
 

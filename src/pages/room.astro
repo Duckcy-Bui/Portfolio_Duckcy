@@ -2,6 +2,7 @@
 import GameLaunch from '../components/GameLaunch.astro';
 import SiteLayout from '../layouts/SiteLayout.astro';
 import { buildRoomContent } from '../room/content';
+import { roomTwoDName } from '../room/list-copy';
 import { ROOM_OBJECTS } from '../room/registry';
 import { serializeRoomData } from '../room/serialize';
 import '../styles/room.css';
@@ -23,11 +24,12 @@ const roomJson = serializeRoomData(content);
     </div>
 
     <noscript><p>Use the links below to explore the 2D portfolio pages.</p></noscript>
-    <ul id="room-list" role="list">
+    <p id="room-scene-description">Explore a room with Duckcy, a bookcase, projects, an arcade cabinet and a theme lamp. Use the object list to explore the same items with a keyboard or screen reader.</p>
+    <ul id="room-list" role="list" aria-describedby="room-scene-description">
       {ROOM_OBJECTS.map(({ id, label }) => (
         <li>
           <button type="button" data-room-id={id} aria-controls="room-panel" aria-expanded="false" disabled>{label}</button>
-          <a href={content[id].twoDHref}>{content[id].twoDLabel}</a>
+          <a href={content[id].twoDHref} aria-label={roomTwoDName(content[id].twoDLabel, label)} lang="vi">{content[id].twoDLabel}</a>
         </li>
       ))}
     </ul>

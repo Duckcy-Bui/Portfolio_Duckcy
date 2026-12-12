@@ -1,4 +1,5 @@
 import { isThemeReady, setTheme } from '../scripts/site';
+import { roomTwoDName } from './list-copy';
 import { getObject } from './registry';
 import type { PanelContent, PanelLink, ThemeKey } from './types';
 
@@ -32,12 +33,20 @@ function renderBody(body: HTMLElement, panel: PanelContent): void {
   body.append(tags);
 }
 
-function renderLinks(links: HTMLElement, panel: PanelContent): void {
+function renderLinks(links: HTMLElement, panel: PanelContent, objectLabel: string): void {
   const panelLinks: PanelLink[] = [...panel.links, { label: panel.twoDLabel, href: panel.twoDHref }];
-  links.replaceChildren(...panelLinks.map(({ label, href, external }) => {
+  links.replaceChildren(...panelLinks.map(({ label, href, external, download }, index) => {
     const link = links.ownerDocument.createElement('a');
     link.href = href;
     link.textContent = label;
+    if (index === panel.links.length) {
+      link.lang = 'vi';
+      link.setAttribute('aria-label', roomTwoDName(label, objectLabel));
+    }
+    if (download && !external) {
+      const url = new URL(link.href);
+      if (url.origin === links.ownerDocument.location?.origin && /\.pdf$/i.test(url.pathname)) link.download = '';
+    }
     if (external) {
       link.target = '_blank';
       link.rel = 'noopener';
@@ -140,7 +149,7 @@ export function createPanel(root: HTMLElement, content: Record<string, PanelCont
       setExpanded(true);
       title.textContent = data.title;
       renderBody(body, data);
-      renderLinks(links, data);
+      renderLinks(links, data, getObject(id)?.label ?? data.title);
       gameSlot.hidden = kind !== 'game';
       if (actions && kind === 'duck') makeAction('Chat', () => doc.getElementById('chatbot-fab')?.click());
       if (actions && kind === 'theme') {
@@ -149,6 +158,7 @@ export function createPanel(root: HTMLElement, content: Record<string, PanelCont
             if (isThemeReady(doc)) setTheme(key);
             else syncTheme();
           });
+          button.lang = 'vi';
           button.dataset.roomTheme = key;
           return button;
         });

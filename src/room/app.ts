@@ -21,6 +21,7 @@ interface RoomTestHook {
   frames(): number;
   loadModels(urls: Record<string, string>): Promise<LoadReport>;
   modelState(): Record<string, 'glb' | 'placeholder'>;
+  windowPaneColor(): string;
   duckStatus(): { state: DuckState; elapsed: number; clip: { name: string; duration: number; time: number } | null } | null;
 }
 
@@ -204,7 +205,11 @@ export async function mountRoom(
     cleanups.push(clearHighlight);
 
     const progress = root.querySelector<HTMLProgressElement>('#room-loading progress');
-    cleanups.push(() => { if (progress) progress.hidden = true; });
+    cleanups.push(() => {
+      if (!progress) return;
+      progress.hidden = true;
+      progress.setAttribute('aria-busy', 'false');
+    });
     const pickingRoots = [...parts.objects.values(), ...parts.occluders];
     const hitTest = createRoomHitTest(camera, pickingRoots);
     const modelIds = ROOM_OBJECTS.map(({ id }) => id);
@@ -218,7 +223,9 @@ export async function mountRoom(
           onProgress(fraction) {
             if (!progress || disposed) return;
             progress.max = 1;
-            progress.value = fraction;
+            if (fraction === null) progress.removeAttribute('value');
+            else progress.value = fraction;
+            progress.setAttribute('aria-busy', String(fraction !== 1));
             progress.hidden = fraction === 1;
             requestFrame();
           },
@@ -226,7 +233,7 @@ export async function mountRoom(
             const def = getObject(id)!;
             if (highlighted === id) clearHighlight();
             try {
-              replaceRoomModel(parts, def, model, currentTheme());
+              replaceRoomModel(parts, def, model);
               if (id === duckId && duckGroup) {
                 const initial = duck?.snapshot();
                 const frozen = reduced ? { position: duckGroup.position.clone(), rotation: duckGroup.quaternion.clone() } : undefined;
@@ -284,11 +291,28 @@ export async function mountRoom(
       onMiss: () => { if (ui.isOpen()) ui.close(); else flyTo(null); },
     }).dispose);
 
+    let pixelRatio = 0;
+    let observedDpr: number | undefined;
+    let resolution: MediaQueryList | undefined;
+    const onResolution = () => { syncDpr(); requestFrame(); };
+    const syncDpr = () => {
+      const dpr = win.devicePixelRatio || 1;
+      const next = Math.min(dpr, quality.pixelRatioMax);
+      if (next !== pixelRatio) {
+        pixelRatio = next;
+        render.setPixelRatio(next);
+      }
+      if (dpr === observedDpr) return;
+      observedDpr = dpr;
+      resolution?.removeEventListener?.('change', onResolution);
+      resolution = win.matchMedia?.(`(resolution: ${dpr}dppx)`);
+      resolution?.addEventListener?.('change', onResolution);
+    };
+    cleanups.push(() => resolution?.removeEventListener?.('change', onResolution));
     const resize = () => {
       const width = Math.max(1, stage.clientWidth);
       const height = Math.max(1, stage.clientHeight);
-      const pixelRatio = Math.min(win.devicePixelRatio || 1, quality.pixelRatioMax);
-      render.setPixelRatio(pixelRatio);
+      syncDpr();
       render.setSize(width, height, false);
       camera.aspect = width / height;
       camera.zoom = Math.min(1, camera.aspect);
@@ -324,7 +348,8 @@ export async function mountRoom(
     }, true);
     listen(canvas, 'wheel', () => stopIntro(false), true);
     listen(doc, 'keydown', (event) => {
-      if (!intro || (event as KeyboardEvent).key !== 'Escape' || event.defaultPrevented) return;
+      if ((event as KeyboardEvent).key !== 'Escape' || event.defaultPrevented || paused()) return;
+      if (!intro && (!frames || ui.isOpen())) return;
       if (event.target instanceof win.Element && event.target.closest('input, textarea, select, [contenteditable]')) return;
       // Menu có thể xử lý Escape sau listener này, nên kiểm cả trạng thái mở.
       if (doc.body.classList.contains('nav-open') || doc.querySelector(
@@ -332,11 +357,14 @@ export async function mountRoom(
       )) return;
       const dialogs = doc.querySelectorAll('dialog[open], [role="dialog"]:not(dialog)');
       if ([...dialogs].some((dialog) => !dialog.closest('[hidden], [aria-hidden="true"], [inert]'))) return;
-      stopIntro();
+      event.preventDefault();
+      if (intro) stopIntro();
+      else flyTo(null);
     });
 
     let sinceChatCheck = 0;
     const draw = (now = win.performance.now()) => {
+      syncDpr();
       const dt = Math.max(0, now - (lastFrameTime ?? now));
       lastFrameTime = now;
       if (introPending) {
@@ -409,6 +437,7 @@ export async function mountRoom(
         frames: () => frames,
         loadModels: loadRoomModels,
         modelState: () => Object.fromEntries(modelIds.map((id) => [id, loadedModels.has(id) ? 'glb' : 'placeholder'])),
+        windowPaneColor: () => parts.pane.material.color.getHexString(),
         duckStatus: () => duck ? { ...duck.snapshot(), clip: duck.playback() } : null,
       };
       win.__room = hook;

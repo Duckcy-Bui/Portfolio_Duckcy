@@ -1,11 +1,9 @@
-import { Group, Mesh, MeshStandardMaterial } from 'three';
-import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
-import { describe, expect, it, vi } from 'vitest';
-import { WINDOW_PANE_NAME } from '../../src/room/placeholders';
+import { readFileSync } from 'node:fs';
+import { BoxGeometry, Color, Group, Mesh, MeshStandardMaterial } from 'three';
+import { describe, expect, it } from 'vitest';
 import { getObject } from '../../src/room/registry';
-import { applyThemeScene, createScene, disposeScene, replaceRoomModel } from '../../src/room/scene';
+import { applyThemeScene, createScene, disposeScene, replaceRoomModel, WINDOW_PANE_NAME } from '../../src/room/scene';
 import { themeScene } from '../../src/room/theme-scene';
-import { roomGlb } from '../e2e/fixtures/room-glb';
 
 const palette = [
   ['dark', '#05070f', '#f7d154'],
@@ -46,55 +44,29 @@ describe('themeScene', () => {
     }
   });
 
-  it.each(['one primitive', 'two primitives', 'nested group', 'material array'])('themes every material in a replacement pane with %s', async (shape) => {
-    const color = [0.2, 0.3, 0.4, 1];
-    const primitive = { attributes: { POSITION: 0 }, indices: 1 };
-    const twoPrimitives = shape === 'two primitives' || shape === 'nested group';
-    const glb = roomGlb({
-      nodes: [{ name: WINDOW_PANE_NAME, mesh: 0 }],
-      materials: [{ pbrMetallicRoughness: { baseColorFactor: color } }, {}],
-      meshes: [{ primitives: twoPrimitives ? [{ ...primitive, material: 0 }, { ...primitive, material: 1 }] : [{ ...primitive, material: 0 }] }],
-    });
-    const { scene: model } = await new GLTFLoader().parseAsync(Uint8Array.from(glb).buffer, '');
-    const pane = model.getObjectByName(WINDOW_PANE_NAME)!;
-    if (twoPrimitives) expect(pane).toBeInstanceOf(Group);
-    if (shape === 'nested group') pane.add(new Group().add(pane.children[0]));
-    if (shape === 'material array') {
-      const mesh = pane as Mesh;
-      mesh.material = [mesh.material as MeshStandardMaterial, new MeshStandardMaterial()];
+  it('keeps the fixed pane after the actual lamp GLB without a pane swaps in', () => {
+    const bytes = readFileSync('src/room/models/theme-lamp.glb');
+    expect(bytes.toString('ascii', 0, 4)).toBe('glTF');
+    const json = JSON.parse(bytes.toString('utf8', 20, 20 + bytes.readUInt32LE(12)));
+    const model = new Group();
+    for (const { name, mesh } of json.nodes) {
+      if (mesh === undefined) continue;
+      const node = new Mesh(new BoxGeometry(1, 1, 1), new MeshStandardMaterial());
+      node.name = name ?? '';
+      model.add(node);
     }
-    const materialsInPane = () => {
-      const materials: MeshStandardMaterial[] = [];
-      pane.traverse((node) => { if (node instanceof Mesh) materials.push(...[node.material].flat()); });
-      return materials;
-    };
-    const originals = materialsInPane();
-    const originalColors = originals.map(({ color, emissive }) => [color.getHex(), emissive.getHex()]);
+    expect(model.children.length).toBeGreaterThan(0);
+    expect(model.getObjectByName(WINDOW_PANE_NAME)).toBeUndefined();
     const initial = themeScene('dark');
     const parts = createScene({ theme: initial, quality: { shadows: false, pixelRatioMax: 1.5 } });
-    let releases: ReturnType<typeof vi.fn>[] = [];
     try {
-      replaceRoomModel(parts, getObject('theme-lamp')!, model, initial);
-      const materials = materialsInPane();
-      expect(materials).toHaveLength(shape === 'one primitive' ? 1 : 2);
-      materials.forEach((material, index) => expect(material).not.toBe(originals[index]));
-      releases = materials.map((material) => {
-        const release = vi.fn();
-        material.addEventListener('dispose', release);
-        return release;
-      });
-      for (const name of ['ocean', 'sunset'] as const) {
-        const theme = themeScene(name);
-        applyThemeScene(parts, theme);
-        for (const material of materials) {
-          expect.soft(`#${material.color.getHexString()}`).toBe(theme.windowGlow);
-          expect.soft(`#${material.emissive.getHexString()}`).toBe(theme.windowGlow);
-        }
+      const pane = parts.scene.getObjectByName(WINDOW_PANE_NAME) as Mesh<BoxGeometry, MeshStandardMaterial>;
+      replaceRoomModel(parts, getObject('theme-lamp')!, model);
+      expect(parts.scene.getObjectByName(WINDOW_PANE_NAME)).toBe(pane);
+      for (const [name, , color] of palette) {
+        applyThemeScene(parts, themeScene(name));
+        expect(pane.material.color.getStyle()).toBe(new Color(color).getStyle());
       }
-      expect(originals.map(({ color, emissive }) => [color.getHex(), emissive.getHex()])).toEqual(originalColors);
-    } finally {
-      disposeScene(parts.scene);
-    }
-    for (const release of releases) expect(release).toHaveBeenCalledTimes(1);
+    } finally { disposeScene(parts.scene); }
   });
 });

@@ -1,5 +1,6 @@
 import AxeBuilder from '@axe-core/playwright';
 import { expect, test, type Page } from '@playwright/test';
+import { ROOM_OBJECTS } from '../../src/room/registry';
 import { watchRoomDownloads } from './helpers/no-three-watch';
 
 const appChunk = /\/_astro\/app\./;
@@ -22,9 +23,10 @@ async function expectRoomList(page: Page) {
   await expect(list).toBeVisible();
   const items = list.locator(':scope > li');
   await expect(items).toHaveCount(17);
-  const paths = await Promise.all((await items.all()).map(async (item) => {
+  const paths = await Promise.all((await items.all()).map(async (item, index) => {
     await expect(item.locator('button[data-room-id]')).toBeVisible();
-    const link = item.getByRole('link', { name: 'Xem bản 2D', exact: true });
+    const link = item.getByRole('link', { name: `Xem bản 2D · ${ROOM_OBJECTS[index].label}`, exact: true });
+    await expect(link).toHaveAttribute('lang', 'vi');
     await expect(link).toBeVisible();
     const href = await link.getAttribute('href');
     expect(href).toMatch(/^\/(?!\/)/);
@@ -66,12 +68,34 @@ for (const capability of ['no WebGL', 'saveData', 'prefers-reduced-data'] as con
     const panel = page.locator('#room-panel');
     await expect(panel).toBeVisible();
     await expect(panel.getByRole('heading', { name: 'Duckcy', exact: true })).toBeVisible();
-    await expect(panel.getByRole('link', { name: 'Xem bản 2D', exact: true })).toHaveAttribute('href', '/');
+    await expect(panel.getByRole('link', { name: 'Xem bản 2D · Duckcy', exact: true })).toHaveAttribute('href', '/');
     if (capability === 'no WebGL') await expectNoSeriousViolations(page);
     await expectNoThree();
     expect(errors).toBe(0);
   });
 }
+
+test('tabs through all 17 room objects in order and returns focus to each opener', async ({ page }) => {
+  await page.addInitScript(() => { HTMLCanvasElement.prototype.getContext = () => null; });
+  await expectRoomList(page);
+  const list = page.locator('#room-list');
+  const panel = page.locator('#room-panel');
+  await page.getByRole('link', { name: 'Back to the 2D site' }).focus();
+  for (const { id, label } of ROOM_OBJECTS) {
+    const opener = list.locator(`button[data-room-id="${id}"]`);
+    await page.keyboard.press('Tab');
+    await expect(opener).toBeVisible();
+    await expect(opener).toBeFocused();
+    expect(await opener.evaluate((element) => element.matches(':focus-visible'))).toBe(true);
+    await page.keyboard.press('Enter');
+    await expect(panel.getByRole('heading')).toBeFocused();
+    await page.keyboard.press('Escape');
+    await expect(panel).toBeHidden();
+    await expect(opener).toBeFocused();
+    await page.keyboard.press('Tab');
+    await expect(list.getByRole('link', { name: `Xem bản 2D · ${label}`, exact: true })).toBeFocused();
+  }
+});
 
 test('Projects loads without a Three.js download', async ({ page }) => {
   const expectNoRoomDownloads = watchRoomDownloads(page);
@@ -117,6 +141,7 @@ test('the unenhanced room has no serious or critical Axe violations', async ({ p
   await page.route('**/_astro/**/*.js', (route) => route.abort());
   await expectRoomList(page);
   await expect(page.locator('#room-list button[data-room-id]:disabled')).toHaveCount(17);
+  await expect(page.locator('#room-list')).toHaveAccessibleDescription(/Explore a room with Duckcy/);
   await expectNoSeriousViolations(page);
 });
 
@@ -126,5 +151,7 @@ test.describe('the room without JavaScript', () => {
   test('retains the list and its native 2D links', async ({ page }) => {
     await expectRoomList(page);
     await expect(page.locator('#room-list button[data-room-id]:disabled')).toHaveCount(17);
+    await expect(page.locator('#room-list')).toHaveAccessibleDescription(/Explore a room with Duckcy/);
+    await expect(page.locator('#room-canvas')).toHaveAttribute('aria-hidden', 'true');
   });
 });

@@ -20,7 +20,7 @@ Phòng nạp tệp có buffer fallback EXT meshopt khi `extensionsRequired` ch�
 
 | Phạm vi | Giới hạn |
 | --- | --- |
-| Mỗi mô hình | Tối đa 8.000 tam giác |
+| Mỗi mô hình | Tối đa 8.000 tam giác, và loader giới hạn mỗi tệp GLB ở 3.000.000 byte khi tải |
 | Mỗi texture | Cạnh dài nhất tối đa 1024 px |
 | Toàn bộ GLB trong `dist` | Tối đa 8.000.000 byte |
 | JavaScript chỉ dùng cho phòng | Tối đa 250.000 byte gzip |

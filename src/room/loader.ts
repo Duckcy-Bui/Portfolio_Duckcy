@@ -2,6 +2,10 @@ import type { AnimationClip, Group } from 'three';
 import type { GLTFParser } from 'three/addons/loaders/GLTFLoader.js';
 import { disposeObject, disposeOtherScenes } from './resources';
 
+export const MAX_ROOM_GLB_BYTES = 3_000_000;
+
+class ModelTooLarge extends Error {}
+
 export interface LoadReport {
   loaded: string[];
   failed: { id: string; reason: string }[];
@@ -30,7 +34,7 @@ interface LoadedModel {
 }
 
 interface LoadHooks {
-  onProgress(fraction: number): void;
+  onProgress(fraction: number | null): void;
   onModel(id: string, root: Group, clips: AnimationClip[]): void;
   fetch?: typeof fetch;
   parse?: ParseModel;
@@ -38,7 +42,7 @@ interface LoadHooks {
   signal?: AbortSignal;
 }
 
-type FileResult = 'loaded' | 'aborted' | 'timeout' | 'load-error' | 'model-error' | 'loader-unavailable' | 'external-uri';
+type FileResult = 'loaded' | 'aborted' | 'timeout' | 'load-error' | 'model-error' | 'loader-unavailable' | 'external-uri' | 'too-large';
 
 async function importParser(): Promise<ParseModel> {
   const [{ GLTFLoader }, { MeshoptDecoder }] = await Promise.all([
@@ -49,33 +53,38 @@ async function importParser(): Promise<ParseModel> {
   return loader.parse.bind(loader);
 }
 
-async function downloadModel(url: string, request: typeof fetch, signal: AbortSignal, progress: (loaded: number, total: number) => void): Promise<ArrayBuffer> {
+async function downloadModel(url: string, request: typeof fetch, signal: AbortSignal, progress: (loaded: number, total: number | null) => void): Promise<ArrayBuffer> {
   const response = await request(url, { signal });
   if (!response.ok || signal.aborted) {
     void response.body?.cancel().catch(() => {});
     throw new Error('Model download did not complete.');
   }
   const length = Number(response.headers.get('X-File-Size') ?? response.headers.get('Content-Length'));
-  const total = Number.isSafeInteger(length) && length > 0 ? length : 0;
-  if (!response.body || !total) {
-    const buffer = await response.arrayBuffer();
-    if (signal.aborted) throw signal.reason;
-    progress(buffer.byteLength, total || buffer.byteLength);
-    return buffer;
+  const total = Number.isSafeInteger(length) && length > 0 ? length : null;
+  if (total !== null && total > MAX_ROOM_GLB_BYTES) {
+    void response.body?.cancel().catch(() => {});
+    throw new ModelTooLarge();
   }
+  if (!response.body) throw new Error('Model response has no body.');
 
   const reader = response.body.getReader();
   const chunks: Uint8Array[] = [];
   let loaded = 0;
   try {
+    progress(0, total);
     while (true) {
       const { done, value } = await reader.read();
       if (signal.aborted) throw signal.reason;
       if (done) break;
-      chunks.push(value);
       loaded += value.byteLength;
+      if (loaded > MAX_ROOM_GLB_BYTES) throw new ModelTooLarge();
+      chunks.push(value);
       progress(loaded, total);
     }
+    progress(loaded, loaded);
+  } catch (error) {
+    void reader.cancel().catch(() => {});
+    throw error;
   } finally {
     reader.releaseLock();
   }
@@ -179,7 +188,7 @@ interface ActiveFile {
   onBuffer(buffer: ArrayBuffer): void;
   finish(result: FileResult): void;
   onLoad(model: LoadedModel): void;
-  onProgress(loaded: number, total: number): void;
+  onProgress(loaded: number, total: number | null): void;
 }
 
 function fileCallbacks() {
@@ -191,8 +200,8 @@ function fileCallbacks() {
     start(parse: ParseModel) { active?.start(parse); },
     onBuffer(buffer: ArrayBuffer) { active?.onBuffer(buffer); },
     unavailable() { active?.finish('loader-unavailable'); },
-    onError() { active?.finish('load-error'); },
-    onProgress(loaded: number, total: number) { active?.onProgress(loaded, total); },
+    onError(error?: unknown) { active?.finish(error instanceof ModelTooLarge ? 'too-large' : 'load-error'); },
+    onProgress(loaded: number, total: number | null) { active?.onProgress(loaded, total); },
     onLoad(model: LoadedModel) {
       if (model.scene) {
         if (seen.has(model.scene)) return;
@@ -213,24 +222,28 @@ export async function loadModels(ids: string[], urls: Record<string, string>, ho
   const { signal, timeoutMs = 15000 } = hooks;
   const files = [...new Set(ids)]
     .filter((id) => Object.hasOwn(urls, id) && urls[id])
-    .map((id) => ({ id, url: urls[id], loaded: 0, total: 0 }));
+    .map((id) => ({ id, url: urls[id], loaded: 0, total: null as number | null, done: false }));
   if (!files.length || signal?.aborted) {
     hooks.onProgress(1);
     return report;
   }
 
-  let progress = 0;
+  let highWater = 0;
+  let lastProgress: number | null = null;
   const updateProgress = () => {
-    const total = files.reduce((sum, file) => sum + file.total, 0);
-    if (!total) return;
-    const loaded = files.reduce((sum, file) => sum + file.loaded, 0);
-    // Chỉ kết thúc khi mọi tệp đã xong, kể cả tệp chưa biết dung lượng.
-    const next = Math.min(loaded / total, 1 - Number.EPSILON);
-    if (next <= progress) return;
-    progress = next;
-    hooks.onProgress(progress);
+    if (files.every((file) => file.done)) return;
+    let next: number | null = null;
+    if (files.every((file) => file.total !== null)) {
+      const total = files.reduce((sum, file) => sum + Math.max(file.total ?? 0, file.loaded), 0);
+      const loaded = files.reduce((sum, file) => sum + file.loaded, 0);
+      highWater = Math.max(highWater, Math.min(total ? loaded / total : 0, 0.98));
+      next = highWater;
+    }
+    if (next === lastProgress) return;
+    lastProgress = next;
+    hooks.onProgress(next);
   };
-  hooks.onProgress(0);
+  hooks.onProgress(null);
   const defaultParser = hooks.parse ? undefined : importParser();
   const results = await Promise.all(files.map((file) => new Promise<FileResult>((resolve) => {
     const callbacks = fileCallbacks();
@@ -244,7 +257,10 @@ export async function loadModels(ids: string[], urls: Record<string, string>, ho
       callbacks.detach();
       clearTimeout(timeout);
       signal?.removeEventListener('abort', abort);
-      if (value === 'aborted' || value === 'timeout') downloadAbort?.abort();
+      if (value === 'aborted' || value === 'timeout' || value === 'too-large') downloadAbort?.abort();
+      file.done = true;
+      file.total ??= file.loaded;
+      updateProgress();
       downloadAbort = null;
       resolve(value);
     };
@@ -268,12 +284,10 @@ export async function loadModels(ids: string[], urls: Record<string, string>, ho
           return;
         }
         finish('loaded');
-        file.loaded = file.total;
-        updateProgress();
       },
       onProgress(loaded, total) {
         file.total = total;
-        file.loaded = Math.min(loaded, total);
+        file.loaded = loaded;
         updateProgress();
       },
       start(parser) {

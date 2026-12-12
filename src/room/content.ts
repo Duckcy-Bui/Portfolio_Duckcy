@@ -82,7 +82,7 @@ function buildPanel({ label, sourceRef }: RoomObjectDef): Omit<PanelContent, 'id
     case 'contact':
       return { title: label, paragraphs: [], links: contactLinks(), twoDHref: '/contact/' };
     case 'cv':
-      return { title: label, paragraphs: [], links: [{ label, href: profile.cv }], twoDHref: '/' };
+      return { title: label, paragraphs: [], links: [{ label, href: profile.cv, download: true }], twoDHref: '/' };
     case 'game':
       return { title: label, paragraphs: ['Play Cloud Rescue from the arcade.'], links: [], twoDHref: '/' };
     case 'theme':

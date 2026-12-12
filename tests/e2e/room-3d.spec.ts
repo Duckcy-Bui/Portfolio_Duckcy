@@ -113,10 +113,10 @@ test('picks all 17 real GLBs with reduced motion and returns to overview on Esca
   const panel = page.locator('#room-panel');
   const content = buildRoomContent();
 
-  for (const { id, position: [x, y, z], size: [, height] } of ROOM_OBJECTS) {
+  for (const { id, label, position: [x, y, z], size: [, height] } of ROOM_OBJECTS) {
     await pickObject(page, id);
     await expect(panel.getByRole('heading', { name: content[id].title, exact: true })).toBeFocused();
-    await expect(panel.getByRole('link', { name: 'Xem bản 2D' })).toHaveAttribute('href', content[id].twoDHref);
+    await expect(panel.getByRole('link', { name: `Xem bản 2D · ${label}`, exact: true })).toHaveAttribute('href', content[id].twoDHref);
     const pose = await page.evaluate(() => window.__room!.cameraPose());
     expect(pose, id).not.toEqual(overview);
     const target = [x, y + height / 2, z];
@@ -188,6 +188,50 @@ test('Escape closes Duckcy from the header after any open mobile menu', async ({
   await expect(panel).toBeHidden();
   await expect(page.locator('#room-list button[data-room-id="duck"]')).toBeFocused();
   expectPose(await page.evaluate(() => window.__room!.cameraPose()), overview);
+});
+
+test('wheel zooms, right drag pans and Escape resets a closed-panel camera after orbit or pan', async ({ page }) => {
+  await openTestRoom(page);
+  const canvas = page.locator('#room-canvas');
+  const bounds = await canvas.boundingBox();
+  expect(bounds).not.toBeNull();
+  const x = bounds!.x + bounds!.width / 2;
+  const y = bounds!.y + bounds!.height / 2;
+  const pose = () => page.evaluate(() => window.__room!.cameraPose());
+  const distance = (value: CameraPose) => Math.hypot(...value.position.map((part, i) => part - value.target[i]));
+  const overview = await pose();
+  const panel = page.locator('#room-panel');
+
+  await page.mouse.move(x, y);
+  await page.mouse.wheel(0, -180);
+  await expect.poll(async () => distance(await pose())).toBeLessThan(distance(overview));
+  await page.keyboard.press('Escape');
+  expectPose(await pose(), overview);
+
+  for (const button of ['left', 'right'] as const) {
+    await page.mouse.move(x, y);
+    await page.mouse.down({ button });
+    await page.mouse.move(x + 45, y + 30, { steps: 4 });
+    await page.mouse.up({ button });
+    const moved = await pose();
+    expect(button === 'left' ? moved.position : moved.target).not.toEqual(button === 'left' ? overview.position : overview.target);
+    await expect(panel).toBeHidden();
+    await page.keyboard.press('Escape');
+    expectPose(await pose(), overview);
+  }
+});
+
+test('downloads the CV PDF without leaving the room', async ({ page }) => {
+  await openTestRoom(page);
+  await page.locator('#room-list button[data-room-id="cv"]').focus();
+  await page.keyboard.press('Enter');
+  const panel = page.locator('#room-panel');
+  const link = panel.getByRole('link', { name: 'Download CV', exact: true });
+  await expect(link).toHaveAttribute('download', '');
+  const [download] = await Promise.all([page.waitForEvent('download'), link.click()]);
+  expect(download.suggestedFilename()).toMatch(/\.pdf$/i);
+  expect(new URL(page.url()).pathname).toBe('/room/');
+  await expect(panel.getByRole('link', { name: 'Xem bản 2D · Download CV', exact: true })).toHaveAttribute('href', '/');
 });
 
 test('docks the panel clear of the chatbot FAB on desktop and at 390 px on mobile', async ({ page, isMobile }) => {
@@ -303,6 +347,23 @@ test('applies the stored theme and updates the scene through the header picker',
   await expectReady(page);
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
   expect((await sampleCanvas(page, canvas)).sky).toEqual(light);
+});
+
+test('all five header themes update the fixed window after the real lamp loads', async ({ page }) => {
+  allowRealModelTime();
+  await openTestRoom(page);
+  await expectRealModels(page);
+  const windowColor = () => page.evaluate(() => window.__room!.windowPaneColor());
+  const colors: Record<string, string> = {};
+  for (const key of ['dark', 'light', 'forest', 'ocean', 'sunset']) {
+    await page.locator('#theme-pill-btn').click();
+    await page.locator(`[data-theme-key="${key}"]`).click();
+    await expect(page.locator('html')).toHaveAttribute('data-theme', key);
+    colors[key] = await windowColor();
+    expect(colors[key]).toMatch(/^[0-9a-f]{6}$/);
+  }
+  expect(colors.dark).not.toBe(colors.light);
+  expect(new Set(Object.values(colors)).size).toBe(5);
 });
 
 test('snaps the camera with the stored Pause decorations preference alone', async ({ page }) => {
