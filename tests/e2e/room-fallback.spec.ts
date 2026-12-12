@@ -88,7 +88,7 @@ test('tabs through all 17 room objects in order and returns focus to each opener
     await expect(opener).toBeFocused();
     expect(await opener.evaluate((element) => element.matches(':focus-visible'))).toBe(true);
     await page.keyboard.press('Enter');
-    await expect(panel.getByRole('heading')).toBeFocused();
+    await expect(panel.locator('#room-panel-title')).toBeFocused();
     await page.keyboard.press('Escape');
     await expect(panel).toBeHidden();
     await expect(opener).toBeFocused();

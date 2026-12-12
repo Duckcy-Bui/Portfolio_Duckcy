@@ -21,6 +21,7 @@ import type { PanelContent } from './types';
 const cutawayWalls = new Set<string>();
 const walkModeKey = 'room-mode';
 const modeFlightDuration = 900;
+const selectionTimeout = 2_000;
 // Phần bù của media query ngăn kéo trong room.css, kể cả điện thoại nằm ngang.
 const panelSheetQuery = '(width < 900px) and (height > 500px), (width < 900px) and (orientation: portrait)';
 type WalkModule = typeof import('./walk');
@@ -30,6 +31,7 @@ type Selection = {
   id: string;
   walking: ReturnType<WalkModule['createWalk']> | undefined;
   presented: boolean;
+  watchdog?: number;
 };
 
 interface RoomTestHook {
@@ -41,6 +43,12 @@ interface RoomTestHook {
   modelState(): Record<string, 'glb' | 'placeholder'>;
   windowPaneColor(): string;
   duckStatus(): { state: DuckState; elapsed: number; clip: { name: string; duration: number; time: number } | null } | null;
+  mode(): 'overview' | 'walk';
+  setMode(mode: 'overview' | 'walk'): Promise<void>;
+  player(): { x: number; z: number; yaw: number } | null;
+  teleport(roomOrObject: string): Promise<void>;
+  effectState(): { active: string | null; presented: boolean };
+  wallsHidden(): string[];
 }
 
 declare global {
@@ -394,8 +402,14 @@ export async function mountRoom(
       camera.setViewOffset(width, height, 0, offsetY, width, height);
       requestFrame();
     };
+    const stopWatchdog = (request: Selection | undefined) => {
+      if (request?.watchdog === undefined) return;
+      win.clearTimeout(request.watchdog);
+      request.watchdog = undefined;
+    };
     const presentSelection = (request: Selection) => {
       if (disposed || selection !== request || request.presented) return;
+      stopWatchdog(request);
       request.presented = true;
       ui.present(request.id);
       syncPanelView();
@@ -446,22 +460,25 @@ export async function mountRoom(
       if (snap && request.presented && selection === request) syncPanelView();
       else presentSelection(request);
     };
-    const clearSelection = (reason: PanelCloseReason) => {
-      const previous = selection;
-      selection = undefined;
-      clearPanelView();
-      previous?.walking?.cancelTeleport();
+    const stopSelectionMotion = (request: Selection | undefined, animateReturn: boolean) => {
+      request?.walking?.cancelTeleport();
       const previousEffect = effects?.active();
-      if (reason === 'dismiss' && previous?.presented) void effects?.finish();
+      if (animateReturn) void effects?.finish();
       else effects?.cancel();
-      if (previous && previous.id === duckId && previousEffect !== duckId
-        && (reason !== 'dismiss' || !previous.presented)) {
+      if (!animateReturn && request && request.id === duckId && previousEffect !== duckId) {
         sendDuck({ type: 'waveDone' });
         restoreDuckRoot();
       }
-      if (walkStatus?.textContent === effectLoadMessage) walkStatus.textContent = '';
       hitTest.invalidatePose();
       requestFrame();
+    };
+    const clearSelection = (reason: PanelCloseReason) => {
+      const previous = selection;
+      selection = undefined;
+      stopWatchdog(previous);
+      clearPanelView();
+      stopSelectionMotion(previous, reason === 'dismiss' && previous?.presented === true);
+      if (walkStatus?.textContent === effectLoadMessage) walkStatus.textContent = '';
     };
     const closeForNavigation = () => {
       ui.close('navigate');
@@ -481,7 +498,7 @@ export async function mountRoom(
         }
         if (selection || effects?.active()) clearSelection('replace');
         modeFlight?.finish();
-        const request = { id, walking: walk, presented: false };
+        const request: Selection = { id, walking: walk, presented: false };
         selection = request;
         if (!parts.objects.has(id)) {
           presentSelection(request);
@@ -500,6 +517,14 @@ export async function mountRoom(
         }
         // Bảng hiện ngay khi giảm chuyển động. Module đến sau chỉ đặt trạng thái tĩnh.
         if (reduced) presentSelection(request);
+        else {
+          // Đồng hồ độc lập với vòng vẽ để bảng vẫn mở khi khung hình bị treo.
+          request.watchdog = win.setTimeout(() => {
+            if (disposed || selection !== request || request.presented) return;
+            stopSelectionMotion(request, false);
+            presentSelection(request);
+          }, selectionTimeout);
+        }
         void playSelection(request, travel, reduced);
       },
       onClose: (reason) => {
@@ -578,7 +603,7 @@ export async function mountRoom(
     const enterWalkButton = stage.querySelector<HTMLButtonElement>('[data-room-mode="walk"]');
     const overviewButton = stage.querySelector<HTMLButtonElement>('[data-room-mode="overview"]');
     let walkModule: WalkModule | undefined;
-    let importingWalk = false;
+    let importingWalk: Promise<void> | undefined;
     let walkDoors: Group | undefined;
     let savedScroll: { left: number; top: number } | undefined;
     const saveMode = (mode: RoomMode) => {
@@ -713,11 +738,7 @@ export async function mountRoom(
     });
     cleanups.push(modes.dispose);
 
-    const requestWalk = async () => {
-      if (disposed || walk || importingWalk || paused()) return;
-      importingWalk = true;
-      if (enterWalkButton) enterWalkButton.disabled = true;
-      if (walkStatus) walkStatus.textContent = '';
+    const enterWalk = async () => {
       try {
         walkModule ??= await loadWalk();
         if (disposed || paused()) return;
@@ -732,9 +753,18 @@ export async function mountRoom(
           if (walkStatus) walkStatus.textContent = 'Walk mode could not load.';
         }
       } finally {
-        importingWalk = false;
         if (enterWalkButton) enterWalkButton.disabled = false;
       }
+    };
+    const requestWalk = () => {
+      if (disposed || walk || paused()) return;
+      if (importingWalk) return importingWalk;
+      if (enterWalkButton) enterWalkButton.disabled = true;
+      if (walkStatus) walkStatus.textContent = '';
+      importingWalk = enterWalk().finally(() => {
+        importingWalk = undefined;
+      });
+      return importingWalk;
     };
     if (enterWalkButton) listen(enterWalkButton, 'click', () => { void requestWalk(); });
     if (overviewButton) listen(overviewButton, 'click', exitWalk);
@@ -758,7 +788,10 @@ export async function mountRoom(
     });
     listen(canvas, 'webglcontextlost', (event) => {
       event.preventDefault();
+      const pendingId = selection?.presented === false ? selection.id : undefined;
       dispose();
+      // UI dùng chung với danh sách vẫn nhận lượt chọn khi cảnh không còn WebGL.
+      if (pendingId) sharedUi?.open(pendingId);
     });
     listen(canvas, 'pointerdown', (event) => {
       // Vẫn để OrbitControls nhận sự kiện, nhưng không bắt đầu lượt chọn từ cú chạm nắp hộp.
@@ -875,6 +908,29 @@ export async function mountRoom(
         modelState: () => Object.fromEntries(modelIds.map((id) => [id, loadedModels.has(id) ? 'glb' : 'placeholder'])),
         windowPaneColor: () => parts.pane.material.color.getHexString(),
         duckStatus: () => duck ? { ...duck.snapshot(), clip: duck.playback() } : null,
+        mode: modes.mode,
+        async setMode(mode) {
+          if (mode === 'walk') await requestWalk();
+          else {
+            await importingWalk;
+            exitWalk();
+          }
+          // Hook trả về khi điều khiển đã sẵn sàng, kể cả khi đồng hồ khung đang dừng.
+          if (!disposed && modes.mode() === mode) modeFlight?.finish();
+        },
+        player: () => !disposed && !modeFlight && walk ? walk.position() : null,
+        async teleport(roomOrObject) {
+          if (disposed || !walk || paused()) return;
+          const room = parts.rooms.has(roomOrObject as RoomId) ? roomOrObject as RoomId : null;
+          if (room === null && !parts.objects.has(roomOrObject)) return;
+          closeForNavigation();
+          modeFlight?.finish();
+          const point = room === null ? viewPoint(roomOrObject) : doorPoint(room);
+          setCurrentRoom(room ?? objectRoom(roomOrObject));
+          await walk.teleport(point, false);
+        },
+        effectState: () => ({ active: effects?.active() ?? null, presented: selection?.presented === true }),
+        wallsHidden: () => parts.walls.filter(({ mesh }) => !mesh.visible).map(({ id }) => id),
       };
       win.__room = hook;
       cleanups.push(() => { if (win.__room === hook) delete win.__room; });

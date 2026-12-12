@@ -1,0 +1,402 @@
+import { expect, test, type Page } from '@playwright/test';
+import { overviewPose, type CameraPose } from '../../src/room/camera';
+import { buildRoomContent } from '../../src/room/content';
+import { HOUSE, objectRoom, roomOf, viewPoint } from '../../src/room/house';
+import { getObject, ROOM_OBJECTS } from '../../src/room/registry';
+
+test.use({
+  launchOptions: {
+    args: ['--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist'],
+    executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH,
+  },
+});
+
+const readyTimeout = 20_000;
+const content = buildRoomContent();
+const stopIds = ['theme-lamp', 'duck', 'skill-languages', 'project-sblt-cup', 'exp-utc'];
+
+test.beforeEach(() => {
+  // Chừa thời gian cho runner phần mềm khởi động và dựng cảnh.
+  test.slow();
+});
+
+const panel = (page: Page) => page.locator('#room-panel');
+const title = (page: Page) => panel(page).locator('#room-panel-title');
+const chip = (page: Page, id: string) => page.locator(`#room-chips button[data-room="${id}"]`);
+const opener = (page: Page, id: string) => page.locator(`#room-list button[data-room-id="${id}"]`);
+const player = (page: Page) => page.evaluate(() => window.__room!.player());
+const pose = (page: Page) => page.evaluate(() => window.__room!.cameraPose());
+const effect = (page: Page) => page.evaluate(() => window.__room!.effectState());
+
+async function openHouse(page: Page, reduced = true) {
+  // Dùng vật giữ chỗ cho hợp đồng ngôi nhà. Spec room-3d kiểm GLB thật riêng.
+  await page.route('**/_astro/*.glb', (route) => route.abort());
+  await page.emulateMedia({ reducedMotion: reduced ? 'reduce' : 'no-preference' });
+  await page.goto('/room/?room-test', { waitUntil: 'domcontentloaded', timeout: readyTimeout });
+  await expect(page.locator('#room-root')).toHaveAttribute('data-room-ready', 'true', { timeout: readyTimeout });
+  await expect(page.locator('#room-loading progress')).toHaveJSProperty('value', 1, { timeout: readyTimeout });
+}
+
+async function pauseClock(page: Page) {
+  const start = new Date('2026-12-12T00:00:00Z');
+  await page.clock.install({ time: start });
+  await page.clock.pauseAt(new Date(start.getTime() + 1_000));
+}
+
+function expectPose(actual: CameraPose, expected: CameraPose) {
+  for (const axis of [0, 1, 2] as const) {
+    expect(actual.position[axis]).toBeCloseTo(expected.position[axis], 6);
+    expect(actual.target[axis]).toBeCloseTo(expected.target[axis], 6);
+  }
+}
+
+function expectSafeOverview({ position, target }: CameraPose) {
+  expect(position[1]).toBeGreaterThanOrEqual(HOUSE.height + 0.6);
+  expect(target[0]).toBeGreaterThanOrEqual(HOUSE.bounds.minX);
+  expect(target[0]).toBeLessThanOrEqual(HOUSE.bounds.maxX);
+  expect(target[2]).toBeGreaterThanOrEqual(HOUSE.bounds.minZ);
+  expect(target[2]).toBeLessThanOrEqual(HOUSE.bounds.maxZ);
+}
+
+async function chooseFromList(page: Page, id: string) {
+  // Click qua nút thật cả khi danh sách nằm ngoài sân khấu Walk hoặc RAF đang dừng.
+  await opener(page, id).evaluate((button) => (button as HTMLButtonElement).click());
+}
+
+async function pointFor(page: Page, id: string) {
+  const result = await page.evaluate((object) => {
+    const hook = window.__room!;
+    const point = hook.screenPoint(object);
+    return { point, hit: point ? hook.firstHitAt(point.x, point.y) : null };
+  }, id);
+  expect(result.hit, id).toBe(id);
+  expect(result.point, id).not.toBeNull();
+  return result.point!;
+}
+
+async function holdKey(page: Page, key: string, milliseconds: number) {
+  await page.keyboard.down(key);
+  try {
+    // Cho khung đầu khởi động, rồi mô phỏng từng bước dưới giới hạn dt của Walk.
+    await page.clock.runFor(34);
+    for (let remaining = milliseconds; remaining > 0; remaining -= 400) {
+      await page.clock.fastForward(Math.min(remaining, 400));
+    }
+  } finally {
+    await page.keyboard.up(key);
+  }
+}
+
+test('starts in Overview and the whole house is visible', async ({ page, isMobile }) => {
+  if (isMobile) await page.addInitScript(() => localStorage.setItem('room-mode', 'walk'));
+  await openHouse(page);
+  expect(await page.evaluate(() => window.__room!.mode())).toBe('overview');
+  expect(await player(page)).toBeNull();
+  const initial = await pose(page);
+  expectSafeOverview(initial);
+  expectPose(initial, overviewPose(null));
+  const stage = (await page.locator('#room-stage').boundingBox())!;
+  for (const id of stopIds) {
+    const point = await pointFor(page, id);
+    expect(point.x, id).toBeGreaterThanOrEqual(stage.x);
+    expect(point.x, id).toBeLessThanOrEqual(stage.x + stage.width);
+    expect(point.y, id).toBeGreaterThanOrEqual(stage.y);
+    expect(point.y, id).toBeLessThanOrEqual(stage.y + stage.height);
+  }
+  const hidden = await page.evaluate(() => window.__room!.wallsHidden());
+  expect(hidden.every((id) => HOUSE.walls.some((wall) => wall.id === id))).toBe(true);
+});
+
+test('room chips fly to each room and the camera never goes below the wall height', async ({ page }) => {
+  await pauseClock(page);
+  await openHouse(page, false);
+  for (const { id } of HOUSE.rooms) {
+    const start = await pose(page);
+    const end = overviewPose(id);
+    await chip(page, id).evaluate((button) => (button as HTMLButtonElement).click());
+    await expect(chip(page, id)).toHaveAttribute('aria-current', 'true');
+    await page.clock.runFor(34);
+    await page.clock.fastForward(160);
+    const middle = await pose(page);
+    expect(middle.position).not.toEqual(start.position);
+    expect(middle.position).not.toEqual(end.position);
+    expectSafeOverview(middle);
+    // Lấy mẫu cả phần còn lại của chuyến bay khoảng 600 ms.
+    for (let elapsed = 0; elapsed < 480; elapsed += 80) {
+      await page.clock.fastForward(80);
+      expectSafeOverview(await pose(page));
+    }
+    expectPose(await pose(page), end);
+  }
+});
+
+test('switching to Walk and back keeps the page scrollable and focus sane', async ({ page }) => {
+  await openHouse(page, false);
+  const walk = page.getByRole('button', { name: 'Walk', exact: true });
+  const overview = page.getByRole('button', { name: 'Overview', exact: true });
+  await page.evaluate(() => window.scrollTo({ top: 48, behavior: 'instant' }));
+  const before = await page.evaluate(() => window.scrollY);
+  expect(before).toBeGreaterThan(0);
+  await walk.focus();
+  await page.keyboard.press('Enter');
+  await expect(overview).toBeFocused();
+  // Chờ camera hạ và bộ điều khiển nhận input.
+  await expect.poll(() => player(page), { timeout: readyTimeout }).toEqual(HOUSE.spawn);
+  expect(await page.evaluate(() => window.__room!.wallsHidden())).toEqual([]);
+  await expect(page.locator('body')).toHaveCSS('overflow-y', 'hidden');
+  await page.keyboard.press('Enter');
+  await expect(walk).toBeFocused();
+  await expect.poll(() => page.evaluate(() => window.scrollY)).toBe(before);
+  await expect(page.locator('body')).not.toHaveCSS('overflow-y', 'hidden');
+  await page.evaluate(() => window.scrollTo({ top: 0, behavior: 'instant' }));
+  await expect.poll(() => page.evaluate(() => window.scrollY)).toBe(0);
+  expect(await player(page)).toBeNull();
+});
+
+test('keyboard walk through each door reaches an object in every room', async ({ page, isMobile }) => {
+  await pauseClock(page);
+  await openHouse(page);
+  await page.evaluate(() => window.__room!.setMode('walk'));
+  const routes = [
+    { id: 'theme-lamp', travel: null, ms: 0 },
+    { id: 'duck', travel: 'w', ms: 2_250 },
+    { id: 'skill-languages', travel: 'd', ms: 2_450 },
+    { id: 'project-classes369', travel: 's', ms: 1_920 },
+    { id: 'exp-utc', travel: 'a', ms: 2_450 },
+  ];
+  for (const { id, travel, ms } of routes) {
+    await page.evaluate(() => window.__room!.teleport('hall'));
+    expect(await player(page)).toEqual(HOUSE.spawn);
+    if (travel === 'a' || travel === 'd') await holdKey(page, 'w', 535);
+    if (travel) await holdKey(page, travel, ms);
+    const reached = (await player(page))!;
+    const { position: [x, , z] } = getObject(id)!;
+    expect(roomOf(reached.x, reached.z), id).toBe(objectRoom(id));
+    expect(Math.hypot(reached.x - x, reached.z - z), id).toBeLessThanOrEqual(3.5);
+
+    const turn = Math.atan2(reached.x - x, reached.z - z) - reached.yaw;
+    const shortTurn = Math.atan2(Math.sin(turn), Math.cos(turn));
+    await holdKey(page, shortTurn > 0 ? 'q' : 'e', Math.abs(shortTurn) * 1_000 / 1.8);
+    const point = await pointFor(page, id);
+    if (isMobile) await page.touchscreen.tap(point.x, point.y);
+    else await page.mouse.click(point.x, point.y);
+    await expect(title(page)).toHaveText(content[id].title);
+    await expect(title(page)).toBeFocused();
+    await page.keyboard.press('Escape');
+    await expect(panel(page)).toBeHidden();
+    expect(await page.evaluate(() => window.__room!.mode())).toBe('walk');
+  }
+});
+
+test('joystick on mobile moves the player', async ({ page, isMobile }) => {
+  await pauseClock(page);
+  await openHouse(page);
+  await page.evaluate(() => window.__room!.setMode('walk'));
+  const joystick = page.locator('#room-walk-joystick');
+  if (!isMobile) {
+    await expect(joystick).toBeHidden();
+    return;
+  }
+  await expect(joystick).toBeVisible();
+  const bounds = (await joystick.boundingBox())!;
+  const x = bounds.x + bounds.width / 2;
+  const y = bounds.y + bounds.height / 2;
+  const start = (await player(page))!;
+  const cdp = await page.context().newCDPSession(page);
+  try {
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x, y, id: 1 }] });
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x, y: y - bounds.height * 0.35, id: 1 }] });
+    await page.clock.runFor(40);
+    await page.clock.fastForward(500);
+    const moved = (await player(page))!;
+    expect(moved.z).toBeLessThan(start.z - 0.2);
+    expect(moved.x).toBeCloseTo(start.x, 1);
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+    await page.clock.fastForward(400);
+    expect(await player(page)).toEqual(moved);
+  } finally {
+    await cdp.detach();
+  }
+});
+
+test('choosing one object per room plays its effect then opens a panel with facts', async ({ page }) => {
+  await pauseClock(page);
+  await openHouse(page, false);
+  for (const id of stopIds) {
+    await chooseFromList(page, id);
+    await expect(opener(page, id)).toHaveAttribute('aria-expanded', 'true');
+    await expect.poll(() => effect(page), { timeout: readyTimeout }).toEqual({ active: id, presented: false });
+    await expect(panel(page)).toBeHidden();
+    await page.clock.runFor(40);
+    await page.clock.fastForward(360);
+    await expect(panel(page)).toBeHidden();
+    await page.clock.fastForward(480);
+    await expect(title(page)).toHaveText(content[id].title);
+    await expect(title(page)).toBeFocused();
+    expect(await effect(page)).toEqual({ active: id, presented: true });
+    const body = panel(page).locator('#room-panel-body');
+    const facts = content[id].facts?.map(({ label }) => label) ?? [];
+    const sections = content[id].sections?.map(({ heading }) => heading) ?? [];
+    if (facts.length) await expect(body.locator('dt')).toHaveText(facts);
+    else await expect(body.locator('dt')).toHaveCount(0);
+    if (sections.length) await expect(body.locator('section h3')).toHaveText(sections);
+    else await expect(body.locator('section')).toHaveCount(0);
+    await expect(body.locator('p')).toHaveCount(content[id].paragraphs.length + Number(Boolean(content[id].subtitle)));
+    if (id === 'theme-lamp') await expect(panel(page).locator('button[data-room-theme]')).toHaveCount(5);
+    await expect(chip(page, objectRoom(id))).toHaveAttribute('aria-current', 'true');
+    await page.keyboard.press('Escape');
+    await expect(panel(page)).toBeHidden();
+  }
+});
+
+test('Esc order game, panel, mode', async ({ page }) => {
+  await openHouse(page);
+  await page.evaluate(() => window.__room!.setMode('walk'));
+  await chooseFromList(page, 'arcade');
+  const play = panel(page).getByRole('button', { name: 'Play Game' });
+  await expect(play).toBeVisible();
+  await expect(page.locator('body')).not.toHaveClass(/cr-game-open/);
+  await play.click();
+  await expect(page.locator('body')).toHaveClass(/cr-game-open/);
+  const closeGame = page.locator('#cloud-rescue-root .cr-close');
+  await expect(closeGame).toBeVisible({ timeout: readyTimeout });
+  await closeGame.focus();
+  await page.keyboard.press('Escape');
+  await expect(page.locator('body')).not.toHaveClass(/cr-game-open/);
+  await expect(play).toBeFocused();
+  await expect(panel(page)).toBeVisible();
+  expect(await player(page)).not.toBeNull();
+  await page.keyboard.press('Escape');
+  await expect(panel(page)).toBeHidden();
+  await expect(opener(page, 'arcade')).toBeFocused();
+  expect(await page.evaluate(() => window.__room!.mode())).toBe('walk');
+  await page.keyboard.press('Escape');
+  await expect(page.getByRole('button', { name: 'Walk', exact: true })).toBeFocused();
+  expect(await page.evaluate(() => window.__room!.mode())).toBe('overview');
+  expect(await player(page)).toBeNull();
+});
+
+test('reduced motion: no flights, objects end presented', async ({ page }) => {
+  await pauseClock(page);
+  await openHouse(page);
+  const id = 'project-sblt-cup';
+  const initial = await pose(page);
+  await chooseFromList(page, id);
+  await expect(panel(page)).toBeVisible();
+  const picked = await pose(page);
+  expect(picked.position).not.toEqual(initial.position);
+  await expect.poll(() => effect(page), { timeout: readyTimeout }).toEqual({ active: id, presented: true });
+  await page.clock.fastForward(850);
+  expectPose(await pose(page), picked);
+
+  await page.keyboard.press('Escape');
+  await page.locator('#room-view-controls [data-room-mode="walk"]').evaluate((button) => (button as HTMLButtonElement).click());
+  // Việc vào Walk và đáp điểm xem hoàn tất khi đồng hồ khung vẫn đang dừng.
+  await expect.poll(() => player(page), { timeout: readyTimeout }).not.toBeNull();
+  await chooseFromList(page, id);
+  expect(await player(page)).toEqual(viewPoint(id));
+  await expect(panel(page)).toBeVisible();
+  await expect.poll(() => effect(page), { timeout: readyTimeout }).toEqual({ active: id, presented: true });
+});
+
+test('the list still opens every panel without WebGL', async ({ page }) => {
+  await page.addInitScript(() => { HTMLCanvasElement.prototype.getContext = () => null; });
+  await page.goto('/room/?room-test');
+  await expect(page.locator('#room-stage')).toBeHidden();
+  expect(await page.evaluate(() => Object.hasOwn(window, '__room'))).toBe(false);
+  for (const { id, label } of ROOM_OBJECTS) {
+    await opener(page, id).press('Enter');
+    await expect(title(page)).toHaveText(content[id].title);
+    await expect(title(page)).toBeFocused();
+    await expect(panel(page).getByRole('link', { name: `Xem bản 2D · ${label}`, exact: true })).toHaveAttribute('href', content[id].twoDHref);
+    await page.keyboard.press('Escape');
+    await expect(panel(page)).toBeHidden();
+    await expect(opener(page, id)).toBeFocused();
+  }
+});
+
+test('a blocked walk chunk keeps Overview working with a message', async ({ page }) => {
+  let blocked = 0;
+  await page.route(/\/_astro\/walk\.[^/]+\.js(?:\?.*)?$/, (route) => {
+    blocked++;
+    return route.abort();
+  });
+  await openHouse(page);
+  const walk = page.getByRole('button', { name: 'Walk', exact: true });
+  await walk.click();
+  await expect(page.locator('#room-walk-status')).toHaveText('Walk mode could not load.', { timeout: readyTimeout });
+  expect(blocked).toBeGreaterThan(0);
+  expect(await page.evaluate(() => window.__room!.mode())).toBe('overview');
+  await expect(walk).toBeEnabled();
+  await chip(page, 'skills').click();
+  expectPose(await pose(page), overviewPose('skills'));
+  await chooseFromList(page, 'skill-languages');
+  await expect(title(page)).toHaveText(content['skill-languages'].title);
+});
+
+test('choosing an object on a phone leaves it visible above the sheet', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await openHouse(page);
+  for (const mode of ['overview', 'walk'] as const) {
+    await page.evaluate((next) => window.__room!.setMode(next), mode);
+    const id = 'project-sblt-cup';
+    await chooseFromList(page, id);
+    await expect(title(page)).toBeFocused();
+    await expect.poll(() => effect(page), { timeout: readyTimeout }).toEqual({ active: id, presented: true });
+    const point = await pointFor(page, id);
+    const box = (await page.locator('#room-canvas').boundingBox())!;
+    const sheet = (await panel(page).boundingBox())!;
+    expect(point.y).toBeGreaterThanOrEqual(Math.max(0, box.y));
+    expect(point.y).toBeLessThan(box.y + box.height / 2);
+    expect(point.y).toBeLessThan(sheet.y);
+    await page.keyboard.press('Escape');
+    await expect(panel(page)).toBeHidden();
+  }
+});
+
+test('the panel always opens within 2.5 s even if the frame loop is stalled', async ({ page }) => {
+  await openHouse(page, false);
+  await page.evaluate(async () => {
+    const nativeFrame = window.requestAnimationFrame.bind(window);
+    window.requestAnimationFrame = () => 0;
+    // Cho khung đã xếp hàng trước khi chặn được xử lý.
+    await new Promise<void>((resolve) => nativeFrame(() => nativeFrame(() => resolve())));
+  });
+  const result = await opener(page, 'project-sblt-cup').evaluate((button) => new Promise<{
+    opened: boolean; elapsed: number; before: number; after: number;
+  }>((resolve) => {
+    const panel = document.getElementById('room-panel')!;
+    const before = window.__room!.frames();
+    const start = performance.now();
+    const finish = (opened: boolean) => {
+      observer.disconnect();
+      clearTimeout(timeout);
+      resolve({ opened, elapsed: performance.now() - start, before, after: window.__room!.frames() });
+    };
+    const observer = new MutationObserver(() => { if (!panel.hidden) finish(true); });
+    observer.observe(panel, { attributes: true, attributeFilter: ['hidden'] });
+    const timeout = setTimeout(() => finish(false), 2_500);
+    (button as HTMLButtonElement).click();
+  }));
+  expect(result.opened).toBe(true);
+  expect(result.elapsed).toBeGreaterThanOrEqual(1_999);
+  expect(result.elapsed).toBeLessThanOrEqual(2_500);
+  expect(result.after).toBe(result.before);
+  expect(await effect(page)).toEqual({ active: null, presented: true });
+  await expect(title(page)).toHaveText(content['project-sblt-cup'].title);
+});
+
+test('no horizontal scroll at 320 px in Overview and Walk', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 568 });
+  await openHouse(page);
+  for (const mode of ['overview', 'walk'] as const) {
+    await page.evaluate((next) => window.__room!.setMode(next), mode);
+    await chooseFromList(page, 'exp-utc');
+    await expect(title(page)).toHaveText(content['exp-utc'].title);
+    const overflow = await page.evaluate(() => [document.documentElement, document.getElementById('room-panel')!]
+      .map((element) => element.scrollWidth - element.clientWidth));
+    expect(overflow.every((width) => width <= 1)).toBe(true);
+    await page.keyboard.press('Escape');
+    await expect(panel(page)).toBeHidden();
+  }
+});

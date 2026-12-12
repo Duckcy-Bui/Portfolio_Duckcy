@@ -53,7 +53,7 @@ Playwright adds `--ignore-lock` to the preview command so Astro 7 stays in the f
 | Route | Content |
 | --- | --- |
 | `/` | Original hero, YAML profile, animated avatar, CV/contact/game actions and room tour link |
-| `/room/` | Interactive 3D portfolio room with an accessible list fallback and JavaScript loaded on demand ([asset workflow](docs/room-assets.md)) |
+| `/room/` | Interactive 3D house with a hall, four rooms, an accessible list fallback and JavaScript loaded on demand ([asset workflow](docs/room-assets.md)) |
 | `/about/` | Original Overview, Education and Testimonials tab layout |
 | `/skills/` | Original Core and Also skill groups with independent accessible tabs |
 | `/projects/` | Original project showcase cards, search and stack category filters |
@@ -64,6 +64,12 @@ Playwright adds `--ignore-lock` to the preview command so Astro 7 stays in the f
 | `/certificate/` | Published certificate and official credential link |
 | `/contact/` | Contact links and an email draft form |
 | `/404.html` | Custom missing-page response |
+
+### Room controls and browser tests
+
+- **Overview.** Drag to orbit, use the wheel or pinch to zoom, and select a floor or a room chip to focus a room. Select an object in the scene or from the list to see its effect and details. Closing the panel returns the camera to that room. Escape with the panel closed returns to the whole house.
+- **Walk.** Use WASD or the arrow keys to move, Q/E to turn, and drag to look. On touchscreens, use the left joystick and swipe the right look area. Click or tap an object within reach, or aim at it and press Enter. The list moves directly to an object and room chips move to doors. Escape closes the game, the object panel and Walk in that order.
+- **Browser hooks.** `npm run build:e2e` enables `window.__room` on `/room/?room-test`. The room specs use `mode()`, `setMode()`, `player()`, `teleport()`, `effectState()`, and `wallsHidden()` along with camera and picking data. `?room-intro` enables the first-visit intro in a hook run. The release build ignores both parameters and exposes no hook.
 
 The release room keeps its interactive stand-ins on software renderers and skips GLB requests and model progress on this tier. Hardware renderers still load the 17 GLBs, as does the hooks build on SwiftShader for browser coverage. In the controller's cold mobile Lighthouse comparison, loading real models on SwiftShader scored 63–68 and added about 500–600 ms of total blocking time. The same build with the GLBs removed scored 91–93. The owner measures the cost of real models on their Galaxy A06.
 

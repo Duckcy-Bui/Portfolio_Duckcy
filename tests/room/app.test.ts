@@ -881,6 +881,168 @@ describe('mountRoom', () => {
     expect(play).toHaveBeenCalledOnce();
   });
 
+  it('exposes mode, player, teleport, effect state and hidden wall IDs only through the room hook', async () => {
+    fakeFrames();
+    history.replaceState(null, '', '/room/?room-test');
+    const { enter, exit } = addWalkControls();
+    const { button, panel } = addSelectionUi('project-sblt-cup');
+    const createEffects = vi.spyOn(roomEffects, 'createEffects');
+    const createScene = vi.spyOn(roomScene, 'createScene');
+    cleanups.push((await mountRoom(root, buildRoomContent(), undefined, true,
+      async () => walkModule, async () => roomEffects)).dispose);
+    const hook = window.__room!;
+    const parts = createScene.mock.results[0].value!;
+    expect(hook.mode()).toBe('overview');
+    expect(hook.player()).toBeNull();
+    expect(hook.effectState()).toEqual({ active: null, presented: false });
+    expect(hook.wallsHidden()).toEqual(parts.walls.filter(({ mesh }) => !mesh.visible).map(({ id }) => id));
+
+    await hook.setMode('walk');
+    expect(hook.mode()).toBe('walk');
+    expect(hook.player()).toEqual(HOUSE.spawn);
+    expect(exit.hidden).toBe(false);
+    expect(hook.wallsHidden()).toEqual([]);
+    await hook.teleport('skills');
+    expect(hook.player()).toEqual(doorPoint('skills'));
+    await hook.teleport('project-sblt-cup');
+    expect(hook.player()).toEqual(viewPoint('project-sblt-cup'));
+    await hook.teleport('unknown-room');
+    expect(hook.player()).toEqual(viewPoint('project-sblt-cup'));
+    expect(panel.hidden).toBe(true);
+
+    button('project-sblt-cup').click();
+    await vi.waitFor(() => expect(createEffects).toHaveBeenCalledOnce());
+    expect(hook.effectState()).toEqual({ active: 'project-sblt-cup', presented: false });
+    await hook.setMode('overview');
+    expect(hook.mode()).toBe('overview');
+    expect(hook.player()).toBeNull();
+    expect(enter.hidden).toBe(false);
+    expect(hook.effectState()).toEqual({ active: null, presented: false });
+  });
+
+  it('presents after two seconds without frames, restores the effect pose and ignores its stale completion', async () => {
+    const { advance } = fakeFrames();
+    history.replaceState(null, '', '/room/?room-test');
+    const id = 'project-sblt-cup';
+    const { panel, button, close } = addSelectionUi(id);
+    const createEffects = vi.spyOn(roomEffects, 'createEffects');
+    cleanups.push((await mountRoom(root, buildRoomContent(), undefined, true, undefined, async () => roomEffects)).dispose);
+    const cup = renderer.render.mock.lastCall![0].getObjectByName(id)!;
+    const rest = cup.position.clone();
+    const rotation = cup.quaternion.clone();
+    const realSetTimeout = window.setTimeout;
+    const realClearTimeout = window.clearTimeout;
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const schedule = vi.spyOn(window, 'setTimeout');
+    const cancel = vi.spyOn(window, 'clearTimeout');
+    try {
+      button(id).click();
+      const watchdog = schedule.mock.results[schedule.mock.calls.findIndex(([, delay]) => delay === 2_000)]?.value;
+      expect(watchdog).toBeDefined();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(createEffects).toHaveBeenCalledOnce();
+      advance(240);
+      expect(cup.position.y).toBeGreaterThan(rest.y);
+      expect(panel.hidden).toBe(true);
+      const frames = window.__room!.frames();
+      await vi.advanceTimersByTimeAsync(1_999);
+      expect(panel.hidden).toBe(true);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(window.__room!.frames()).toBe(frames);
+      expect(panel.hidden).toBe(false);
+      expect(document.activeElement).toBe(panel.querySelector('h2'));
+      expect(cup.position.toArray()).toEqual(rest.toArray());
+      expect(cup.quaternion.toArray()).toEqual(rotation.toArray());
+      expect(window.__room!.effectState()).toEqual({ active: null, presented: true });
+      close.click();
+      advance(1_000);
+      expect(panel.hidden).toBe(true);
+      expect(cancel).toHaveBeenCalledWith(watchdog);
+    } finally {
+      schedule.mockRestore();
+      cancel.mockRestore();
+      vi.useRealTimers();
+      window.setTimeout = realSetTimeout;
+      window.clearTimeout = realClearTimeout;
+    }
+  });
+
+  it('replaces the watchdog on a new selection and clears it on presentation, dismissal and disposal', async () => {
+    const { advance } = fakeFrames();
+    const { panel, button, close } = addSelectionUi('project-sblt-cup', 'theme-lamp');
+    const content = buildRoomContent();
+    const mounted = await mountRoom(root, content, undefined, true, undefined, async () => roomEffects);
+    cleanups.push(mounted.dispose);
+    const realSetTimeout = window.setTimeout;
+    const realClearTimeout = window.clearTimeout;
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const schedule = vi.spyOn(window, 'setTimeout');
+    const cancel = vi.spyOn(window, 'clearTimeout');
+    const lastWatchdog = () => schedule.mock.results[schedule.mock.calls.findLastIndex(([, delay]) => delay === 2_000)]?.value;
+    try {
+      button('project-sblt-cup').click();
+      const first = lastWatchdog();
+      expect(first).toBeDefined();
+      await vi.advanceTimersByTimeAsync(1_500);
+      button('theme-lamp').click();
+      const second = lastWatchdog();
+      expect(second).toBeDefined();
+      expect(second).not.toBe(first);
+      expect(cancel).toHaveBeenCalledWith(first);
+      await vi.advanceTimersByTimeAsync(500);
+      expect(panel.hidden).toBe(true);
+      advance(820);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(panel.querySelector('h2')?.textContent).toBe(content['theme-lamp'].title);
+      expect(panel.hidden).toBe(false);
+      expect(cancel).toHaveBeenCalledWith(second);
+      close.click();
+
+      button('theme-lamp').click();
+      const third = lastWatchdog();
+      expect(third).not.toBe(second);
+      expect(pressKey('Escape')).toBe(true);
+      expect(cancel).toHaveBeenCalledWith(third);
+
+      button('theme-lamp').click();
+      const fourth = lastWatchdog();
+      expect(fourth).not.toBe(third);
+      mounted.dispose();
+      expect(cancel).toHaveBeenCalledWith(fourth);
+      await vi.advanceTimersByTimeAsync(2_500);
+      expect(panel.hidden).toBe(true);
+    } finally {
+      schedule.mockRestore();
+      cancel.mockRestore();
+      vi.useRealTimers();
+      window.setTimeout = realSetTimeout;
+      window.clearTimeout = realClearTimeout;
+    }
+  });
+
+  it('opens a pending selection in the shared list when WebGL is lost', async () => {
+    const id = 'project-sblt-cup';
+    const { panel, button } = addSelectionUi(id);
+    const content = buildRoomContent();
+    const ui = bindRoomUi(root, content);
+    cleanups.push(ui.dispose);
+    const pending = Promise.withResolvers<typeof roomEffects>();
+    const createEffects = vi.spyOn(roomEffects, 'createEffects');
+    const mounted = await mountRoom(root, content, ui, true, undefined, () => pending.promise);
+    cleanups.push(mounted.dispose);
+    button(id).click();
+    expect(panel.hidden).toBe(true);
+    canvas.dispatchEvent(new Event('webglcontextlost', { cancelable: true }));
+    expect(root.classList.contains('room--3d')).toBe(false);
+    expect(panel.hidden).toBe(false);
+    expect(panel.querySelector('h2')?.textContent).toBe(content[id].title);
+    pending.resolve(roomEffects);
+    await pending.promise;
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(createEffects).not.toHaveBeenCalled();
+  });
+
   it('retries an effects import that failed once and plays the next selection', async () => {
     const { advance } = fakeFrames();
     const id = 'project-sblt-cup';
@@ -1666,6 +1828,9 @@ describe('mountRoom', () => {
     cleanups.push(firstVisit.dispose);
     expect(root.querySelector('#room-intro-skip')).not.toBeNull();
     expect(window).not.toHaveProperty('__room');
+    for (const key of ['mode', 'setMode', 'player', 'teleport', 'effectState', 'wallsHidden']) {
+      expect(window, key).not.toHaveProperty(key);
+    }
     firstVisit.dispose();
     history.replaceState(null, '', '/room/?room-test&room-intro');
     cleanups.push((await mountRoom(root, {}, undefined, true)).dispose);
