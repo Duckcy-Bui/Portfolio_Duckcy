@@ -21,6 +21,13 @@ const roomJson = serializeRoomData(content);
     <div id="room-stage" hidden>
       <canvas id="room-canvas" aria-hidden="true"></canvas>
       <div id="room-hover-label" aria-hidden="true" hidden></div>
+      <nav id="room-chips" aria-label="Rooms">
+        <button type="button" data-room="hall" aria-pressed="false">Hall</button>
+        <button type="button" data-room="duckcy" aria-pressed="false">Duckcy's room</button>
+        <button type="button" data-room="skills" aria-pressed="false">Skills</button>
+        <button type="button" data-room="projects" aria-pressed="false">Projects</button>
+        <button type="button" data-room="experience" aria-pressed="false">Experience</button>
+      </nav>
     </div>
 
     <noscript><p>Use the links below to explore the 2D portfolio pages.</p></noscript>

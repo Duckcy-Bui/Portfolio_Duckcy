@@ -1,15 +1,16 @@
-import { WebGLRenderer } from 'three';
+import { Vector3, WebGLRenderer } from 'three';
 import { bindRoomUi } from './a11y';
-import { createCameraRig } from './camera';
+import { createCameraRig, wallsToHide } from './camera';
 import { createDuckController, type DuckEvent, type DuckState } from './duck';
 import { renderPolicy } from './gate';
+import { HOUSE, type RoomId } from './house';
 import { startRoomIntro } from './intro';
 import { loadModels, type LoadReport } from './loader';
 import { MODEL_URLS } from './models';
 import { motionReduced, onMotionChange } from './motion';
 import { createPicker, createRoomHitTest } from './picking';
 import { getObject, ROOM_OBJECTS } from './registry';
-import { applyThemeScene, createScene, disposeScene, highlightRoomObject, replaceRoomModel } from './scene';
+import { applyThemeScene, createScene, disposeScene, highlightRoomObject, replaceRoomModel, setWallCutaway } from './scene';
 import { createScreenPicker } from './screen-picking';
 import { themeScene } from './theme-scene';
 import type { PanelContent } from './types';
@@ -106,10 +107,27 @@ export async function mountRoom(
     let reduced = motionReduced(doc, win);
     const rig = createCameraRig(camera, canvas, reduced);
     cleanups.push(() => rig.dispose());
-    if (quality.onDemand) {
-      rig.controls.addEventListener('change', requestFrame);
-      cleanups.push(() => rig.controls.removeEventListener('change', requestFrame));
-    }
+    const { minX, maxX, minZ, maxZ } = HOUSE.bounds;
+    // Tính đến góc xa nhất khi orbit đã zoom ra và pan lệch khỏi mép nhà.
+    parts.fog.near = rig.controls.maxDistance + Math.hypot(maxX - minX + 1, HOUSE.height, maxZ - minZ + 1);
+    camera.far = Math.max(camera.far, parts.fog.near + HOUSE.height);
+    parts.fog.far = camera.far;
+
+    const lastCutawayPosition = new Vector3(Infinity, Infinity, Infinity);
+    const lastCutawayTarget = new Vector3();
+    const syncCutaway = () => {
+      const target = rig.controls.target;
+      if (lastCutawayPosition.equals(camera.position) && lastCutawayTarget.equals(target)) return;
+      lastCutawayPosition.copy(camera.position);
+      lastCutawayTarget.copy(target);
+      setWallCutaway(parts, wallsToHide(camera.position, target));
+    };
+    const onCameraChange = () => {
+      if (rig.controls.enabled || rig.isFlying()) syncCutaway();
+      requestFrame();
+    };
+    rig.controls.addEventListener('change', onCameraChange);
+    cleanups.push(() => rig.controls.removeEventListener('change', onCameraChange));
 
     const duckId = ROOM_OBJECTS.find(({ kind }) => kind === 'duck')?.id;
     const duckGroup = duckId ? parts.objects.get(duckId) : undefined;
@@ -179,6 +197,7 @@ export async function mountRoom(
 
     const ui = sharedUi ?? bindRoomUi(root, content);
     if (!sharedUi) cleanups.push(ui.dispose);
+    ui.setRoom(null);
     const label = stage.querySelector<HTMLElement>('#room-hover-label');
     let hovered: string | null = null;
     let focused: string | null = null;
@@ -268,31 +287,41 @@ export async function mountRoom(
       return modelBatch;
     };
 
-    const flyTo = (id: string | null) => {
+    const moveCamera = (flight: () => Promise<void>) => {
       stopIntro(false);
-      void rig.flyTo(id).catch((error) => console.warn('room: không đổi được góc nhìn', error));
+      void flight().catch((error) => console.warn('room: không đổi được góc nhìn', error));
       requestFrame();
     };
+    const flyToRoom = (room: RoomId | null) => {
+      ui.setRoom(room);
+      moveCamera(() => rig.flyToRoom(room));
+    };
+    cleanups.push(ui.onRoom(flyToRoom));
     cleanups.push(ui.connect({
       onActivate: (id) => {
         if (id === duckId) sendDuck({ type: 'click' });
-        flyTo(id);
+        moveCamera(() => rig.flyTo(id));
       },
-      onClose: () => flyTo(null),
+      onClose: () => flyToRoom(null),
       onFocus: (id) => { focused = id; updateHighlight(); requestFrame(); },
       onBlur: () => { focused = null; updateHighlight(); requestFrame(); },
     }));
     const introPointerDowns = new WeakSet<Event>();
     cleanups.push(createPicker({
-      canvas, camera, roots: pickingRoots, hitTest, onSelect: ui.open,
+      canvas, camera, roots: pickingRoots, hitTest,
+      onSelect: (id) => {
+        const room = HOUSE.rooms.find((room) => room.id === id);
+        if (room) flyToRoom(room.id);
+        else ui.open(id);
+      },
       canPick: (event) => !intro && !introPointerDowns.has(event),
       onHover: (id) => {
-        hovered = id;
-        if (!reduced && id === duckId) sendDuck({ type: 'click' });
+        hovered = id && parts.objects.has(id) ? id : null;
+        if (!reduced && hovered === duckId) sendDuck({ type: 'click' });
         updateHighlight();
         requestFrame();
       },
-      onMiss: () => { if (ui.isOpen()) ui.close(); else flyTo(null); },
+      onMiss: () => { if (ui.isOpen()) ui.close(); else flyToRoom(null); },
     }).dispose);
 
     let pixelRatio = 0;
@@ -319,7 +348,7 @@ export async function mountRoom(
       syncDpr();
       render.setSize(width, height, false);
       camera.aspect = width / height;
-      camera.zoom = Math.min(1, camera.aspect);
+      camera.zoom = Math.min(1.6, camera.aspect / 0.5);
       camera.updateProjectionMatrix();
       requestFrame();
     };
@@ -363,7 +392,7 @@ export async function mountRoom(
       if ([...dialogs].some((dialog) => !dialog.closest('[hidden], [aria-hidden="true"], [inert]'))) return;
       event.preventDefault();
       if (intro) stopIntro();
-      else flyTo(null);
+      else flyToRoom(null);
     });
 
     let sinceChatCheck = 0;
@@ -388,6 +417,7 @@ export async function mountRoom(
       }
       if (duck?.update(dt / 1000)) hitTest.invalidatePose();
       rig.controls.update();
+      syncCutaway();
       render.render(scene, camera);
       if (++frames === 1) {
         root.dataset.roomReady = 'true';

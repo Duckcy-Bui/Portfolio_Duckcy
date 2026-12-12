@@ -1,101 +1,93 @@
-import { MathUtils, type PerspectiveCamera, Vector3 } from 'three';
+import { Box3, MathUtils, Matrix4, Quaternion, Ray, type PerspectiveCamera, Vector3 } from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
-import { getObject, ROOM_OBJECTS } from './registry';
-import { ROOM_WALL_HEIGHT } from './scene';
+import { HOUSE, type RoomId } from './house';
+import { getObject } from './registry';
 import type { RoomObjectDef } from './types';
 
-interface CameraPose {
+export interface CameraPose {
   position: [number, number, number];
   target: [number, number, number];
 }
 
-const overview: CameraPose = { position: [0, 6.8, 2.8], target: [0, 0.25, 0] };
 const flightDuration = 600;
-const halfOrbit = Math.PI / 2;
-const cameraRoomLimit = 2.8;
-const clearance = 0.15;
-const alternateAzimuths = Array.from({ length: 25 }, (_, index) => (index - 12) * Math.PI / 24);
-const elevations = [Math.atan(0.35), Math.PI / 6, Math.PI / 4, Math.PI / 3, 5 * Math.PI / 12, 4 * Math.PI / 9];
-export const MIN_CAMERA_DISTANCE = 0.85;
+const minHeight = HOUSE.height + 0.6;
+const targetMargin = 1;
+const { minX, maxX, minZ, maxZ } = HOUSE.bounds;
+const houseDiagonal = Math.hypot(maxX - minX, maxZ - minZ);
+const overviewAngle = Math.atan(1 / 3);
+const overviewRise = Math.cos(overviewAngle);
+const overviewRun = Math.sin(overviewAngle);
+const narrowAspect = 0.5;
+// Dùng cùng trường nhìn thẳng đứng 52° của camera trong scene.ts.
+const halfVerticalFov = MathUtils.degToRad(26);
+const wallBoxes = HOUSE.walls.map(({ id, rect, height }) => ({
+  id,
+  box: new Box3(new Vector3(rect.minX, 0, rect.minZ), new Vector3(rect.maxX, height, rect.maxZ)),
+}));
+export const MIN_CAMERA_DISTANCE = minHeight - HOUSE.height / 2;
+
+export function overviewPose(focus: RoomId | null): CameraPose {
+  const { minX, maxX, minZ, maxZ } = HOUSE.rooms.find(({ id }) => id === focus)?.bounds ?? HOUSE.bounds;
+  const target: CameraPose['target'] = [(minX + maxX) / 2, HOUSE.height / 2, (minZ + maxZ) / 2];
+  const halfDepth = (maxZ - minZ) / 2;
+  const halfHeight = HOUSE.height / 2;
+  // Bù chiều sâu của góc gần nhất và chừa lề ở khung nhìn dọc.
+  const depth = halfDepth * overviewRun + halfHeight * overviewRise;
+  const verticalExtent = halfDepth * overviewRise + halfHeight * overviewRun;
+  const horizontalExtent = (maxX - minX) / 2 / narrowAspect;
+  const distance = depth + 1.08 * Math.max(verticalExtent, horizontalExtent) / Math.tan(halfVerticalFov);
+  return {
+    position: [target[0], target[1] + distance * overviewRise, target[2] + distance * overviewRun],
+    target,
+  };
+}
+
+export function clampOverviewCamera(position: Vector3, target: Vector3): void {
+  const x = MathUtils.clamp(target.x, minX - targetMargin, maxX + targetMargin);
+  const y = MathUtils.clamp(target.y, 0, HOUSE.height);
+  const z = MathUtils.clamp(target.z, minZ - targetMargin, maxZ + targetMargin);
+  position.x += x - target.x;
+  position.y = Math.max(minHeight, position.y + y - target.y);
+  position.z += z - target.z;
+  target.set(x, y, z);
+}
+
+export function wallsToHide(camera: Vector3, focus: Vector3): Set<string> {
+  const hidden = new Set<string>();
+  const direction = new Vector3().subVectors(focus, camera);
+  const length = direction.length();
+  if (length === 0) return hidden;
+  const ray = new Ray(camera, direction.divideScalar(length));
+  const hit = new Vector3();
+  for (const { id, box } of wallBoxes) {
+    if (box.containsPoint(camera) || (ray.intersectBox(box, hit) && camera.distanceToSquared(hit) <= length * length)) hidden.add(id);
+  }
+  return hidden;
+}
 
 export function ease(t: number): number {
   const progress = MathUtils.clamp(t, 0, 1);
   return progress * progress * (3 - 2 * progress);
 }
 
-function getFootprint(def: RoomObjectDef) {
-  const [x, y, z] = def.position;
-  const [width, height, depth] = def.size;
-  const cos = Math.abs(Math.cos(def.rotationY));
-  const sin = Math.abs(Math.sin(def.rotationY));
-  const halfWidth = (width * cos + depth * sin) / 2;
-  const halfDepth = (depth * cos + width * sin) / 2;
-  return { id: def.id, minX: x - halfWidth, maxX: x + halfWidth, minZ: z - halfDepth, maxZ: z + halfDepth, top: y + height };
-}
-
-type Footprint = ReturnType<typeof getFootprint>;
-const roomFootprints = ROOM_OBJECTS.map(getFootprint);
-
-function insideClearance([x, y, z]: CameraPose['position'], box: Footprint): boolean {
-  return y <= box.top + clearance
-    && x >= box.minX - clearance && x <= box.maxX + clearance
-    && z >= box.minZ - clearance && z <= box.maxZ + clearance;
-}
-
-function blocksLookAt(from: CameraPose['position'], target: CameraPose['target'], box: Footprint): boolean {
-  if (box.top < target[1]) return false;
-
-  // Chỉ kiểm phần đoạn nhìn thấp hơn mặt trên, kể cả khi máy ảnh cao hơn vật cản.
-  let enter = Math.max(0, (from[1] - box.top) / (from[1] - target[1]));
-  let exit = 1;
-  for (const [axis, min, max] of [[0, box.minX, box.maxX], [2, box.minZ, box.maxZ]] as const) {
-    const delta = target[axis] - from[axis];
-    if (Math.abs(delta) < 1e-10) {
-      if (from[axis] < min || from[axis] > max) return false;
-    } else {
-      const first = (min - from[axis]) / delta;
-      const last = (max - from[axis]) / delta;
-      enter = Math.max(enter, Math.min(first, last));
-      exit = Math.min(exit, Math.max(first, last));
-      if (enter > exit) return false;
-    }
-  }
-  return enter <= exit;
-}
-
-function signedAngle(angle: number): number {
-  return Math.atan2(Math.sin(angle), Math.cos(angle));
-}
-
 export function flightTarget(def: RoomObjectDef, approachAzimuth = def.rotationY): CameraPose {
   const [x, y, z] = def.position;
   const [width, height, depth] = def.size;
-  const target: CameraPose['target'] = [x, y + height / 2, z];
-  const distance = Math.max(MIN_CAMERA_DISTANCE, 1.6 * Math.max(width, depth));
-  const preferred = signedAngle(approachAzimuth);
-  const facing = signedAngle(def.rotationY);
-  const alternatives = [...alternateAzimuths].sort((a, b) => Math.abs(signedAngle(a - preferred)) - Math.abs(signedAngle(b - preferred)));
-  const azimuths = new Set([preferred, facing, ...alternatives].map((angle) => Math.max(-halfOrbit, Math.min(halfOrbit, angle))));
-  const ownFootprint = getFootprint(def);
-  const others = roomFootprints.filter(({ id }) => id !== def.id);
-
-  // Giữ bán kính bay và thử góc cao hơn nếu các điểm thấp bị che hoặc sát tường.
-  for (const elevation of elevations) {
-    const radius = Math.cos(elevation) * distance;
-    const cameraY = target[1] + Math.sin(elevation) * distance;
-    for (const azimuth of azimuths) {
-      const position: CameraPose['position'] = [x + Math.sin(azimuth) * radius, cameraY, z + Math.cos(azimuth) * radius];
-      if (Math.abs(position[0]) > cameraRoomLimit || Math.abs(position[2]) > cameraRoomLimit) continue;
-      if (insideClearance(position, ownFootprint)) continue;
-      if (others.some((box) => insideClearance(position, box) || blocksLookAt(position, target, box))) continue;
-      return { position, target };
-    }
-  }
-  throw new Error(`No clear camera position for room object ${def.id}.`);
+  const radius = Math.max(width, depth);
+  return {
+    position: [
+      x + Math.sin(approachAzimuth) * radius,
+      Math.max(minHeight + HOUSE.wallThickness, y + height + MIN_CAMERA_DISTANCE),
+      z + Math.cos(approachAzimuth) * radius,
+    ],
+    target: [x, y + height / 2, z],
+  };
 }
 
 export interface CameraRig {
   flyTo(id: string | null): Promise<void>;
+  flyToRoom(room: RoomId | null): Promise<void>;
+  setEnabled(enabled: boolean): void;
   isFlying(): boolean;
   setReduced(v: boolean): void;
   dispose(): void;
@@ -108,129 +100,163 @@ export function createCameraRig(camera: PerspectiveCamera, domElement: HTMLEleme
   controls.enableDamping = !reduced;
   controls.zoomToCursor = true;
   controls.minDistance = MIN_CAMERA_DISTANCE;
-  controls.maxDistance = 8;
-  controls.minPolarAngle = 0.12;
-  controls.maxPolarAngle = Math.PI / 2 - 0.08;
-  controls.minAzimuthAngle = -halfOrbit;
-  controls.maxAzimuthAngle = halfOrbit;
+  controls.maxDistance = 2.6 * houseDiagonal;
+  controls.minPolarAngle = Math.atan2(HOUSE.wallThickness, houseDiagonal);
+  controls.maxPolarAngle = Math.atan2(houseDiagonal, minHeight - HOUSE.height);
   controls.listenToKeyEvents(domElement);
 
-  const minTarget = new Vector3(-3, 0, -3);
-  const maxTarget = new Vector3(3, ROOM_WALL_HEIGHT, 3);
-  const correction = new Vector3();
-  // Zoom theo con trỏ có thể lệch ở đúng mép sàn; Task 10 xử lý phần tinh chỉnh này.
-  const clampTarget = () => {
+  let enabled = true;
+  let disposed = false;
+  let stopFlight: ((complete: boolean) => void) | undefined;
+  const updateOrbit = controls.update.bind(controls);
+  const constrainOrbit = () => {
     if (!controls.enabled) return;
-    correction.copy(controls.target).negate();
-    controls.target.clamp(minTarget, maxTarget);
-    camera.position.add(correction.add(controls.target));
+    const { x, y, z } = camera.position;
+    const { x: tx, y: ty, z: tz } = controls.target;
+    clampOverviewCamera(camera.position, controls.target);
+    if (camera.position.x !== x || camera.position.y !== y || camera.position.z !== z
+      || controls.target.x !== tx || controls.target.y !== ty || controls.target.z !== tz) {
+      camera.lookAt(controls.target);
+      camera.updateMatrixWorld(true);
+    }
   };
-  controls.addEventListener('change', clampTarget);
+  controls.addEventListener('change', constrainOrbit);
+  controls.update = (delta) => {
+    // Khi đang bay hoặc Đi bộ sở hữu camera, OrbitControls không được sửa tư thế.
+    if (!controls.enabled) return false;
+    const changed = updateOrbit(delta);
+    if (!changed) constrainOrbit();
+    return changed;
+  };
 
+  const notifyPose = () => {
+    camera.updateMatrixWorld(true);
+    controls.dispatchEvent({ type: 'change' });
+  };
   const snap = (pose: CameraPose) => {
     camera.position.fromArray(pose.position);
     controls.target.fromArray(pose.target);
-    const wasEnabled = controls.enabled;
+    camera.lookAt(controls.target);
+    notifyPose();
+  };
+  const restoreControls = () => {
+    controls.enabled = enabled && !disposed;
+    controls.enableDamping = !reduced;
+  };
+  const clearMomentum = () => {
+    const position = camera.position.clone();
+    const orientation = camera.quaternion.clone();
+    const target = controls.target.clone();
+    const zoom = camera.zoom;
     controls.enabled = false;
+    controls.enableDamping = false;
+    // Xả quán tính rồi trả lại đúng tư thế đang hiển thị, trước khi vẽ khung kế.
     try {
-      controls.update();
+      updateOrbit();
     } finally {
-      controls.enabled = wasEnabled;
+      camera.position.copy(position);
+      camera.quaternion.copy(orientation);
+      controls.target.copy(target);
+      if (camera.zoom !== zoom) {
+        camera.zoom = zoom;
+        camera.updateProjectionMatrix();
+      }
+      camera.updateMatrixWorld(true);
     }
   };
-  snap(overview);
 
-  let disposed = false;
-  let stopFlight: ((complete: boolean) => void) | undefined;
+  snap(overviewPose(null));
+  controls.saveState();
 
+  const fly = async (pose: CameraPose) => {
+    if (!enabled || disposed) return;
+    stopFlight?.(false);
+    constrainOrbit();
+    clearMomentum();
+    if (reduced || !win) {
+      restoreControls();
+      snap(pose);
+      return;
+    }
+
+    const fromPosition = camera.position.clone();
+    const fromTarget = controls.target.clone();
+    const fromRotation = camera.quaternion.clone();
+    const toPosition = new Vector3(...pose.position);
+    const toTarget = new Vector3(...pose.target);
+    const toRotation = new Quaternion().setFromRotationMatrix(new Matrix4().lookAt(toPosition, toTarget, camera.up));
+
+    await new Promise<void>((resolve) => {
+      let frame = 0;
+      const start = win.performance.now();
+      stopFlight = (complete) => {
+        win.cancelAnimationFrame(frame);
+        stopFlight = undefined;
+        restoreControls();
+        if (complete) snap(pose);
+        resolve();
+      };
+      const update = (now: number) => {
+        const progress = (now - start) / flightDuration;
+        if (progress >= 1) {
+          stopFlight?.(true);
+          return;
+        }
+        const eased = ease(progress);
+        camera.position.lerpVectors(fromPosition, toPosition, eased);
+        controls.target.lerpVectors(fromTarget, toTarget, eased);
+        // Slerp giữ cung xoay ngắn qua đường nối -π/π.
+        camera.quaternion.slerpQuaternions(fromRotation, toRotation, eased);
+        notifyPose();
+        frame = win.requestAnimationFrame(update);
+      };
+      notifyPose();
+      frame = win.requestAnimationFrame(update);
+    });
+  };
+
+  const flyToRoom = (room: RoomId | null) => fly(overviewPose(room));
   return {
     controls,
     isFlying: () => stopFlight !== undefined,
+    flyToRoom,
     async flyTo(id) {
-      if (disposed) return;
-      const object = id === null ? undefined : getObject(id);
-      if (id !== null && !object) return;
-      stopFlight?.(false);
-      const wasEnabled = controls.enabled;
-      const restoreControls = () => {
-        controls.enabled = wasEnabled;
-        controls.enableDamping = !reduced;
-      };
-
-      const fromPosition = camera.position.clone();
-      const fromQuaternion = camera.quaternion.clone();
-      const fromUp = camera.up.clone();
-      const fromZoom = camera.zoom;
-      const fromTarget = controls.target.clone();
-      // Xả quán tính rồi khôi phục tư thế vừa hiển thị trước khi chọn điểm dừng.
-      controls.enabled = false;
-      controls.enableDamping = false;
-      let pose: CameraPose;
-      try {
-        controls.update();
-        camera.position.copy(fromPosition);
-        camera.quaternion.copy(fromQuaternion);
-        camera.up.copy(fromUp);
-        camera.zoom = fromZoom;
-        controls.target.copy(fromTarget);
-        camera.updateProjectionMatrix();
-        camera.updateMatrixWorld();
-        pose = object
-          ? flightTarget(object, Math.atan2(fromPosition.x - object.position[0], fromPosition.z - object.position[2]))
-          : overview;
-        if (reduced || !win) {
-          snap(pose);
-          restoreControls();
-          return;
-        }
-      } catch (error) {
-        restoreControls();
-        throw error;
+      if (id === null) return flyToRoom(null);
+      const object = getObject(id);
+      if (object) {
+        const [x, , z] = object.position;
+        await fly(flightTarget(object, Math.atan2(camera.position.x - x, camera.position.z - z)));
       }
-
-      const toPosition = new Vector3(...pose.position);
-      const toTarget = new Vector3(...pose.target);
-
-      await new Promise<void>((resolve, reject) => {
-        let frame = 0;
-        const start = win.performance.now();
-        stopFlight = (complete) => {
-          win.cancelAnimationFrame(frame);
-          stopFlight = undefined;
-          try {
-            if (complete) snap(pose);
-            resolve();
-          } catch (error) {
-            reject(error);
-          } finally {
-            restoreControls();
-          }
-        };
-        const update = (now: number) => {
-          const progress = (now - start) / flightDuration;
-          if (progress >= 1) {
-            stopFlight?.(true);
-            return;
-          }
-          camera.position.lerpVectors(fromPosition, toPosition, ease(progress));
-          controls.target.lerpVectors(fromTarget, toTarget, ease(progress));
-          controls.update();
-          frame = win.requestAnimationFrame(update);
-        };
-        frame = win.requestAnimationFrame(update);
-      });
+    },
+    setEnabled(value) {
+      if (disposed || value === enabled) return;
+      enabled = value;
+      if (!value) {
+        if (stopFlight) stopFlight(false);
+        else clearMomentum();
+      }
+      restoreControls();
+      if (value) {
+        constrainOrbit();
+        notifyPose();
+      }
     },
     setReduced(value) {
       if (disposed || value === reduced) return;
       reduced = value;
       if (value && stopFlight) stopFlight(true);
-      else controls.enableDamping = !value;
+      else if (enabled) {
+        if (value) clearMomentum();
+        restoreControls();
+        notifyPose();
+      }
     },
     dispose() {
       if (disposed) return;
       disposed = true;
       stopFlight?.(false);
-      controls.removeEventListener('change', clampTarget);
+      controls.enabled = false;
+      controls.removeEventListener('change', constrainOrbit);
       controls.dispose();
     },
   };

@@ -1,4 +1,5 @@
 import { createPanel } from './panel';
+import type { RoomId } from './house';
 import type { PanelContent } from './types';
 
 interface ListHooks {
@@ -39,6 +40,16 @@ export function bindRoomUi(root: HTMLElement, content: Record<string, PanelConte
   let scene: (ListHooks & { onClose(): void }) | undefined;
   const panel = createPanel(root, content, { onClose: () => scene?.onClose() });
   const list = root.querySelector<HTMLElement>('#room-list');
+  const roomNav = root.querySelector<HTMLElement>('#room-chips');
+  const roomButtons = roomNav?.querySelectorAll<HTMLButtonElement>('button[data-room]');
+  const roomHandlers = new Set<(room: RoomId) => void>();
+  const activateRoom = (event: MouseEvent) => {
+    const button = event.target instanceof Element ? event.target.closest<HTMLButtonElement>('button[data-room]') : null;
+    if (!button || button.disabled || !roomNav?.contains(button)) return;
+    const room = button.dataset.room as RoomId;
+    for (const handler of roomHandlers) handler(room);
+  };
+  roomNav?.addEventListener('click', activateRoom);
   const buttons = new Map<string, HTMLButtonElement>();
   list?.querySelectorAll<HTMLButtonElement>('button[data-room-id]').forEach((button) => {
     const id = button.dataset.roomId;
@@ -61,6 +72,13 @@ export function bindRoomUi(root: HTMLElement, content: Record<string, PanelConte
     open,
     close: panel.close,
     isOpen: panel.isOpen,
+    onRoom(handler: (room: RoomId) => void): () => void {
+      roomHandlers.add(handler);
+      return () => { roomHandlers.delete(handler); };
+    },
+    setRoom(room: RoomId | null): void {
+      roomButtons?.forEach((button) => button.setAttribute('aria-pressed', String(button.dataset.room === room)));
+    },
     connect(hooks: ListHooks & { onClose(): void }) {
       scene = hooks;
       const focused = [...buttons].find(([, button]) => button === root.ownerDocument.activeElement);
@@ -70,6 +88,8 @@ export function bindRoomUi(root: HTMLElement, content: Record<string, PanelConte
     dispose() {
       scene = undefined;
       unbind?.();
+      roomNav?.removeEventListener('click', activateRoom);
+      roomHandlers.clear();
       panel.dispose();
     },
   };
