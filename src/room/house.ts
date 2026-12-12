@@ -121,16 +121,26 @@ export const HOUSE: {
   spawn: { x: 0, z: 1, yaw: 0 },
 };
 
-const doorsByWall = new Map(doors.map((door) => [door.wallId, door]));
-const wallSegments = walls.flatMap(({ id, rect }): Rect[] => {
-  const door = doorsByWall.get(id);
-  if (!door) return [{ ...rect }];
+export function doorPieces({ rect }: HouseWall, door: HouseDoor): [left: Rect, opening: Rect, right: Rect] {
   const halfWidth = door.width / 2;
   const [x, z] = door.center;
+  if (door.axis === 'x') {
+    const minX = x - halfWidth;
+    const maxX = x + halfWidth;
+    return [{ ...rect, maxX: minX }, { ...rect, minX, maxX }, { ...rect, minX: maxX }];
+  }
+  const minZ = z - halfWidth;
+  const maxZ = z + halfWidth;
+  return [{ ...rect, maxZ: minZ }, { ...rect, minZ, maxZ }, { ...rect, minZ: maxZ }];
+}
+
+const doorsByWall = new Map(doors.map((door) => [door.wallId, door]));
+const wallSegments = walls.flatMap((wall): Rect[] => {
+  const door = doorsByWall.get(wall.id);
+  if (!door) return [{ ...wall.rect }];
   // HOUSE giữ tường liền theo ID; va chạm trên mặt sàn dùng hai đoạn hai bên cửa.
-  return door.axis === 'x'
-    ? [{ ...rect, maxX: x - halfWidth }, { ...rect, minX: x + halfWidth }]
-    : [{ ...rect, maxZ: z - halfWidth }, { ...rect, minZ: z + halfWidth }];
+  const [left, , right] = doorPieces(wall, door);
+  return [left, right];
 });
 
 const objectFootprints = ROOM_OBJECTS.map(({ position: [x, , z], size: [width, , depth], rotationY }) => {
