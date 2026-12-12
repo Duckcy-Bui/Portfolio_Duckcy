@@ -558,10 +558,15 @@ describe('mountRoom', () => {
     const lid = box.getObjectByName('room-intro-lid')!;
     const duck = scene.getObjectByName('duck')!;
     const begin = hook.cameraPose();
+    const duckPosition = getObject('duck')!.position;
+    const end = roomCamera.overviewPose(null);
+    expect(box.getWorldPosition(new Vector3()).toArray()).toEqual(duckPosition);
+    expect(begin.target[0]).toBeCloseTo(duckPosition[0]);
+    expect(begin.target[2]).toBeCloseTo(duckPosition[2]);
     const duckY = () => { duck.updateWorldMatrix(true, false); return duck.matrixWorld.elements[13]; };
     const low = duckY();
     expect(low).toBeLessThan(0);
-    expect(begin.position[1]).toBeGreaterThan(HOUSE.height + 0.6);
+    expect(begin.position[1]).toBeGreaterThan(end.position[1]);
     expect(localStorage.getItem(introKey)).toBe('1');
     expect(root.querySelector('button#room-intro-skip')?.textContent).toBe('Skip intro');
     await hook.loadModels({});
@@ -569,12 +574,14 @@ describe('mountRoom', () => {
     const earlyFrames = hook.frames();
     const earlyPose = hook.cameraPose();
     expect(lid.rotation.x).not.toBe(0);
+    expect(earlyPose.position[1]).toBeLessThan(begin.position[1]);
+    expect(earlyPose.position[1]).toBeGreaterThan(end.position[1]);
     advance(600);
     expect(hook.frames()).toBeGreaterThan(earlyFrames + 1);
     expect(hook.cameraPose()).not.toEqual(earlyPose);
     expect(duckY()).toBeGreaterThan(low);
     advance(1_500);
-    expectPose(hook.cameraPose(), roomCamera.overviewPose(null));
+    expectPose(hook.cameraPose(), end);
     expect(scene.getObjectByName('room-intro-box')).toBeUndefined();
     expect(duck.parent).toBe(scene);
     expect(root.querySelector('#room-intro-skip')).toBeNull();
@@ -606,6 +613,21 @@ describe('mountRoom', () => {
     const returning = await mountRoom(root, {});
     cleanups.push(returning.dispose);
     expect(root.querySelector('#room-intro-skip')).toBeNull();
+  });
+
+  it('ignores intro hook parameters in the release build', async () => {
+    vi.stubEnv('MODE', 'production');
+    history.replaceState(null, '', '/room/?room-test');
+    localStorage.removeItem(introKey);
+    const firstVisit = await mountRoom(root, {}, undefined, true);
+    cleanups.push(firstVisit.dispose);
+    expect(root.querySelector('#room-intro-skip')).not.toBeNull();
+    expect(window).not.toHaveProperty('__room');
+    firstVisit.dispose();
+    history.replaceState(null, '', '/room/?room-test&room-intro');
+    cleanups.push((await mountRoom(root, {}, undefined, true)).dispose);
+    expect(root.querySelector('#room-intro-skip')).toBeNull();
+    expect(window).not.toHaveProperty('__room');
   });
 
   it.each(['reduced', 'storage getter', 'storage write'] as const)('does not start or mark the intro when %s blocks it', async (mode) => {
@@ -644,6 +666,22 @@ describe('mountRoom', () => {
     expect(root.querySelector('#room-intro-skip')).toBeNull();
     if (method === 'pointer') expect(hook.cameraPose()).toEqual(controlsPose);
     else expectPose(hook.cameraPose(), roomCamera.overviewPose(null));
+  });
+
+  it('lands at overview when motion is reduced midway through the intro', async () => {
+    const { advance } = fakeFrames();
+    enableIntro();
+    cleanups.push((await mountRoom(root, {}, undefined, true)).dispose);
+    advance(400);
+    const overview = roomCamera.overviewPose(null);
+    const hook = window.__room!;
+    expect(hook.cameraPose().position[1]).toBeGreaterThan(overview.position[1]);
+    document.documentElement.dataset.motionPreference = 'paused';
+    await Promise.resolve();
+    expect(root.querySelector('#room-intro-skip')).toBeNull();
+    expectPose(hook.cameraPose(), overview);
+    advance(800);
+    expectPose(hook.cameraPose(), overview);
   });
 
   it('keeps app tests independent of models on disk', async () => {
@@ -689,7 +727,6 @@ describe('mountRoom', () => {
     expect.soft(panel.hidden).toBe(true);
 
     scene.updateMatrixWorld(true);
-    aimAtObject(scene, camera, 'duck');
     const duckPoint = hook.screenPoint('duck')!;
     expect(duckPoint).not.toBeNull();
     tap(duckPoint);

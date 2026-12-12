@@ -1,6 +1,6 @@
 import { Vector3, WebGLRenderer } from 'three';
 import { bindRoomUi } from './a11y';
-import { createCameraRig, wallsToHide } from './camera';
+import { createCameraRig, overviewPose, wallsToHide } from './camera';
 import { createDuckController, type DuckEvent, type DuckState } from './duck';
 import { renderPolicy } from './gate';
 import { HOUSE, type RoomId } from './house';
@@ -402,7 +402,10 @@ export async function mountRoom(
       lastFrameTime = now;
       if (introPending) {
         introPending = false;
-        if (duckGroup) intro = startRoomIntro({ stage, duck: duckGroup, camera, target: rig.controls.target, reduced, onSkip: () => stopIntro() });
+        if (duckGroup) intro = startRoomIntro({
+          stage, duck: duckGroup, camera, target: rig.controls.target, reduced,
+          onSkip: () => stopIntro(), endPose: overviewPose(null),
+        });
       }
       if (intro) {
         if (!intro.update(dt)) stopIntro();
