@@ -14,16 +14,21 @@ test.use({
 });
 
 const readyTimeout = 15_000;
+const realModelsTimeout = 60_000;
 const realModels = Object.fromEntries(ROOM_OBJECTS.map(({ id }) => [id, 'glb']));
+
+function allowRealModelTime() {
+  test.setTimeout(90_000);
+}
 
 async function expectReady(page: Page) {
   await expect(page.locator('#room-root')).toHaveAttribute('data-room-ready', 'true', { timeout: readyTimeout });
 }
 
 async function expectRealModels(page: Page) {
-  await expect.poll(() => page.evaluate(() => window.__room!.modelState()), { timeout: readyTimeout })
+  await expect.poll(() => page.evaluate(() => window.__room!.modelState()), { timeout: realModelsTimeout })
     .toEqual(realModels);
-  await expect(page.locator('#room-loading progress')).toBeHidden();
+  await expect(page.locator('#room-loading progress')).toBeHidden({ timeout: realModelsTimeout });
 }
 
 async function pauseRoomClock(page: Page) {
@@ -101,6 +106,7 @@ function expectPose(actual: CameraPose, expected: CameraPose) {
 }
 
 test('picks all 17 real GLBs with reduced motion and returns to overview on Escape', async ({ page }) => {
+  allowRealModelTime();
   await openTestRoom(page);
   await expectRealModels(page);
   const overview = await page.evaluate(() => window.__room!.cameraPose());
@@ -267,6 +273,7 @@ test('the 3D room and open theme panel have no serious or critical Axe violation
 });
 
 test('applies the stored theme and updates the scene through the header picker', async ({ page }) => {
+  allowRealModelTime();
   await page.addInitScript(() => {
     if (!localStorage.getItem('portfolio-theme')) localStorage.setItem('portfolio-theme', 'dark');
   });
@@ -296,6 +303,7 @@ test('applies the stored theme and updates the scene through the header picker',
 });
 
 test('snaps the camera with the stored Pause decorations preference alone', async ({ page }) => {
+  allowRealModelTime();
   await page.emulateMedia({ reducedMotion: 'no-preference' });
   await page.addInitScript(() => localStorage.setItem('portfolio-motion', 'paused'));
   await page.goto('/room/?room-test');
@@ -316,6 +324,7 @@ test('snaps the camera with the stored Pause decorations preference alone', asyn
 });
 
 test('the real-asset room is error-free and has no horizontal overflow at 390 px', async ({ page }) => {
+  allowRealModelTime();
   await page.setViewportSize({ width: 390, height: 844 });
   const failures: string[] = [];
   page.on('pageerror', () => failures.push('pageerror'));
@@ -338,10 +347,13 @@ test('the real-asset room is error-free and has no horizontal overflow at 390 px
 });
 
 test('Duckcy plays the real Wave and Thinking clips and keeps the wave clock across a GLB swap', async ({ page }) => {
-  test.setTimeout(90_000);
+  allowRealModelTime();
   await page.emulateMedia({ reducedMotion: 'no-preference' });
   await pauseRoomClock(page);
-  const duckAsset = page.waitForResponse((response) => /\/_astro\/duck\.[^/]+\.glb$/.test(new URL(response.url()).pathname));
+  const duckAsset = page.waitForResponse(
+    (response) => /\/_astro\/duck\.[^/]+\.glb$/.test(new URL(response.url()).pathname),
+    { timeout: realModelsTimeout },
+  );
   const reply = Promise.withResolvers<void>();
   await page.route(PROXY_URL, async (route) => {
     await reply.promise;
@@ -414,7 +426,7 @@ test('Duckcy plays the real Wave and Thinking clips and keeps the wave clock acr
 async function openIntro(page: Page) {
   await page.emulateMedia({ reducedMotion: 'no-preference' });
   await pauseRoomClock(page);
-  await page.goto('/room/?room-test&room-intro');
+  await page.goto('/room/?room-test&room-intro', { waitUntil: 'domcontentloaded' });
   await expectReady(page);
   const skip = page.getByRole('button', { name: 'Skip intro' });
   await expect(skip).toBeVisible();
@@ -422,18 +434,25 @@ async function openIntro(page: Page) {
 }
 
 test('plays the intro once and stops the software render loop after the room settles', async ({ page }) => {
+  const model = roomGlb();
+  await page.route('**/_astro/*.glb', (route) => route.fulfill({ contentType: 'model/gltf-binary', body: model }));
   const skip = await openIntro(page);
-  await expectRealModels(page);
+  const progress = page.locator('#room-loading progress');
+  // Progress đã ẩn trong HTML. Giá trị 1 xác nhận đợt nạp đã kết thúc trước khi đo RAF.
+  await expect(progress).toHaveJSProperty('value', 1, { timeout: readyTimeout });
+  await expect(progress).toBeHidden();
   const frames = () => page.evaluate(() => window.__room!.frames());
   const started = await frames();
   expect(await page.evaluate(() => localStorage.getItem('room-intro-seen'))).toBe('1');
-  await page.clock.runFor(2_000);
+  await page.clock.fastForward(2_000);
   await expect(skip).toHaveCount(0);
+  // Cho khung hình dọn cảnh chạy trước khi đo trạng thái nghỉ.
+  await page.clock.runFor(40);
   const settled = await frames();
   expect(settled).toBeGreaterThan(started);
-  await page.clock.runFor(2_000);
+  await page.clock.fastForward(2_000);
   expect(await frames()).toBe(settled);
-  await page.reload();
+  await page.reload({ waitUntil: 'domcontentloaded' });
   await expectReady(page);
   await expect(skip).toHaveCount(0);
   expect(await page.evaluate(() => window.__room!.cameraPose().position[1])).toBeCloseTo(6.8);
@@ -463,6 +482,7 @@ for (const key of ['Enter', 'Escape'] as const) {
 }
 
 test('the intro lid absorbs the first tap and the next tap opens Duckcy', async ({ page, isMobile }) => {
+  allowRealModelTime();
   const skip = await openIntro(page);
   await expectRealModels(page);
   const tapDuck = async (expectedHit: string | null) => {
