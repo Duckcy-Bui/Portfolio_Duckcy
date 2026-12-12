@@ -1,4 +1,4 @@
-import { Raycaster, Vector2, Vector3, type Object3D, type OrthographicCamera, type PerspectiveCamera } from 'three';
+import { Raycaster, SkinnedMesh, Vector2, Vector3, type Object3D, type OrthographicCamera, type PerspectiveCamera } from 'three';
 
 export type PickingCamera = PerspectiveCamera | OrthographicCamera;
 
@@ -13,10 +13,37 @@ export function createRoomHitTest(camera: PickingCamera, roots: Object3D[]) {
   const ray = new Raycaster();
   const point = new Vector2();
   const viewPoint = new Vector3();
-  return (rect: DOMRectReadOnly, x: number, y: number): string | null => {
+  const skins = new Map<Object3D, SkinnedMesh[]>();
+  let poseChanged = false;
+  const invalidatePose = () => { poseChanged = skins.size > 0; };
+  const refreshSkins = () => {
+    skins.clear();
+    for (const root of roots) {
+      const meshes: SkinnedMesh[] = [];
+      root.traverse((object) => { if (object instanceof SkinnedMesh) meshes.push(object); });
+      if (meshes.length) skins.set(root, meshes);
+    }
+    invalidatePose();
+  };
+  const prepare = () => {
+    if (!poseChanged) return;
+    for (const [root, meshes] of skins) {
+      // Cập nhật ma trận joint và bind trước khi tính lại vùng bao của pose hiện tại.
+      root.updateWorldMatrix(true, false);
+      root.updateMatrixWorld(true);
+      for (const mesh of meshes) {
+        mesh.computeBoundingBox();
+        mesh.computeBoundingSphere();
+      }
+    }
+    poseChanged = false;
+  };
+  refreshSkins();
+  const firstHit = (rect: DOMRectReadOnly, x: number, y: number): string | null => {
     if (!rect.width || !rect.height || !Number.isFinite(x) || !Number.isFinite(y)) return null;
     point.set(((x - rect.left) / rect.width) * 2 - 1, 1 - ((y - rect.top) / rect.height) * 2);
     if (Math.abs(point.x) > 1 || Math.abs(point.y) > 1) return null;
+    prepare();
     camera.updateWorldMatrix(true, false);
     ray.setFromCamera(point, camera);
     const hit = ray.intersectObjects(roots, true).find(({ point: hitPoint }) => {
@@ -26,20 +53,22 @@ export function createRoomHitTest(camera: PickingCamera, roots: Object3D[]) {
     });
     return hit ? idFromObject(hit.object) : null;
   };
+  return Object.assign(firstHit, { prepare, invalidatePose, refreshSkins });
 }
 
 interface PickerOptions {
   canvas: HTMLCanvasElement;
   camera: PickingCamera;
   roots: Object3D[];
+  hitTest?: ReturnType<typeof createRoomHitTest>;
   onHover(id: string | null): void;
   onSelect(id: string): void;
   onMiss?(): void;
   raycast?(event: PointerEvent): Object3D | null;
 }
 
-export function createPicker({ canvas, camera, roots, onHover, onSelect, onMiss, raycast }: PickerOptions): { dispose(): void } {
-  const firstHit = createRoomHitTest(camera, roots);
+export function createPicker({ canvas, camera, roots, hitTest, onHover, onSelect, onMiss, raycast }: PickerOptions): { dispose(): void } {
+  const firstHit = hitTest ?? createRoomHitTest(camera, roots);
   const pick = (event: PointerEvent) => {
     if (!raycast) return firstHit(canvas.getBoundingClientRect(), event.clientX, event.clientY);
     const hit = raycast(event);

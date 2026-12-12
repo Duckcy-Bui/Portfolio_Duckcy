@@ -35,8 +35,10 @@ export function projectedGrid(bounds: Box3, camera: Camera, rect: DOMRectReadOnl
   }));
 }
 
-export function createScreenPicker(canvas: HTMLCanvasElement, camera: PickingCamera, objects: ReadonlyMap<string, Object3D>, roots: Object3D[]) {
-  const firstHit = createRoomHitTest(camera, roots);
+export function createScreenPicker(
+  canvas: HTMLCanvasElement, camera: PickingCamera, objects: ReadonlyMap<string, Object3D>, roots: Object3D[],
+  firstHit = createRoomHitTest(camera, roots),
+) {
   return {
     firstHitAt: (x: number, y: number) => firstHit(canvas.getBoundingClientRect(), x, y),
     screenPoint(id: string): ScreenPoint | null {
@@ -44,6 +46,7 @@ export function createScreenPicker(canvas: HTMLCanvasElement, camera: PickingCam
       if (!object) return null;
       const rect = canvas.getBoundingClientRect();
       if (!rect.width || !rect.height) return null;
+      firstHit.prepare();
       camera.updateWorldMatrix(true, false);
       const bounds = new Box3().setFromObject(object);
       const centre = toScreen(bounds.getCenter(new Vector3()), camera, rect);

@@ -3,6 +3,11 @@ import { AnimationMixer, LoopOnce, LoopRepeat, type AnimationAction, type Animat
 export type DuckState = 'idle' | 'wave' | 'think';
 export type DuckEvent = { type: 'click' } | { type: 'waveDone' } | { type: 'chatBusy'; busy: boolean };
 
+interface DuckSnapshot {
+  state: DuckState;
+  elapsed: number;
+}
+
 export function nextDuckState(state: DuckState, ev: DuckEvent): DuckState {
   switch (ev.type) {
     case 'click': return state === 'idle' ? 'wave' : state;
@@ -20,9 +25,12 @@ export function pickClip<T extends { name: string }>(clips: T[], state: DuckStat
 
 const waveDuration = 1.2;
 
-export function createDuckController(group: Group, clips: AnimationClip[], reduced: () => boolean): {
+export function createDuckController(
+  group: Group, clips: AnimationClip[], reduced: () => boolean, initial: DuckSnapshot = { state: 'idle', elapsed: 0 },
+): {
   send(ev: DuckEvent): void;
-  update(dt: number): void;
+  update(dt: number): boolean;
+  snapshot(): DuckSnapshot;
   dispose(): void;
 } {
   const basePosition = group.position.clone();
@@ -32,8 +40,8 @@ export function createDuckController(group: Group, clips: AnimationClip[], reduc
     idle: pickClip(usableClips, 'idle'), wave: pickClip(usableClips, 'wave'), think: pickClip(usableClips, 'think'),
   };
   const mixer = byState.idle || byState.wave || byState.think ? new AnimationMixer(group) : undefined;
-  let state: DuckState = 'idle';
-  let elapsed = 0;
+  let { state, elapsed } = initial;
+  if (state === 'wave') elapsed = Math.min(elapsed, byState.wave?.duration ?? waveDuration);
   let sampledTime = 0;
   let stateChanged = true;
   let hasAnimated = false;
@@ -74,16 +82,18 @@ export function createDuckController(group: Group, clips: AnimationClip[], reduc
 
   return {
     send,
+    snapshot: () => ({ state, elapsed }),
     update(dt) {
-      if (disposed || !Number.isFinite(dt) || dt < 0) return;
+      if (disposed || !Number.isFinite(dt) || dt < 0) return false;
       elapsed += dt;
       const paused = reduced();
       const wave = byState.wave;
       if (state === 'wave' && (paused || !wave) && elapsed >= (wave?.duration ?? waveDuration)) {
         send({ type: 'waveDone' });
       }
-      if (paused) return;
+      if (paused) return false;
       hasAnimated = true;
+      const changed = stateChanged;
       syncPose();
       if (action && mixer) {
         const delta = elapsed - sampledTime;
@@ -94,11 +104,12 @@ export function createDuckController(group: Group, clips: AnimationClip[], reduc
           syncPose();
           mixer.update(0);
         }
-        return;
+        return changed || delta !== 0;
       }
       if (state === 'idle') group.position.y = basePosition.y + 0.035 * (1 - Math.cos(elapsed * Math.PI / 1.2)) / 2;
       if (state === 'wave') group.rotation.y = baseRotation.y + 0.32 * Math.sin(Math.PI * elapsed / waveDuration);
       if (state === 'think') group.rotation.z = baseRotation.z + 0.09 * Math.sin(elapsed * Math.PI / 1.6);
+      return mixer !== undefined && changed;
     },
     dispose() {
       if (disposed) return;

@@ -163,4 +163,15 @@ describe('duck controller', () => {
     expect(group.rotation.y).toBe(0);
     duck.dispose();
   });
+
+  it('clamps carried wave time to the new clip duration', () => {
+    const group = new Group();
+    const wave = new AnimationClip('Wave', 0.4, [new NumberKeyframeTrack('.position[x]', [0, 0.4], [0, 1])]);
+    const duck = createDuckController(group, [wave], () => false, { state: 'wave', elapsed: 0.9 });
+    expect(duck.snapshot()).toEqual({ state: 'wave', elapsed: 0.4 });
+    duck.update(0);
+    expect(duck.snapshot()).toEqual({ state: 'idle', elapsed: 0 });
+    expect(group.position.x).toBe(0);
+    duck.dispose();
+  });
 });

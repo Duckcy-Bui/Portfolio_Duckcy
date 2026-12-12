@@ -6,7 +6,7 @@ import { qualityProfile } from './gate';
 import { loadModels, type LoadReport } from './loader';
 import { MODEL_URLS } from './models';
 import { motionReduced, onMotionChange } from './motion';
-import { createPicker } from './picking';
+import { createPicker, createRoomHitTest } from './picking';
 import { getObject, ROOM_OBJECTS } from './registry';
 import { applyThemeScene, createScene, disposeScene, highlightRoomObject, replaceRoomModel } from './scene';
 import { createScreenPicker } from './screen-picking';
@@ -91,13 +91,22 @@ export async function mountRoom(
     const duckReduced = () => reduced;
     let duck = duckGroup && createDuckController(duckGroup, [], duckReduced);
     cleanups.push(() => duck?.dispose());
-    const messages = doc.querySelector('.chatbot-messages');
-    const syncChatBusy = () => duck?.send({ type: 'chatBusy', busy: messages?.getAttribute('aria-busy') === 'true' });
-    if (messages && duck) {
-      const observer = new MutationObserver(syncChatBusy);
-      observer.observe(messages, { attributes: true, attributeFilter: ['aria-busy'] });
-      cleanups.push(() => observer.disconnect());
+    let messages: Element | null = null;
+    const syncChatBusy = () => duck?.send({ type: 'chatBusy', busy: messages?.isConnected === true && messages.getAttribute('aria-busy') === 'true' });
+    const chatObserver = duck && new MutationObserver(() => {
+      if (messages?.isConnected) syncChatBusy();
+    });
+    const refreshChatLog = () => {
+      const next = doc.querySelector('.chatbot-messages');
+      if (next === messages) return;
+      if (messages) chatObserver?.disconnect();
+      messages = next;
+      if (messages) chatObserver?.observe(messages, { attributes: true, attributeFilter: ['aria-busy'] });
       syncChatBusy();
+    };
+    if (chatObserver) {
+      refreshChatLog();
+      cleanups.push(() => chatObserver.disconnect());
     }
 
     const ui = sharedUi ?? bindRoomUi(root, content);
@@ -131,6 +140,8 @@ export async function mountRoom(
 
     const progress = root.querySelector<HTMLProgressElement>('#room-loading progress');
     cleanups.push(() => { if (progress) progress.hidden = true; });
+    const pickingRoots = [...parts.objects.values(), ...parts.occluders];
+    const hitTest = createRoomHitTest(camera, pickingRoots);
     const modelIds = ROOM_OBJECTS.map(({ id }) => id);
     const urlsById = Object.fromEntries(ROOM_OBJECTS.map(({ id, model }) => [id, MODEL_URLS[model]]));
     let modelBatch = Promise.resolve<LoadReport>({ loaded: [], failed: [] });
@@ -150,12 +161,14 @@ export async function mountRoom(
             try {
               replaceRoomModel(parts, def, model, currentTheme());
               if (id === duckId && duckGroup) {
+                const initial = duck?.snapshot();
                 duck?.dispose();
                 duckGroup.updateWorldMatrix(true, true);
                 // Track GLB gắn với cây model gốc, còn hình giữ chỗ chuyển động theo Group của phòng.
-                duck = createDuckController(clips.length ? model : duckGroup, clips, duckReduced);
+                duck = createDuckController(clips.length ? model : duckGroup, clips, duckReduced, initial);
                 syncChatBusy();
               }
+              hitTest.refreshSkins();
             } finally { updateHighlight(); }
           },
         });
@@ -177,9 +190,8 @@ export async function mountRoom(
       onFocus: (id) => { focused = id; updateHighlight(); },
       onBlur: () => { focused = null; updateHighlight(); },
     }));
-    const pickingRoots = [...parts.objects.values(), ...parts.occluders];
     cleanups.push(createPicker({
-      canvas, camera, roots: pickingRoots, onSelect: ui.open,
+      canvas, camera, roots: pickingRoots, hitTest, onSelect: ui.open,
       onHover: (id) => { hovered = id; updateHighlight(); },
       onMiss: () => { if (ui.isOpen()) ui.close(); else flyTo(null); },
     }).dispose);
@@ -219,11 +231,19 @@ export async function mountRoom(
     let frames = 0;
     let running = false;
     let lastFrameTime: number | undefined;
+    let sinceChatCheck = 0;
     const paused = () => doc.hidden || doc.body.classList.contains('cr-game-open');
     const draw = (now = win.performance.now()) => {
-      const dt = Math.max(0, (now - (lastFrameTime ?? now)) / 1000);
+      const dt = Math.max(0, now - (lastFrameTime ?? now));
       lastFrameTime = now;
-      duck?.update(dt);
+      if (chatObserver) {
+        sinceChatCheck += dt;
+        if (sinceChatCheck >= 500) {
+          sinceChatCheck %= 500;
+          refreshChatLog();
+        }
+      }
+      if (duck?.update(dt / 1000)) hitTest.invalidatePose();
       rig.controls.update();
       render.render(scene, camera);
       if (++frames === 1) {
@@ -255,7 +275,7 @@ export async function mountRoom(
     bodyObserver.observe(doc.body, { attributeFilter: ['class'] });
 
     if (new URLSearchParams(win.location.search).has('room-test')) {
-      const testPicker = createScreenPicker(canvas, camera, parts.objects, pickingRoots);
+      const testPicker = createScreenPicker(canvas, camera, parts.objects, pickingRoots, hitTest);
       const hook: RoomTestHook = {
         screenPoint: (id) => disposed ? null : testPicker.screenPoint(id),
         firstHitAt: (x, y) => disposed ? null : testPicker.firstHitAt(x, y),
