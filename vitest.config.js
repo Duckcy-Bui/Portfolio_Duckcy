@@ -7,6 +7,7 @@ export default defineConfig({
       'tests/cloud-rescue/**/*.test.js',
       'tests/flappy-cloud-game/**/*.test.js',
       'tests/site/**/*.test.ts',
+      'tests/room/**/*.test.ts',
     ],
     setupFiles: ['tests/cloud-rescue/setup.js'],
     clearMocks: true,

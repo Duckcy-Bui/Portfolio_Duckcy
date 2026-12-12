@@ -1,0 +1,261 @@
+#!/usr/bin/env node
+import { spawnSync } from 'node:child_process';
+import { realpathSync, statSync } from 'node:fs';
+import { mkdtemp, readFile, rename, rm } from 'node:fs/promises';
+import { basename, dirname, extname, join, resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL, URL } from 'node:url';
+import { parseArgs } from 'node:util';
+import { getObject } from '../src/room/registry.ts';
+
+const MAX_TRIANGLES = 8_000;
+const MAX_TEXTURE = 1_024;
+export const MAX_ROOM_GLB_NODES = 64;
+const JSON_CHUNK = 0x4e4f534a;
+const BIN_CHUNK = 0x004e4942;
+const PNG_SIGNATURE = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+
+export function readGlb(bytes) {
+  if (bytes.length < 20 || bytes.readUInt32LE(0) !== 0x46546c67
+    || bytes.readUInt32LE(4) !== 2 || bytes.readUInt32LE(8) !== bytes.length
+    || bytes.readUInt32LE(16) !== JSON_CHUNK) {
+    throw new Error('Invalid GLB 2.0 header.');
+  }
+  let json;
+  let bin;
+  for (let offset = 12; offset < bytes.length;) {
+    if (offset + 8 > bytes.length) throw new Error('Truncated GLB chunk header.');
+    const start = offset + 8;
+    const length = bytes.readUInt32LE(offset);
+    const end = start + length;
+    const type = bytes.readUInt32LE(offset + 4);
+    if (length % 4 !== 0 || end > bytes.length) throw new Error('Invalid GLB chunk length.');
+    if (type === JSON_CHUNK) {
+      if (offset !== 12) throw new Error('GLB contains more than one JSON chunk.');
+      try { json = JSON.parse(bytes.toString('utf8', start, end)); }
+      catch { throw new Error('Invalid GLB JSON chunk.'); }
+    }
+    if (type === BIN_CHUNK) {
+      if (bin) throw new Error('GLB contains more than one BIN chunk.');
+      bin = bytes.subarray(start, end);
+    }
+    offset = end;
+  }
+  if (!json || typeof json !== 'object' || Array.isArray(json)) throw new Error('Invalid GLB JSON object.');
+  return { json, bin };
+}
+
+function triangleCount({ meshes = [], accessors = [], nodes = [] }, countInstances) {
+  const counts = meshes.map(() => 0);
+  if (countInstances) for (const node of nodes) {
+    if (node.mesh === undefined) continue;
+    if (!Number.isInteger(node.mesh) || counts[node.mesh] === undefined) throw new Error('Invalid node mesh index.');
+    const instanceAccessors = Object.values(node.extensions?.EXT_mesh_gpu_instancing?.attributes ?? {});
+    const instances = instanceAccessors.length ? accessors[instanceAccessors[0]]?.count : 1;
+    if (!Number.isSafeInteger(instances) || instances < 1 ||
+      instanceAccessors.some((index) => accessors[index]?.count !== instances)) throw new Error('Invalid mesh instance count.');
+    counts[node.mesh] += instances;
+  }
+  let triangles = 0;
+  for (const [index, { primitives }] of meshes.entries()) {
+    for (const { mode = 4, indices, attributes } of primitives) {
+      if (mode === 0 || mode === 1 || mode === 2 || mode === 3) continue;
+      if (mode !== 4 && mode !== 5 && mode !== 6) throw new Error('Unsupported GLB primitive mode.');
+      const count = accessors[indices ?? attributes?.POSITION]?.count;
+      if (!Number.isSafeInteger(count) || count < 0) throw new Error('Missing or invalid GLB primitive accessor count.');
+      triangles += (mode === 4 ? Math.floor(count / 3) : Math.max(0, count - 2)) * Math.max(1, counts[index]);
+      if (!Number.isSafeInteger(triangles)) throw new Error('Invalid GLB triangle total.');
+    }
+  }
+  return triangles;
+}
+
+function jpegDimensions(bytes) {
+  for (let offset = 2; offset < bytes.length;) {
+    if (bytes[offset++] !== 0xff) return;
+    while (bytes[offset] === 0xff) offset++;
+    const marker = bytes[offset++];
+    if (marker === 0xda || marker === 0xd9 || offset + 2 > bytes.length) return;
+    if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) continue;
+    const length = bytes.readUInt16BE(offset);
+    if (length < 2 || offset + length > bytes.length) return;
+    // Các marker SOF lưu kích thước, trừ DHT, JPG và DAC trong cùng khoảng.
+    if (marker >= 0xc0 && marker <= 0xcf && ![0xc4, 0xc8, 0xcc].includes(marker)) {
+      if (length >= 8) return [bytes.readUInt16BE(offset + 5), bytes.readUInt16BE(offset + 3)];
+      return;
+    }
+    offset += length;
+  }
+}
+
+function webpDimensions(bytes) {
+  const end = 8 + bytes.readUInt32LE(4);
+  if (end > bytes.length) return;
+  for (let offset = 12; offset + 8 <= end;) {
+    const length = bytes.readUInt32LE(offset + 4);
+    const data = offset + 8;
+    const next = data + length + length % 2;
+    if (next > end) return;
+    const format = bytes.toString('ascii', offset, offset + 4);
+    if (format === 'VP8X' && length >= 10) {
+      return [1 + bytes.readUIntLE(data + 4, 3), 1 + bytes.readUIntLE(data + 7, 3)];
+    }
+    if (format === 'VP8L' && length >= 5 && bytes[data] === 0x2f) {
+      const dimensions = bytes.readUInt32LE(data + 1);
+      return [1 + (dimensions & 0x3fff), 1 + ((dimensions >>> 14) & 0x3fff)];
+    }
+    if (format === 'VP8 ' && length >= 10 && bytes.readUIntLE(data + 3, 3) === 0x2a019d) {
+      return [bytes.readUInt16LE(data + 6) & 0x3fff, bytes.readUInt16LE(data + 8) & 0x3fff];
+    }
+    offset = next;
+  }
+}
+
+function imageDimensions(bytes) {
+  if (!bytes) return;
+  if (bytes.length >= 33 && bytes.subarray(0, 8).equals(PNG_SIGNATURE)
+    && bytes.readUInt32BE(8) === 13 && bytes.toString('ascii', 12, 16) === 'IHDR') {
+    return [bytes.readUInt32BE(16), bytes.readUInt32BE(20)];
+  }
+  if (bytes.length >= 4 && bytes.readUInt16BE(0) === 0xffd8) return jpegDimensions(bytes);
+  if (bytes.length >= 12 && bytes.toString('ascii', 0, 4) === 'RIFF' && bytes.toString('ascii', 8, 12) === 'WEBP') {
+    return webpDimensions(bytes);
+  }
+}
+
+function embeddedBytes(uri) {
+  if (typeof uri !== 'string') return;
+  const data = /^data:([^,]*),(.*)$/is.exec(uri);
+  if (!data) return;
+  const payload = data[2].replace(/%([\da-f]{2})/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
+  return Buffer.from(payload, /;base64$/i.test(data[1]) ? 'base64' : 'latin1');
+}
+
+function maxTextureEdge({ images = [], textures = [], buffers = [], bufferViews = [] }, bin) {
+  for (const [index, texture] of textures.entries()) {
+    const webp = texture?.extensions?.EXT_texture_webp;
+    const sources = [texture?.source, webp?.source].filter((source) => source !== undefined);
+    if (!sources.length || (webp && webp.source === undefined)
+      || sources.some((source) => !Number.isInteger(source) || !images[source])) {
+      throw new Error('Cannot read texture dimensions for texture ' + index + ' with an invalid image source.');
+    }
+  }
+  let maxTexture = 0;
+  for (const [index, image] of images.entries()) {
+    let bytes = embeddedBytes(image?.uri);
+    if (image && image.uri === undefined && image.bufferView !== undefined) {
+      const view = bufferViews[image.bufferView];
+      if (view) {
+        const { buffer, byteOffset: start = 0, byteLength: length } = view;
+        const uri = buffers[buffer]?.uri;
+        const data = uri !== undefined ? embeddedBytes(uri) : buffer === 0 ? bin : undefined;
+        if (data && Number.isSafeInteger(start) && start >= 0 && Number.isSafeInteger(length)
+          && length > 0 && start + length <= data.length) {
+          bytes = data.subarray(start, start + length);
+        }
+      }
+    }
+    const dimensions = imageDimensions(bytes);
+    if (!dimensions?.every((edge) => edge > 0)) {
+      throw new Error('Cannot read texture dimensions for image ' + index + '. Use an embedded PNG, JPEG or WebP.');
+    }
+    maxTexture = Math.max(maxTexture, ...dimensions);
+  }
+  return maxTexture;
+}
+
+export function measureGlb({ json, bin }, countInstances = false) {
+  return { triangles: triangleCount(json, countInstances), maxTexture: maxTextureEdge(json, bin) };
+}
+
+export function parseGlbStats(bytes) {
+  return measureGlb(readGlb(bytes));
+}
+
+export function checkReleaseGlb(glb) {
+  const nodes = glb.json.nodes ?? [];
+  if (!Array.isArray(nodes)) return ['Invalid GLB nodes.'];
+  if (nodes.length > MAX_ROOM_GLB_NODES) return ['Node count exceeds ' + MAX_ROOM_GLB_NODES + '.'];
+  for (const node of nodes) for (const [field, length] of [['matrix', 16], ['translation', 3], ['rotation', 4], ['scale', 3]]) {
+    if (!node || typeof node !== 'object') return ['Invalid GLB node.'];
+    const values = node[field];
+    if (values !== undefined && (!Array.isArray(values) || values.length !== length || !values.every(Number.isFinite))) {
+      return ['Non-finite node transform or invalid transform length.'];
+    }
+  }
+  return checkBudget(measureGlb(glb, true));
+}
+
+export function checkBudget({ triangles, maxTexture }) {
+  const violations = [];
+  if (!Number.isSafeInteger(triangles) || triangles < 0) violations.push('Invalid triangle count.');
+  else if (triangles > MAX_TRIANGLES) violations.push('Triangle count ' + triangles + ' exceeds 8000.');
+  if (!Number.isSafeInteger(maxTexture) || maxTexture < 0) violations.push('Texture dimensions could not be determined.');
+  else if (maxTexture > MAX_TEXTURE) violations.push('Texture dimension ' + maxTexture + ' px exceeds 1024 px.');
+  return violations;
+}
+
+function optimizeArgs(input, output) {
+  return ['--yes', '@gltf-transform/cli@4.5.1', 'optimize', input, output,
+    '--compress', 'meshopt', '--texture-compress', 'webp', '--texture-size', String(MAX_TEXTURE)];
+}
+
+async function main(args) {
+  const usage = 'Usage: node scripts/room-assets.mjs <input.glb> [--out src/room/models/<id>.glb] [--dry-run]';
+  let options;
+  try {
+    options = parseArgs({ args, allowPositionals: true, options: {
+      out: { type: 'string' }, 'dry-run': { type: 'boolean' },
+    } });
+  } catch { throw new Error(usage); }
+  const { positionals, values } = options;
+  if (positionals.length !== 1 || extname(positionals[0]).toLowerCase() !== '.glb' || values.out === '') {
+    throw new Error(usage);
+  }
+  const input = resolve(positionals[0]);
+  const models = fileURLToPath(new URL('../src/room/models', import.meta.url));
+  const filename = basename(values.out ?? input);
+  const extension = extname(filename);
+  if (extension !== '.glb' || !getObject(basename(filename, extension))) {
+    throw new Error('Output must be named <room registry id>.glb.');
+  }
+  const requestedOutput = values.out === undefined ? join(models, filename) : resolve(values.out);
+  const directory = realpathSync(dirname(requestedOutput));
+  if (directory !== realpathSync(models)) {
+    throw new Error('Output must stay in src/room/models/.');
+  }
+  const output = join(directory, filename);
+  const sourceStat = statSync(input, { bigint: true, throwIfNoEntry: false });
+  const outputStat = statSync(output, { bigint: true, throwIfNoEntry: false });
+  if (output === input || (sourceStat && outputStat && sourceStat.dev === outputStat.dev && sourceStat.ino === outputStat.ino)) {
+    throw new Error('Input and output must be different files.');
+  }
+  if (values['dry-run']) {
+    console.log(['npx', ...optimizeArgs('<input.glb>', '<output.glb>')].join(' '));
+    return;
+  }
+
+  const temporary = await mkdtemp(join(directory, '.room-assets-'));
+  try {
+    // Chỉ thay đích sau khi tệp nén đạt ngân sách.
+    const optimized = join(temporary, filename);
+    const result = spawnSync('npx', optimizeArgs(input, optimized), { stdio: 'ignore' });
+    if (result.error || result.status !== 0) {
+      throw new Error('GLB optimizer failed (' + (result.error?.code ?? result.status ?? result.signal) + ').');
+    }
+    const stats = parseGlbStats(await readFile(optimized));
+    const violations = checkBudget(stats);
+    if (violations.length) throw new Error(violations.join(' '));
+    await rename(optimized, output);
+    console.log(filename + ' passed: ' + stats.triangles + ' triangles, max texture ' + stats.maxTexture + ' px.');
+  } finally {
+    await rm(temporary, { recursive: true, force: true });
+  }
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  try { await main(process.argv.slice(2)); }
+  catch (error) {
+    console.error(error.code ? 'Room asset file operation failed (' + error.code + ').' : error.message);
+    process.exitCode = 1;
+  }
+}

@@ -17,6 +17,7 @@ bui_hai_duc_cv.tex
 
 # Astro outputs and reproducible QA artifacts
 dist/
+dist-e2e/
 .astro/
 artifacts/
 playwright-report/

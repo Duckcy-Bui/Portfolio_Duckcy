@@ -15,7 +15,7 @@ export function escapeHTML(value: string): string {
   return value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 }
 
-const internalPaths = new Set(['/', '/about/', '/skills/', '/projects/', '/experience/', '/certificate/', '/contact/', profile.cv, ...projects.map((project) => `/projects/${project.slug}/`)]);
+const internalPaths = new Set(['/', '/about/', '/skills/', '/projects/', '/experience/', '/certificate/', '/contact/', '/room/', profile.cv, ...projects.map((project) => `/projects/${project.slug}/`)]);
 
 export function sanitizeMarkdownHref(value: string): string {
   const href = value.trim();

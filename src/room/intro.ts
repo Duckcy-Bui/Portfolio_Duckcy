@@ -1,0 +1,114 @@
+import { BoxGeometry, Group, Mesh, MeshStandardMaterial, type PerspectiveCamera, Vector3 } from 'three';
+import { ease } from './camera';
+import { disposeObject } from './resources';
+
+const seenKey = 'room-intro-seen';
+const duration = 1_800;
+
+export function shouldPlayIntro(storage: Storage, reduced: boolean): boolean {
+  if (reduced) return false;
+  try { return storage.getItem(seenKey) === null; }
+  catch { return false; }
+}
+
+export function markIntroSeen(storage: Storage): void {
+  try { storage.setItem(seenKey, '1'); }
+  catch { /* Nếu storage bị chặn, bỏ qua lần giới thiệu. */ }
+}
+
+function makeBox() {
+  const box = new Group();
+  box.name = 'room-intro-box';
+  const cardboard = new MeshStandardMaterial({ color: '#ac7846', roughness: 0.92 });
+  const panel = (width: number, height: number, depth: number, x: number, y: number, z: number) => {
+    const mesh = new Mesh(new BoxGeometry(width, height, depth), cardboard);
+    mesh.position.set(x, y, z);
+    return mesh;
+  };
+  box.add(panel(1.16, 0.06, 1, 0, 0.03, 0));
+  for (const side of [-1, 1]) {
+    box.add(panel(0.05, 0.64, 1, side * 0.555, 0.32, 0));
+    box.add(panel(1.06, 0.64, 0.05, 0, 0.32, side * 0.475));
+  }
+  const lid = new Group();
+  lid.name = 'room-intro-lid';
+  lid.position.set(0, 0.64, -0.5);
+  lid.add(panel(1.16, 0.055, 1, 0, 0.0275, 0.5));
+  box.add(lid);
+  return { box, lid };
+}
+
+export function startRoomIntro({ stage, duck, camera, target, reduced, onSkip }: {
+  stage: HTMLElement;
+  duck: Group;
+  camera: PerspectiveCamera;
+  target: Vector3;
+  reduced: boolean;
+  onSkip(): void;
+}) {
+  const parent = duck.parent;
+  if (reduced || !parent) return;
+  const doc = stage.ownerDocument;
+  try {
+    const storage = doc.defaultView?.localStorage;
+    if (!storage || !shouldPlayIntro(storage, reduced)) return;
+    markIntroSeen(storage);
+    if (storage.getItem(seenKey) !== '1') return;
+  } catch { return; }
+
+  const { box, lid } = makeBox();
+  // Nhấc cả nhóm để không đổi tư thế gốc mà controller hoặc GLB dùng.
+  const lift = new Group();
+  lift.add(duck);
+  parent.add(lift, box);
+  const overview = camera.position.clone();
+  const overviewTarget = target.clone();
+  const high = new Vector3(0, 7.6, 1.5);
+  const highTarget = new Vector3(0, 0.55, 0);
+
+  const skip = doc.createElement('button');
+  skip.id = 'room-intro-skip';
+  skip.type = 'button';
+  skip.textContent = 'Skip intro';
+  Object.assign(skip.style, {
+    position: 'absolute', inset: 'auto 1rem 1rem auto', zIndex: '1',
+    minHeight: '2.75rem', padding: '0.5rem 0.75rem', borderRadius: '0.5rem',
+    color: 'var(--text)', background: 'var(--bg-soft)', border: '1px solid var(--stroke-strong)',
+    font: 'inherit', cursor: 'pointer',
+  });
+  skip.addEventListener('click', onSkip);
+  stage.append(skip);
+
+  let elapsed = 0;
+  const update = (dt: number) => {
+    elapsed += dt;
+    const progress = elapsed / duration;
+    const cameraProgress = ease(progress);
+    camera.position.lerpVectors(high, overview, cameraProgress);
+    target.lerpVectors(highTarget, overviewTarget, cameraProgress);
+    lid.rotation.x = (-Math.PI / 2) * ease(progress / 0.42);
+    lift.position.y = -0.43 * (1 - ease((progress - 0.16) / 0.59));
+    box.scale.setScalar(1 - ease((progress - 0.73) / 0.27));
+    return progress < 1;
+  };
+  return {
+    update,
+    finish(restoreOverview: boolean, restoreFocus: boolean) {
+      if (restoreOverview) {
+        camera.position.copy(overview);
+        target.copy(overviewTarget);
+        camera.lookAt(target);
+        camera.updateMatrixWorld(true);
+      }
+      parent.add(duck);
+      duck.updateWorldMatrix(true, true);
+      parent.remove(lift, box);
+      disposeObject(box);
+      if (restoreFocus && doc.activeElement === skip) {
+        stage.parentElement?.querySelector<HTMLElement>('#room-loading a')?.focus({ preventScroll: true });
+      }
+      skip.removeEventListener('click', onSkip);
+      skip.remove();
+    },
+  };
+}

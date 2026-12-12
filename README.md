@@ -34,7 +34,7 @@ npm run test:performance
 npm run qa
 ```
 
-Browser acceptance starts `astro preview` at `http://127.0.0.1:4321` against `dist/`. To use an existing local Chrome installation instead of downloading Chromium:
+Browser acceptance builds the hooks variant with `npm run build:e2e` and serves `dist-e2e/` on port 4321. The release project checks `dist/` on port 4322. To use an existing local Chrome installation instead of downloading Chromium:
 
 ```sh
 PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH=/usr/bin/google-chrome npm run test:e2e
@@ -44,15 +44,16 @@ Playwright adds `--ignore-lock` to the preview command so Astro 7 stays in the f
 
 `npm run preview` also previews the completed build manually. Desktop and mobile browser tests check routes, refresh/Back/Forward, navigation, five themes, project filtering, tabs, contact drafts, chatbot fallbacks and lazy game loading. Axe checks serious and critical WCAG issues on every route in the default Outer Space theme and on Contact across all five themes. This coverage does not imply a complete accessibility audit of every page in every theme. Full-page screenshots, traces and reports are written to ignored `artifacts/`. These checks describe the local build; they do not prove the state of Production or the external AI provider.
 
-`npm run test:performance` starts its own preview on port 4323 and runs three independent cold mobile Lighthouse audits each for Home and Projects, using default simulated throttling. Acceptance requires median performance of at least 90 and accessibility of at least 95 on every run. Scores and FCP/LCP/CLS/TBT are recorded in `artifacts/lighthouse-summary.json`; full JSON/HTML reports are in `artifacts/lighthouse/`. The digest must match the build both before and after auditing. Run this after other browser tests finish to avoid contention. For an existing local Chrome binary, use `CHROME_PATH=/usr/bin/google-chrome npm run test:performance`.
+`npm run test:performance` starts its own preview on port 4323 and runs three independent cold mobile Lighthouse audits each for Home, Projects, and the Room, using default simulated throttling. Home and Projects require a median performance score of at least 90. The Room requires at least 75. All pages require accessibility of at least 95 on every run. Scores and FCP/LCP/CLS/TBT are recorded in `artifacts/lighthouse-summary.json`. Full JSON/HTML reports are in `artifacts/lighthouse/`. The digest must match the build both before and after auditing. Run this after other browser tests finish to avoid contention. For an existing local Chrome binary, use `CHROME_PATH=/usr/bin/google-chrome npm run test:performance`.
 
-`artifacts/qa-report.json` records the Git commit, dirty source state, a SHA-256 manifest of the build and hashes of static/browser/performance evidence. The browser run records its build digest before testing. The QA report fails if evidence describes a different build, if static verification fails, if browser tests fail or are flaky, if the browser run is filtered, or if the required performance reports are missing or fail. Local Astro/unit command results remain in command output unless `QA_CHECK_STATUS`, `QA_UNIT_STATUS` and `QA_BUILD_STATUS` are supplied; CI records those outcomes and a Vitest JSON report automatically.
+`artifacts/qa-report.json` records the Git commit, dirty source state, a SHA-256 manifest of the build and hashes of static/browser/performance evidence. The browser run records both build digests before testing. The QA report fails if evidence describes a different build, if static verification fails, if browser tests fail or are flaky, if the browser run is filtered, or if the required performance reports are missing or fail. Local Astro/unit command results remain in command output unless `QA_CHECK_STATUS`, `QA_UNIT_STATUS` and `QA_BUILD_STATUS` are supplied; CI records those outcomes and a Vitest JSON report automatically.
 
 ## Pages and content
 
 | Route | Content |
 | --- | --- |
-| `/` | Original hero, YAML profile, animated avatar, CV/contact/game actions |
+| `/` | Original hero, YAML profile, animated avatar, CV/contact/game actions and room tour link |
+| `/room/` | Interactive 3D portfolio room with an accessible list fallback and JavaScript loaded on demand ([asset workflow](docs/room-assets.md)) |
 | `/about/` | Original Overview, Education and Testimonials tab layout |
 | `/skills/` | Original Core and Also skill groups with independent accessible tabs |
 | `/projects/` | Original project showcase cards, search and stack category filters |
@@ -63,6 +64,10 @@ Playwright adds `--ignore-lock` to the preview command so Astro 7 stays in the f
 | `/certificate/` | Published certificate and official credential link |
 | `/contact/` | Contact links and an email draft form |
 | `/404.html` | Custom missing-page response |
+
+The release room keeps its interactive stand-ins on software renderers and skips GLB requests and model progress on this tier. Hardware renderers still load the 17 GLBs, as does the hooks build on SwiftShader for browser coverage. In the controller's cold mobile Lighthouse comparison, loading real models on SwiftShader scored 63–68 and added about 500–600 ms of total blocking time. The same build with the GLBs removed scored 91–93. The owner measures the cost of real models on their Galaxy A06.
+
+The room ships 33 WebP textures, including 16 at 1024 px. Decoded textures with mipmaps use an estimated 100 MB of GPU memory. If the phone struggles, the first step is to re-export the textures at 512 px.
 
 The canonical form includes a trailing slash, for example `https://duckcy.me/certificate/`. The build creates `certificate/index.html`. Hosting normalization should accept `/certificate` too; verify that behavior directly on GitHub Pages after deployment.
 
