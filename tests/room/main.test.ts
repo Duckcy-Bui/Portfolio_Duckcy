@@ -116,6 +116,37 @@ describe('startRoom', () => {
     expect(room.progress.hidden).toBe(false);
   });
 
+  it('restores the interactive list at 15 s and ignores a late app import', async () => {
+    vi.resetModules();
+    vi.useFakeTimers();
+    const late = Promise.withResolvers<{ mountRoom: typeof mountRoom }>();
+    const load = vi.fn(() => late.promise);
+    mountRoom.mockResolvedValue({ dispose: vi.fn() });
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    vi.mocked(HTMLCanvasElement.prototype.getContext).mockReturnValue({ getExtension: () => null } as unknown as WebGL2RenderingContext);
+    try {
+      const { startRoom: start } = await import('../../src/room/main');
+      const opening = start(load);
+      expect(load).toHaveBeenCalledOnce();
+      await vi.advanceTimersByTimeAsync(14_999);
+      expect(room.stage.hidden).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(room.stage.hidden).toBe(true);
+      expect(room.root.classList.contains('room--3d')).toBe(false);
+      expect(room.progress.hidden).toBe(true);
+      expect(room.buttons.every((button) => !button.disabled)).toBe(true);
+      room.button('duck').click();
+      expect(room.panel.hidden).toBe(false);
+      late.resolve({ mountRoom });
+      await opening;
+      expect(mountRoom).not.toHaveBeenCalled();
+      expect(room.stage.hidden).toBe(true);
+    } finally {
+      late.resolve({ mountRoom });
+      vi.useRealTimers();
+    }
+  });
+
   it('passes the software renderer detected by the gate to the lazy app', async () => {
     vi.resetModules();
     const { startRoom: start } = await import('../../src/room/main');

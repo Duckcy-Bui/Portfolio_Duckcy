@@ -91,7 +91,11 @@ export function createPicker({ canvas, camera, roots, hitTest, canPick = () => t
       down = undefined;
       return;
     }
-    if (event.button === 0 && event.isPrimary !== false && canPick(event)) down = event;
+    if (event.button === 0 && event.isPrimary !== false && canPick(event)) {
+      down = event;
+      // Tránh mousedown giả lập lấy lại focus sau khi pointerup đã mở panel.
+      if (event.pointerType === 'touch') event.preventDefault();
+    }
   };
   const onMove = (event: PointerEvent) => {
     if (down && down.pointerId === event.pointerId && distance(down, event) > 5) down = undefined;

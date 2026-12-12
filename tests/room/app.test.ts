@@ -173,6 +173,122 @@ describe('mountRoom', () => {
     expect((scene.background as Color).getHexString()).toBe('020b18');
   });
 
+  it('only exposes model state with room-test and records successful replacement', async () => {
+    history.replaceState(null, '', '/room/?room-intro');
+    const uninstrumented = await mountRoom(root, {});
+    cleanups.push(uninstrumented.dispose);
+    expect(window).not.toHaveProperty('__room');
+    uninstrumented.dispose();
+
+    history.replaceState(null, '', '/room/?room-test');
+    const model = new Group().add(new Mesh(new BoxGeometry(), new MeshStandardMaterial()));
+    parseGlb.mockImplementationOnce((_buffer, _path, onLoad) => onLoad({ scene: model, animations: [] }));
+    const instrumented = await mountRoom(root, {});
+    cleanups.push(instrumented.dispose);
+    const hook = window.__room!;
+    const placeholders = Object.fromEntries(ROOM_OBJECTS.map(({ id }) => [id, 'placeholder']));
+    expect(hook.modelState()).toEqual(placeholders);
+    await hook.loadModels({ duck: '/test-model.glb' });
+    expect(hook.modelState()).toEqual({ ...placeholders, duck: 'glb' });
+    vi.mocked(fetch).mockResolvedValueOnce(new Response(null, { status: 404 }));
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    await hook.loadModels({ duck: '/missing-model.glb' });
+    expect(hook.modelState().duck).toBe('glb');
+    expect(warn).toHaveBeenCalledExactlyOnceWith('duck');
+  });
+
+  it('starts one wave per hover entry over Duckcy when motion is enabled', async () => {
+    const { advance } = fakeFrames();
+    history.replaceState(null, '', '/room/?room-test');
+    sizeCanvas(1200, 720);
+    cleanups.push((await mountRoom(root, {}, undefined, true)).dispose);
+    const hook = window.__room!;
+    renderer.render.mock.lastCall![0].updateMatrixWorld(true);
+    const hoverDuck = () => {
+      const point = hook.screenPoint('duck')!;
+      expect(point).not.toBeNull();
+      canvas.dispatchEvent(new MouseEvent('pointermove', { clientX: point.x, clientY: point.y }));
+    };
+    hoverDuck();
+    expect(hook.duckStatus()?.state).toBe('wave');
+    advance(1_300);
+    expect(hook.duckStatus()?.state).toBe('idle');
+    hoverDuck();
+    expect(hook.duckStatus()?.state).toBe('idle');
+    canvas.dispatchEvent(new MouseEvent('pointerleave'));
+    hoverDuck();
+    expect(hook.duckStatus()?.state).toBe('wave');
+  });
+
+  it('keeps the frozen duck root pose and elapsed wave across a GLB swap, then restores its base when motion returns', async () => {
+    const { advance } = fakeFrames();
+    history.replaceState(null, '', '/room/?room-test');
+    const button = addDuckButton();
+    cleanups.push((await mountRoom(root, buildRoomContent())).dispose);
+    const [scene] = renderer.render.mock.lastCall!;
+    const duck = scene.getObjectByName('duck')!;
+    const base = duck.quaternion.toArray();
+    button.click();
+    advance(300);
+    const frozen = duck.quaternion.toArray();
+    expect(frozen).not.toEqual(base);
+    document.documentElement.dataset.motionPreference = 'paused';
+    await Promise.resolve();
+    const model = new Group().add(new Mesh(new BoxGeometry(), new MeshStandardMaterial()));
+    const clip = new AnimationClip('Wave', 4.1, [new NumberKeyframeTrack('.rotation[y]', [0, 4.1], [0, 1])]);
+    parseGlb.mockImplementationOnce((_buffer, _path, onLoad) => onLoad({ scene: model, animations: [clip] }));
+    const hook = window.__room!;
+    expect((await hook.loadModels({ duck: '/test-wave.glb' })).loaded).toEqual(['duck']);
+    advance(80);
+    expect(duck.quaternion.toArray()).toEqual(frozen);
+    expect(hook.duckStatus()).toMatchObject({ state: 'wave', elapsed: expect.closeTo(0.38) });
+    document.documentElement.dataset.motionPreference = 'running';
+    await Promise.resolve();
+    advance(20);
+    expect(duck.quaternion.toArray()).toEqual(base);
+    expect(hook.duckStatus()).toMatchObject({ state: 'wave', clip: { name: 'Wave', time: expect.closeTo(0.4) } });
+  });
+
+  it('removes the same listeners and disconnects all room observers on disposal', async () => {
+    const resizeObserver = { observe: vi.fn(), disconnect: vi.fn() };
+    vi.stubGlobal('ResizeObserver', class {
+      observe = resizeObserver.observe;
+      disconnect = resizeObserver.disconnect;
+    });
+    const watch = vi.spyOn(MutationObserver.prototype, 'observe');
+    const disconnect = vi.spyOn(MutationObserver.prototype, 'disconnect');
+    const listeners = [window, document, canvas].map((target) => ({
+      target,
+      add: vi.spyOn(target, 'addEventListener'),
+      remove: vi.spyOn(target, 'removeEventListener'),
+    }));
+    document.body.append(chatLog(false));
+    fakeFrames();
+    const room = await mountRoom(root, {}, undefined, true);
+    cleanups.push(room.dispose);
+    const subscriptions = [
+      [window, 'resize'], [document, 'visibilitychange'], [document, 'portfolio:themechange'],
+      [document, 'keydown'], [canvas, 'webglcontextlost'], [canvas, 'pointerdown'], [canvas, 'pointermove'],
+    ] as const;
+    const observers = watch.mock.contexts.slice();
+    room.dispose();
+    expect(resizeObserver.observe).toHaveBeenCalledExactlyOnceWith(root.querySelector('#room-stage'));
+    expect(resizeObserver.disconnect).toHaveBeenCalledOnce();
+    expect(observers.length).toBeGreaterThanOrEqual(4);
+    for (const observer of observers) expect(disconnect.mock.contexts).toContain(observer);
+    const capture = (options?: boolean | EventListenerOptions) => typeof options === 'boolean' ? options : options?.capture ?? false;
+    for (const [target, type] of subscriptions) {
+      const { add, remove } = listeners.find((entry) => entry.target === target)!;
+      const entries = add.mock.calls.filter(([event]) => event === type);
+      expect(entries.length, type).toBeGreaterThan(0);
+      for (const [, listener, options] of entries) {
+        expect(remove.mock.calls.some(([event, callback, removed]) =>
+          event === type && callback === listener && capture(options) === capture(removed)),
+        type).toBe(true);
+      }
+    }
+  });
+
   it.each([false, true])('renders the first-visit box, lid, duck and camera through to overview (software=%s)', async (software) => {
     const { advance, request } = fakeFrames();
     history.replaceState(null, '', '/room/?room-test&room-intro');

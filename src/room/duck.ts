@@ -33,6 +33,7 @@ export function createDuckController(
   isAnimating(): boolean;
   update(dt: number): boolean;
   snapshot(): DuckSnapshot;
+  playback(): { name: string; duration: number; time: number } | null;
   dispose(): void;
 } {
   const basePosition = group.position.clone();
@@ -87,6 +88,11 @@ export function createDuckController(
     send,
     isAnimating: () => !disposed && (state !== 'idle' || (animateIdle && !reduced())),
     snapshot: () => ({ state, elapsed }),
+    playback: () => {
+      if (!action) return null;
+      const { name, duration } = action.getClip();
+      return { name, duration, time: action.time };
+    },
     update(dt) {
       if (disposed || !Number.isFinite(dt) || dt < 0) return false;
       if (animateIdle || state !== 'idle') elapsed += dt;

@@ -5,8 +5,23 @@ import type { PanelContent } from './types';
 let mountedRoom: { dispose(): void } | undefined;
 let startingRoom = false;
 const roomUis = new WeakMap<HTMLElement, ReturnType<typeof bindRoomUi>>();
+const appImportTimeout = 15_000;
 
-export async function startRoom(): Promise<void> {
+type LoadRoomApp = () => Promise<typeof import('./app')>;
+
+async function importRoomApp(load: LoadRoomApp) {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error('Room app import exceeded 15 seconds.')), appImportTimeout);
+  });
+  try {
+    return await Promise.race([load(), timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function startRoom(load: LoadRoomApp = () => import('./app')): Promise<void> {
   const root = document.getElementById('room-root');
   const dataScript = document.getElementById('room-data');
   if (!root || !dataScript || startingRoom || (mountedRoom && root.classList.contains('room--3d'))) return;
@@ -32,7 +47,7 @@ export async function startRoom(): Promise<void> {
       progress.removeAttribute('value');
       progress.hidden = false;
     }
-    const { mountRoom } = await import('./app');
+    const { mountRoom } = await importRoomApp(load);
     mountedRoom = await mountRoom(root, data, ui, env.softwareRenderer === true);
   } catch (error) {
     root.classList.remove('room--3d');

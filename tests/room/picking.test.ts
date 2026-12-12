@@ -45,7 +45,7 @@ describe('room picking', () => {
     }
   });
 
-  function setup() {
+  function setup(canPick?: (event: PointerEvent) => boolean) {
     const canvas = document.createElement('canvas');
     const object = new Object3D();
     object.userData.roomId = 'duck';
@@ -54,14 +54,15 @@ describe('room picking', () => {
     const onHover = vi.fn();
     const onMiss = vi.fn();
     const picker = createPicker({
-      canvas, camera: new PerspectiveCamera(), roots: [object], raycast, onSelect, onHover, onMiss,
+      canvas, camera: new PerspectiveCamera(), roots: [object], raycast, canPick, onSelect, onHover, onMiss,
     });
     const pointer = (type: string, x: number, time: number, pointerType = 'mouse', { id = 1, primary = true, button = 0 } = {}) => {
-      const event = new MouseEvent(type, { clientX: x, clientY: 20, button });
+      const event = new MouseEvent(type, { clientX: x, clientY: 20, button, cancelable: true });
       Object.defineProperties(event, {
         pointerId: { value: id }, isPrimary: { value: primary }, pointerType: { value: pointerType }, timeStamp: { value: time },
       });
       canvas.dispatchEvent(event);
+      return event;
     };
     return { canvas, picker, pointer, onSelect, onHover, onMiss, raycast };
   }
@@ -75,6 +76,25 @@ describe('room picking', () => {
 
     expect(onSelect.mock.calls).toEqual([['duck'], ['duck']]);
     picker.dispose();
+  });
+
+  it('suppresses compatibility mouse focus only for a touch that can select', () => {
+    const canPick = vi.fn(() => false);
+    const { picker, pointer, onSelect } = setup(canPick);
+    try {
+      expect(pointer('pointerdown', 20, 0, 'touch').defaultPrevented).toBe(false);
+      canPick.mockReturnValue(true);
+      pointer('pointerup', 20, 30, 'touch');
+      expect(onSelect).not.toHaveBeenCalled();
+
+      const touch = pointer('pointerdown', 20, 100, 'touch');
+      pointer('pointerup', 20, 130, 'touch');
+      expect(onSelect).toHaveBeenCalledExactlyOnceWith('duck');
+      expect(touch.defaultPrevented).toBe(true);
+      expect(pointer('pointerdown', 20, 200).defaultPrevented).toBe(false);
+    } finally {
+      picker.dispose();
+    }
   });
 
   it('rejects a drag, a drag back to the origin, a long press, and a cancelled tap', () => {

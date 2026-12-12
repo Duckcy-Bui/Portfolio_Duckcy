@@ -1,7 +1,7 @@
 import { WebGLRenderer } from 'three';
 import { bindRoomUi } from './a11y';
 import { createCameraRig } from './camera';
-import { createDuckController, type DuckEvent } from './duck';
+import { createDuckController, type DuckEvent, type DuckState } from './duck';
 import { renderPolicy } from './gate';
 import { startRoomIntro } from './intro';
 import { loadModels, type LoadReport } from './loader';
@@ -20,6 +20,8 @@ interface RoomTestHook {
   cameraPose(): { position: [number, number, number]; target: [number, number, number] };
   frames(): number;
   loadModels(urls: Record<string, string>): Promise<LoadReport>;
+  modelState(): Record<string, 'glb' | 'placeholder'>;
+  duckStatus(): { state: DuckState; elapsed: number; clip: { name: string; duration: number; time: number } | null } | null;
 }
 
 declare global {
@@ -108,6 +110,15 @@ export async function mountRoom(
 
     const duckId = ROOM_OBJECTS.find(({ kind }) => kind === 'duck')?.id;
     const duckGroup = duckId ? parts.objects.get(duckId) : undefined;
+    const duckRestPosition = duckGroup?.position.clone();
+    const duckRestRotation = duckGroup?.quaternion.clone();
+    const restoreDuckRoot = () => {
+      if (duckGroup && duckRestPosition && duckRestRotation) {
+        duckGroup.position.copy(duckRestPosition);
+        duckGroup.quaternion.copy(duckRestRotation);
+      }
+    };
+    let frozenDuckSwap = false;
     const duckReduced = () => reduced;
     let duck = duckGroup && createDuckController(duckGroup, [], duckReduced, undefined, !quality.onDemand);
     cleanups.push(() => duck?.dispose());
@@ -130,6 +141,11 @@ export async function mountRoom(
       if (reduced === value) return;
       reduced = value;
       if (reduced) stopIntro();
+      if (!reduced && frozenDuckSwap) {
+        frozenDuckSwap = false;
+        restoreDuckRoot();
+        hitTest.invalidatePose();
+      }
       rig.setReduced(value);
       requestFrame();
     }, doc, win));
@@ -192,6 +208,7 @@ export async function mountRoom(
     const pickingRoots = [...parts.objects.values(), ...parts.occluders];
     const hitTest = createRoomHitTest(camera, pickingRoots);
     const modelIds = ROOM_OBJECTS.map(({ id }) => id);
+    const loadedModels = new Set<string>();
     const urlsById = Object.fromEntries(ROOM_OBJECTS.map(({ id, model }) => [id, MODEL_URLS[model]]));
     let modelBatch = Promise.resolve<LoadReport>({ loaded: [], failed: [] });
     const loadRoomModels = (urls: Record<string, string>) => {
@@ -212,13 +229,22 @@ export async function mountRoom(
               replaceRoomModel(parts, def, model, currentTheme());
               if (id === duckId && duckGroup) {
                 const initial = duck?.snapshot();
+                const frozen = reduced ? { position: duckGroup.position.clone(), rotation: duckGroup.quaternion.clone() } : undefined;
                 duck?.dispose();
-                duckGroup.updateWorldMatrix(true, true);
+                if (frozen) restoreDuckRoot();
                 // Track GLB gắn với cây model gốc, còn hình giữ chỗ chuyển động theo Group của phòng.
                 duck = createDuckController(clips.length ? model : duckGroup, clips, duckReduced, initial, !quality.onDemand);
+                if (frozen) {
+                  // Controller mới giữ mốc gốc, còn khung hình đang tạm dừng giữ nguyên pose.
+                  duckGroup.position.copy(frozen.position);
+                  duckGroup.quaternion.copy(frozen.rotation);
+                  frozenDuckSwap = true;
+                }
+                duckGroup.updateWorldMatrix(true, true);
                 syncChatBusy();
               }
               hitTest.refreshSkins();
+              loadedModels.add(id);
             } finally {
               updateHighlight();
               requestFrame();
@@ -249,7 +275,12 @@ export async function mountRoom(
     cleanups.push(createPicker({
       canvas, camera, roots: pickingRoots, hitTest, onSelect: ui.open,
       canPick: (event) => !intro && !introPointerDowns.has(event),
-      onHover: (id) => { hovered = id; updateHighlight(); requestFrame(); },
+      onHover: (id) => {
+        hovered = id;
+        if (!reduced && id === duckId) sendDuck({ type: 'click' });
+        updateHighlight();
+        requestFrame();
+      },
       onMiss: () => { if (ui.isOpen()) ui.close(); else flyTo(null); },
     }).dispose);
 
@@ -377,6 +408,8 @@ export async function mountRoom(
         cameraPose: () => ({ position: camera.position.toArray(), target: rig.controls.target.toArray() }),
         frames: () => frames,
         loadModels: loadRoomModels,
+        modelState: () => Object.fromEntries(modelIds.map((id) => [id, loadedModels.has(id) ? 'glb' : 'placeholder'])),
+        duckStatus: () => duck ? { ...duck.snapshot(), clip: duck.playback() } : null,
       };
       win.__room = hook;
       cleanups.push(() => { if (win.__room === hook) delete win.__room; });
