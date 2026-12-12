@@ -85,7 +85,7 @@ export function createDuckController(
 
   return {
     send,
-    isAnimating: () => !disposed && !reduced() && (animateIdle || state !== 'idle'),
+    isAnimating: () => !disposed && (state !== 'idle' || (animateIdle && !reduced())),
     snapshot: () => ({ state, elapsed }),
     update(dt) {
       if (disposed || !Number.isFinite(dt) || dt < 0) return false;

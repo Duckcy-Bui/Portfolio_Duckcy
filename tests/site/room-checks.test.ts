@@ -1,13 +1,21 @@
+import { spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { closeSync, openSync, readFileSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { gzipSync } from 'node:zlib';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { findPrivate, glbBudget, gzipBytes, jsReach, roomOnlyFiles } from '../../scripts/room-checks.mjs';
-import { REQUIRED_ROUTES, SITE_ORIGIN, verifySite } from '../../scripts/verify-site.mjs';
-import { profile } from '../../src/data/portfolio';
+import { findPrivate, glbBudget, gzipBytes, jsReach, LIGHTHOUSE_PAGES, LIGHTHOUSE_RUNS, normalizeForScan, roomOnlyFiles } from '../../scripts/room-checks.mjs';
+import { artifactManifest, REQUIRED_ROUTES, SITE_ORIGIN, verifySite } from '../../scripts/verify-site.mjs';
+
+const profile = vi.hoisted(() => ({
+  phone: '+999 (701) 486-203',
+  telephone: '99877553142',
+  dateOfBirth: '24/08/2075',
+  location: 'Åzur Écho Test & Bay',
+}));
+vi.mock('../../src/data/portfolio', () => ({ profile }));
 
 const directories: string[] = [];
 const roomRoute = '/room/';
@@ -25,6 +33,20 @@ function html(route: string, body = '', canonical = `${SITE_ORIGIN}${route}`) {
     <meta property="og:title" content="Fixture"><meta property="og:description" content="Fixture">
     <meta property="og:url" content="${canonical}"><link rel="canonical" href="${canonical}"></head>
     <body><nav data-nav><a href="${route}" aria-current="page">Fixture</a></nav><main><h1>Fixture</h1>${body}</main></body></html>`;
+}
+
+function mixedPercent(value: string) {
+  let lower = false;
+  return encodeURIComponent(value).replace(/%[\dA-F]{2}/g, (escape) => {
+    if (/[A-F]/.test(escape)) lower = !lower;
+    return lower ? escape.toLowerCase() : escape;
+  });
+}
+
+function containsPrivateOutput(text: string, forms: string[]) {
+  const bytes = Buffer.from(text);
+  return forms.some((form) => bytes.includes(Buffer.from(form)))
+    || findPrivate(normalizeForScan(text), privateValues).length > 0;
 }
 
 async function fixture(entries: Record<string, string | Buffer | null> = {}) {
@@ -103,6 +125,16 @@ describe('room check helpers', () => {
     const bytes = Buffer.from('fixture script '.repeat(200));
     expect(gzipBytes(bytes)).toBe(gzipSync(bytes).byteLength);
   });
+
+  it('decodes valid escapes next to malformed ones and keeps case rules local to the match', () => {
+    const views = normalizeForScan('%GG|%FF%2541|&amp;|\\u{65}|Ａ\u200B\u00A0');
+    expect(views.some((view) => view.includes('%GG') && view.includes('A'))).toBe(true);
+    expect(views.some((view) => view.endsWith('|&|e|A'))).toBe(true);
+    expect(findPrivate(['<p>CASE SENSITIVE</p><a href="/x%20y">x</a>'], ['Case Sensitive'])).toEqual([]);
+    expect(findPrivate(['/case%20sensitive'], ['Case Sensitive'])).toEqual(['0']);
+    expect(findPrivate(['CONTACT@EXAMPLE.INVALID'], ['contact@example.invalid'])).toEqual(['0']);
+    expect(findPrivate(['12-34-5'], ['12345'])).toEqual([]);
+  });
 });
 
 describe('room verification gate', () => {
@@ -138,6 +170,86 @@ describe('room verification gate', () => {
     expect(output.some((text) => privateValues.some((value) => text.includes(value) || text.includes(encodeURIComponent(value))))).toBe(false);
   });
 
+  it('redacts a mixed-case percent-escaped href in stderr, the returned report and the JSON file', async () => {
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const logs = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const encoded = mixedPercent(profile.location);
+    const ordinary = encodeURIComponent(profile.location);
+    expect(encoded !== ordinary && encoded !== ordinary.replace(/%[\dA-F]{2}/g, (escape) => escape.toLowerCase())).toBe(true);
+    const options = await fixture({
+      'room/index.html': html(roomRoute, `<a href="/absent/${encoded}/tail">Synthetic link</a>`),
+      [`_astro/${encoded}.js`]: 'export {};',
+    });
+    const report = await verifySite(options);
+    const stderr = errors.mock.calls.map((args) => args.join(' ')).join('\n');
+    const outputs = [stderr, JSON.stringify(report), await readFile(options.output, 'utf8'), JSON.stringify(logs.mock.calls)];
+    expect.soft(report.passed).toBe(false);
+    expect.soft(report.failures.some(({ message }) => message === 'Private profile field: location')).toBe(true);
+    expect.soft(stderr.includes('/absent/<redacted:location>/tail')).toBe(true);
+    for (const output of outputs) {
+      expect(containsPrivateOutput(output, [profile.location, encoded, ordinary])).toBe(false);
+    }
+  });
+
+  it.each([
+    ['HTML hexadecimal, decimal and named references', 'dateOfBirth', () => {
+      let index = 0;
+      return [...profile.dateOfBirth].map((char) => char === '/' ? '&sol;'
+        : index++ % 2 ? `&#x${char.codePointAt(0)!.toString(16)};` : `&#${char.codePointAt(0)};`).join('');
+    }, 'html'],
+    ['JS Unicode and hexadecimal escapes', 'telephone', () => [...profile.telephone].map((char, index) => {
+      const hex = char.codePointAt(0)!.toString(16);
+      return index % 3 === 0 ? `\\u00${hex}` : index % 3 === 1 ? `\\u{${hex}}` : `\\x${hex}`;
+    }).join(''), 'js'],
+    ['double percent-encoding', 'location', () => '%2541%25CC%258A' + encodeURIComponent(encodeURIComponent(profile.location.slice(1))), 'html'],
+    ['NBSP and punctuation in a phone', 'phone', () => '+999&nbsp;701 486.203', 'html'],
+  ] as const)('finds the field in %s', async (_description, field, makeValue, kind) => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const fixtureValue = makeValue();
+    const entries = kind === 'js' ? { '_astro/app.js': `const test = "${fixtureValue}";` }
+      : { 'room/index.html': html(roomRoute, `<p>${fixtureValue}</p>`) };
+    const report = await verifySite(await fixture(entries));
+    expect(report.failures.some(({ message }) => message === `Private profile field: ${field}`)).toBe(true);
+  });
+
+  it('does not report private content only in the non-room HTML', async () => {
+    const options = await fixture({
+      'about/index.html': html('/about/', `<p>${mixedPercent(profile.location)}</p>`),
+    });
+    const report = await verifySite(options);
+    expect(report.passed).toBe(true);
+  });
+
+  it('rejects renderer and private data reached through inline module imports', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const report = await verifySite(await fixture({
+      'index.html': html('/', '<script type="module">import "/_astro/app.js";</script>'),
+      'room/index.html': html(roomRoute, '<script type="module">export { field } from "./private.js";</script>'),
+      'room/private.js': `export const field = ${JSON.stringify(profile.telephone)};`,
+    }));
+    expect.soft(report.failures.some(({ page, message }) => page === '/' && /Three\.js/.test(message))).toBe(true);
+    expect(report.failures.some(({ message }) => message === 'Private profile field: telephone')).toBe(true);
+  });
+
+  it('rejects an inline renderer marker on a 2D page without an import', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const report = await verifySite(await fixture({
+      'index.html': html('/', '<script>const marker = "WebGLRenderer";</script>'),
+    }));
+    expect(report.failures.some(({ page, message }) => page === '/' && /Three\.js.*inline/.test(message))).toBe(true);
+  });
+
+  it('follows harmless inline dynamic imports and ignores non-JS bodies for the graph', async () => {
+    const entries = {
+      'index.html': html('/', '<script type="module">import("./_astro/shared.js");</script>'
+        + '<script type="application/ld+json">"import(\'/_astro/app.js\') WebGLRenderer"</script>'),
+      '_astro/shared.js': `const shared = ${JSON.stringify(profile.location)};`,
+    };
+    const options = await fixture(entries);
+    expect(jsReach(options.directory, '/', readFileSync)).toEqual(new Set(['_astro/shared.js']));
+    expect((await verifySite(options)).passed).toBe(true);
+  });
+
   it('requires a generated room page independently of the navigation routes', async () => {
     vi.spyOn(console, 'error').mockImplementation(() => {});
     const report = await verifySite(await fixture({ 'room/index.html': null }));
@@ -169,6 +281,118 @@ describe('room verification gate', () => {
     expect(report.passed).toBe(false);
     for (const budget of ['GLB', 'gzip']) {
       expect(report.failures.some(({ message }) => message.includes(budget))).toBe(true);
+    }
+  });
+});
+
+type LighthousePage = { route: string; runs: { report: string }[] };
+
+async function qaFixture() {
+  const { directory } = await fixture();
+  const workspace = dirname(directory);
+  const artifacts = join(workspace, 'artifacts');
+  const manifest = await artifactManifest(directory);
+  const origin = 'http://127.0.0.1:4323';
+  const write = async (file: string, value: unknown) => {
+    const target = join(workspace, file);
+    await mkdir(dirname(target), { recursive: true });
+    await writeFile(target, JSON.stringify(value));
+  };
+  await write('artifacts/site-verification.json', { passed: true, artifact: manifest });
+  await write('artifacts/playwright.json', { stats: { expected: 1 } });
+  await write('artifacts/browser-build.json', { artifactDigest: manifest.digest, filteredRun: false });
+  await write('artifacts/vitest.json', { success: true });
+  const pages: LighthousePage[] = [];
+  for (const [name, route] of LIGHTHOUSE_PAGES) {
+    const runs = [];
+    for (let index = 1; index <= LIGHTHOUSE_RUNS; index++) {
+      const report = `artifacts/lighthouse/${name}-${index}.report.json`;
+      await write(report, { requestedUrl: `${origin}${route}`, finalUrl: `${origin}${route}` });
+      runs.push({ report });
+    }
+    pages.push({ route, runs });
+  }
+  const preload = join(workspace, 'mock-profile.mjs');
+  const moduleSource = `export const profile = ${JSON.stringify(profile)};`;
+  await writeFile(preload, `import childProcess from 'node:child_process';
+    import { registerHooks, syncBuiltinESMExports } from 'node:module';
+    childProcess.execFileSync = (command, args) => {
+      if (command !== 'git') throw new Error('Unexpected fixture subprocess');
+      return { 'rev-parse': 'fixture-commit', branch: 'fixture-branch', status: '' }[args[0]];
+    };
+    syncBuiltinESMExports();
+    registerHooks({load(url, context, next) {
+      if (url.endsWith('/src/data/portfolio.ts')) {
+        return {format: 'module', shortCircuit: true, source: ${JSON.stringify(moduleSource)}};
+      }
+      return next(url, context);
+    }});`);
+  const run = async (summary = pages, artifactDigest = manifest.digest) => {
+    await write('artifacts/lighthouse-summary.json', { pages: summary, artifactDigest, artifactMatches: true, origin, passed: true });
+    const stdoutPath = join(workspace, 'qa-stdout');
+    const stderrPath = join(workspace, 'qa-stderr');
+    const stdout = openSync(stdoutPath, 'w');
+    const stderr = openSync(stderrPath, 'w');
+    let child;
+    try {
+      child = spawnSync(process.execPath, ['--import', preload, resolve('scripts/qa-report.mjs')], {
+        cwd: workspace,
+        env: {
+          ...process.env,
+          QA_CHECK_STATUS: 'success', QA_UNIT_STATUS: 'success', QA_BUILD_STATUS: 'success',
+        },
+        stdio: ['ignore', stdout, stderr],
+      });
+    } finally {
+      closeSync(stdout);
+      closeSync(stderr);
+    }
+    const json = await readFile(join(artifacts, 'qa-report.json'), 'utf8').catch(() => {
+      throw new Error(`QA fixture produced no report (status ${child.status}, ${child.error?.code ?? child.signal ?? 'no subprocess error'})`);
+    });
+    return { status: child.status, json, stdout: readFileSync(stdoutPath, 'utf8'), stderr: readFileSync(stderrPath, 'utf8') };
+  };
+  return { pages, run, write, workspace, manifest };
+}
+
+describe('QA report Lighthouse coverage', () => {
+  it('accepts nine reports for the configured routes and keeps the digest check', async () => {
+    const { run, pages } = await qaFixture();
+    expect((await run()).status).toBe(0);
+    expect((await run(pages, 'stale-digest')).status).toBe(1);
+  });
+
+  it.each(['repeated home', 'missing room', 'extra route', 'duplicated path', 'mismatching URL'] as const)
+    ('rejects %s', async (scenario) => {
+      const { pages, run, write } = await qaFixture();
+      const [home, projects, room] = pages;
+      let summary = pages;
+      switch (scenario) {
+        case 'repeated home': summary = [home, home, home]; break;
+        case 'missing room': summary = [home, projects]; break;
+        case 'extra route': summary = [home, projects, { ...room, route: '/unexpected/' }]; break;
+        case 'duplicated path': room.runs[1].report = room.runs[0].report; break;
+        case 'mismatching URL':
+          await write(room.runs[0].report, { requestedUrl: 'http://127.0.0.1:4323/', finalUrl: 'http://127.0.0.1:4323/room/' });
+          break;
+      }
+      expect((await run(summary)).status).toBe(1);
+    });
+
+  it('redacts encoded manifest paths and copied evidence strings in the QA JSON and process output', async () => {
+    const { run, write, workspace, pages } = await qaFixture();
+    const encoded = mixedPercent(profile.location);
+    await write(`dist/_astro/${encoded}.js`, 'synthetic');
+    const manifest = await artifactManifest(join(workspace, 'dist'));
+    await write('artifacts/site-verification.json', {
+      passed: true, artifact: manifest, failures: [{ page: `/copy/${encoded}/`, message: encoded }],
+    });
+    await write('artifacts/browser-build.json', { artifactDigest: manifest.digest, filteredRun: false });
+    const { status, json, stdout, stderr } = await run(pages, manifest.digest);
+    expect.soft(status).toBe(0);
+    expect.soft(json.includes('<redacted:location>')).toBe(true);
+    for (const output of [stdout, stderr, json]) {
+      expect(containsPrivateOutput(output, [profile.location, encoded])).toBe(false);
     }
   });
 });

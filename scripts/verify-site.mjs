@@ -6,7 +6,7 @@ import { resolve, relative, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { JSDOM, VirtualConsole } from 'jsdom';
 import { profile } from '../src/data/portfolio.ts';
-import { findPrivate, glbBudget, gzipBytes, jsReach, redactPrivate, ROOM_ROUTE, roomOnlyFiles, SITE_ORIGIN } from './room-checks.mjs';
+import { findPrivate, glbBudget, gzipBytes, inlineScripts, jsReach, redactDiagnostic, redactReport, ROOM_ROUTE, roomOnlyFiles, SITE_ORIGIN } from './room-checks.mjs';
 
 export { SITE_ORIGIN };
 export const REQUIRED_ROUTES = Object.freeze([
@@ -16,6 +16,7 @@ export const REQUIRED_ROUTES = Object.freeze([
 ]);
 
 const PRIVATE_FIELDS = ['phone', 'telephone', 'dateOfBirth', 'location'];
+export const PRIVATE_PROFILE_VALUES = Object.freeze(Object.fromEntries(PRIVATE_FIELDS.map((field) => [field, profile[field]])));
 const GLB_TOTAL_LIMIT = 8_000_000;
 const ROOM_GZIP_LIMIT = 250_000;
 
@@ -45,13 +46,11 @@ export async function artifactManifest(directory) {
   return { algorithm: 'sha256', digest: aggregate.digest('hex'), files };
 }
 
-export async function verifySite({ directory = 'dist', output = 'artifacts/site-verification.json' } = {}) {
+async function runVerification({ directory = 'dist', output = 'artifacts/site-verification.json' } = {}) {
   const root = resolve(directory);
   const failures = [];
   const pages = new Map();
-  const privateValues = PRIVATE_FIELDS.map((field) => profile[field]);
-  const redact = (text) => redactPrivate(text, privateValues);
-  const fail = (page, message) => failures.push({ page: redact(page), message: redact(message) });
+  const fail = (page, message) => failures.push({ page, message });
   const sources = new Map();
   const readSource = (path) => {
     if (!sources.has(path)) sources.set(path, readFileSync(path));
@@ -115,9 +114,12 @@ export async function verifySite({ directory = 'dist', output = 'artifacts/site-
     }
 
     const reachByRoute = new Map();
-    for (const route of pages.keys()) {
+    for (const [route, { document }] of pages) {
+      if (route !== ROOM_ROUTE && inlineScripts(document).some((source) => source.includes('WebGLRenderer'))) {
+        fail(route, 'Three.js renderer is reachable in an inline script');
+      }
       try {
-        reachByRoute.set(route, jsReach(root, route, readSource));
+        reachByRoute.set(route, jsReach(root, route, readSource, document));
       } catch {
         fail(route, 'Cannot read reachable JavaScript');
       }
@@ -133,7 +135,8 @@ export async function verifySite({ directory = 'dist', output = 'artifacts/site-
     if (room) {
       const roomScripts = [...roomOnlyFiles(reachByRoute)].map((file) => readSource(resolve(root, file)));
       const roomTexts = [readSource(resolve(root, room.file)), ...roomScripts].map((bytes) => bytes.toString('utf8'));
-      for (const index of findPrivate(roomTexts, privateValues)) fail(ROOM_ROUTE, `Private profile field: ${PRIVATE_FIELDS[Number(index)]}`);
+      roomTexts.push(...inlineScripts(room.document));
+      for (const field of findPrivate(roomTexts, PRIVATE_PROFILE_VALUES)) fail(ROOM_ROUTE, `Private profile field: ${field}`);
       const gzipSize = roomScripts.reduce((sum, bytes) => sum + gzipBytes(bytes), 0);
       if (gzipSize > ROOM_GZIP_LIMIT) fail(ROOM_ROUTE, `Room-only JavaScript is ${gzipSize} bytes gzip (limit ${ROOM_GZIP_LIMIT})`);
     }
@@ -195,22 +198,37 @@ export async function verifySite({ directory = 'dist', output = 'artifacts/site-
   const report = {
     schemaVersion: 1,
     checkedAt: new Date().toISOString(),
-    target: redact(relative(process.cwd(), root) || '.'),
+    target: relative(process.cwd(), root) || '.',
     site: SITE_ORIGIN,
     passed: failures.length === 0,
     pageCount: pages.size,
     requiredRoutes: REQUIRED_ROUTES,
     failures,
-    artifact: artifact && { ...artifact, files: artifact.files.map((file) => ({ ...file, path: redact(file.path) })) },
+    artifact,
   };
   await mkdir(resolve(output, '..'), { recursive: true });
-  await writeFile(resolve(output), `${JSON.stringify(report, null, 2)}\n`);
-  console.log(`Static verification: ${report.passed ? 'PASS' : 'FAIL'} (${pages.size} HTML pages, ${failures.length} issues)`);
-  for (const failure of failures) console.error(`${failure.page}: ${failure.message}`);
-  return report;
+  await writeFile(resolve(output), `${JSON.stringify(redactReport(report, PRIVATE_PROFILE_VALUES), null, 2)}\n`);
+  console.log(redactDiagnostic(`Static verification: ${report.passed ? 'PASS' : 'FAIL'} (${pages.size} HTML pages, ${failures.length} issues)`, PRIVATE_PROFILE_VALUES));
+  for (const { page, message } of failures) {
+    console.error(`${redactDiagnostic(page, PRIVATE_PROFILE_VALUES)}: ${redactDiagnostic(message, PRIVATE_PROFILE_VALUES)}`);
+  }
+  return redactReport(report, PRIVATE_PROFILE_VALUES);
+}
+
+export async function verifySite(options) {
+  try {
+    return await runVerification(options);
+  } catch (error) {
+    throw new Error(redactDiagnostic(error.message, PRIVATE_PROFILE_VALUES));
+  }
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
-  const report = await verifySite();
-  if (!report.passed) process.exitCode = 1;
+  try {
+    const report = await verifySite();
+    if (!report.passed) process.exitCode = 1;
+  } catch (error) {
+    console.error(redactDiagnostic(error.message, PRIVATE_PROFILE_VALUES));
+    process.exitCode = 1;
+  }
 }

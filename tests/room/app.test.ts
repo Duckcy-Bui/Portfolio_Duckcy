@@ -175,10 +175,10 @@ describe('mountRoom', () => {
       expect(hook.frames()).toBe(before);
       expect(request).toHaveBeenCalledTimes(scheduled);
     };
-    const expectWake = (action: () => void) => {
+    const expectWake = (action: () => void, duration = 20) => {
       const before = hook.frames();
       action();
-      advance(20);
+      advance(duration);
       expect(hook.frames()).toBeGreaterThan(before);
       expectIdle();
     };
@@ -193,13 +193,17 @@ describe('mountRoom', () => {
     expectWake(() => pointer('pointermove'));
     pointer('pointermove');
     expectIdle();
+    const duck = renderer.render.mock.lastCall![0].getObjectByName('duck')!;
+    const initialTransform = duck.matrix.clone();
     expectWake(() => {
       const overview = hook.cameraPose();
       pointer('pointerdown');
       pointer('pointerup');
       expect(hook.cameraPose()).not.toEqual(overview);
       expect(hook.cameraPose().target).toEqual([0, 0.5, 0]);
-    });
+    }, 1_240);
+    duck.updateMatrix();
+    expect(duck.matrix.equals(initialTransform)).toBe(true);
     expectWake(() => {
       document.documentElement.dataset.theme = 'ocean';
       document.dispatchEvent(new Event('portfolio:themechange'));
@@ -321,6 +325,57 @@ describe('mountRoom', () => {
     advance(20);
     expect(duck.getObjectById(model.id)).toBe(model);
     expect(hook.frames()).toBe(beforeSwap + 1);
+  });
+
+  it.each([false, true])('follows a busy chat log inserted before the connected idle log (software=%s)', async (software) => {
+    const { advance } = fakeFrames();
+    const old = chatLog(false);
+    document.body.append(old);
+    cleanups.push((await mountRoom(root, {}, undefined, software)).dispose);
+    const duck = renderer.render.mock.lastCall![0].getObjectByName('duck')!;
+    advance(20);
+    const next = chatLog(true);
+    old.before(next);
+    await Promise.resolve();
+    advance(600);
+    expect(old.isConnected).toBe(true);
+    expect(document.querySelector('.chatbot-messages')).toBe(next);
+    expect(duck.rotation.z).toBeGreaterThan(0);
+
+    next.setAttribute('aria-busy', 'false');
+    await Promise.resolve();
+    advance(20);
+    expect(duck.rotation.z).toBe(0);
+  });
+
+  it.each([false, true])('freezes pose during a brief reduced-motion toggle and resumes the same wave phase (software=%s)', async (software) => {
+    const { advance } = fakeFrames();
+    const create = vi.spyOn(duckAnimation, 'createDuckController');
+    const click = addDuckButton();
+    cleanups.push((await mountRoom(root, buildRoomContent(), undefined, software)).dispose);
+    const duck = renderer.render.mock.lastCall![0].getObjectByName('duck')!;
+    const controller = create.mock.results[0].value!;
+    click.click();
+    advance(400);
+    const frozen = duck.rotation.y;
+    expect(frozen).toBeCloseTo(0.32 * Math.sin(Math.PI * 0.4 / 1.2));
+
+    document.documentElement.dataset.motionPreference = 'paused';
+    await Promise.resolve();
+    advance(100);
+    expect(duck.rotation.y).toBe(frozen);
+    expect(controller.snapshot()).toEqual({ state: 'wave', elapsed: expect.closeTo(0.5) });
+
+    document.documentElement.dataset.motionPreference = 'running';
+    await Promise.resolve();
+    advance(100);
+    expect(duck.rotation.y).toBeCloseTo(0.32);
+    expect(controller.snapshot()).toEqual({ state: 'wave', elapsed: expect.closeTo(0.6) });
+    advance(580);
+    expect(controller.snapshot().state).toBe('wave');
+    advance(20);
+    expect(controller.snapshot().state).toBe('idle');
+    expect(duck.rotation.y).toBe(0);
   });
 
   it('animates Duckcy through a canvas pick and chatbot busy changes, then disconnects the observer', async () => {

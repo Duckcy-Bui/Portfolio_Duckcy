@@ -116,7 +116,6 @@ export async function mountRoom(
       if (reduced === value) return;
       reduced = value;
       rig.setReduced(value);
-      if (quality.onDemand && reduced) sendDuck({ type: 'waveDone' });
       requestFrame();
     }, doc, win));
 
@@ -132,14 +131,13 @@ export async function mountRoom(
       messages = next;
       if (messages) chatObserver?.observe(messages, { attributes: true, attributeFilter: ['aria-busy'] });
       syncChatBusy();
+      requestFrame();
     };
     if (chatObserver) {
       refreshChatLog();
       cleanups.push(() => chatObserver.disconnect());
       if (quality.onDemand) {
-        const logObserver = new MutationObserver(() => {
-          if (!messages?.isConnected) refreshChatLog();
-        });
+        const logObserver = new MutationObserver(refreshChatLog);
         logObserver.observe(doc.body, { childList: true, subtree: true });
         cleanups.push(() => logObserver.disconnect());
       }
@@ -224,7 +222,7 @@ export async function mountRoom(
     };
     cleanups.push(ui.connect({
       onActivate: (id) => {
-        if (id === duckId && (!quality.onDemand || !reduced)) sendDuck({ type: 'click' });
+        if (id === duckId) sendDuck({ type: 'click' });
         flyTo(id);
       },
       onClose: () => flyTo(null),
