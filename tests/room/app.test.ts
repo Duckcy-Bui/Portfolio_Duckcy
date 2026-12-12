@@ -1,4 +1,4 @@
-import { Box3, BoxGeometry, BufferGeometry, Color, Group, Material, Mesh, MeshStandardMaterial, Raycaster, Texture, Vector2, Vector3, type PerspectiveCamera, type Scene } from 'three';
+import { Box3, BoxGeometry, BufferGeometry, Color, Group, InstancedMesh, Material, Matrix4, Mesh, MeshStandardMaterial, Raycaster, Texture, Vector2, Vector3, type PerspectiveCamera, type Scene } from 'three';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mountRoom } from '../../src/room/app';
 import * as roomCamera from '../../src/room/camera';
@@ -7,6 +7,7 @@ import type { LoaderLike } from '../../src/room/loader';
 import { MODEL_URLS } from '../../src/room/models';
 import { idFromObject } from '../../src/room/picking';
 import { getObject, ROOM_OBJECTS } from '../../src/room/registry';
+import { roomGlb } from '../e2e/fixtures/room-glb';
 
 const renderer = vi.hoisted(() => ({
   construct: vi.fn(),
@@ -34,12 +35,23 @@ vi.mock('three', async (original) => ({
 }));
 
 const loadGlb = vi.hoisted(() => vi.fn<LoaderLike['load']>());
-vi.mock('three/addons/loaders/GLTFLoader.js', () => ({
-  GLTFLoader: class {
-    load = loadGlb;
-    setMeshoptDecoder() { return this; }
-  },
-}));
+const glbFixture = vi.hoisted(() => ({ real: false }));
+vi.mock('three/addons/loaders/GLTFLoader.js', async (importOriginal) => {
+  const original = await importOriginal<typeof import('three/addons/loaders/GLTFLoader.js')>();
+  return {
+    ...original,
+    GLTFLoader: class extends original.GLTFLoader {
+      override load(...args: Parameters<LoaderLike['load']>): void {
+        if (glbFixture.real) super.load(...args);
+        else loadGlb(...args);
+      }
+    },
+  };
+});
+
+function roomWarnings(calls: unknown[][]) {
+  return calls.filter(([first]) => typeof first === 'string' && getObject(first));
+}
 
 describe('mountRoom', () => {
   const cleanups: Array<() => void> = [];
@@ -61,6 +73,7 @@ describe('mountRoom', () => {
     renderer.construct.mockReset();
     renderer.render.mockReset();
     loadGlb.mockReset();
+    glbFixture.real = false;
     document.documentElement.dataset.theme = 'dark';
     document.body.className = '';
     document.body.innerHTML = '<div id="room-root" class="room--3d"><div id="room-stage"><canvas id="room-canvas" tabindex="0"></canvas></div></div>';
@@ -326,12 +339,93 @@ describe('mountRoom', () => {
     fail(new Error('404 at /secret-url.glb'));
     fail(new Error('duplicate failure'));
     expect(await done).toEqual({ loaded: [], failed: [{ id: 'duck', reason: 'load-error' }] });
-    expect(warn).toHaveBeenCalledExactlyOnceWith('duck');
+    expect(roomWarnings(warn.mock.calls)).toEqual([['duck']]);
     expect(root.dataset.roomReady).toBe('true');
     expect(scene.getObjectByName('duck')).toBe(placeholder);
-    expect(placeholder.children).toEqual(children);
+    expect(placeholder.children.map(({ id }) => id)).toEqual(children.map(({ id }) => id));
     const point = hook.screenPoint('duck')!;
     expect(hook.firstHitAt(point.x, point.y)).toBe('duck');
+  });
+
+  it.each(['unsupported required extension', 'empty scene'])('keeps the placeholder for a real GLB with an %s', async (invalid) => {
+    glbFixture.real = true;
+    history.replaceState(null, '', '/room/?room-test');
+    sizeCanvas(1200, 720);
+    const extension = 'TEST_room_unknown_required';
+    const asset = invalid === 'empty scene'
+      ? roomGlb({ scenes: [{ nodes: [] }] })
+      : roomGlb({ extensionsUsed: [extension], extensionsRequired: [extension] });
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(Uint8Array.from(asset))));
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    cleanups.push((await mountRoom(root, {})).dispose);
+    const [scene] = renderer.render.mock.lastCall!;
+    const placeholder = scene.getObjectByName('duck')!;
+    const children = [...placeholder.children];
+    const hook = window.__room!;
+
+    const report = await hook.loadModels({ duck: 'https://room-test.invalid/invalid.glb' });
+
+    if (invalid !== 'empty scene') expect.soft(warn).toHaveBeenCalledWith(expect.stringContaining(extension));
+    expect.soft(report).toEqual({ loaded: [], failed: [{ id: 'duck', reason: 'model-error' }] });
+    expect.soft(roomWarnings(warn.mock.calls)).toEqual([['duck']]);
+    expect(scene.getObjectByName('duck')).toBe(placeholder);
+    expect(placeholder.children.map(({ id }) => id)).toEqual(children.map(({ id }) => id));
+    const point = hook.screenPoint('duck')!;
+    expect(hook.firstHitAt(point.x, point.y)).toBe('duck');
+  });
+
+  it('aborts a real hanging GLB request when the app is disposed', async () => {
+    glbFixture.real = true;
+    history.replaceState(null, '', '/room/?room-test');
+    const start = Promise.withResolvers<Request>();
+    const hanging = Promise.withResolvers<Response>();
+    vi.stubGlobal('fetch', vi.fn((request: Request) => {
+      request.signal.addEventListener('abort', () => hanging.reject(request.signal.reason), { once: true });
+      start.resolve(request);
+      return hanging.promise;
+    }));
+    const { dispose } = await mountRoom(root, {});
+    cleanups.push(dispose);
+    const [scene] = renderer.render.mock.lastCall!;
+    const add = vi.spyOn(scene.getObjectByName('duck')!, 'add');
+    const done = window.__room!.loadModels({ duck: 'https://room-test.invalid/dispose.glb' });
+    const request = await start.promise;
+    const complete = vi.fn();
+    void done.then(complete);
+    try {
+      dispose();
+      expect(await done).toEqual({ loaded: [], failed: [] });
+      expect(complete).toHaveBeenCalledTimes(1);
+      expect(add).not.toHaveBeenCalled();
+      expect(request.signal.aborted).toBe(true);
+    } finally {
+      hanging.resolve(new Response(null, { status: 404 }));
+    }
+  });
+
+  it('releases instances when swapping and when disposing the room', async () => {
+    history.replaceState(null, '', '/room/?room-test');
+    const { dispose } = await mountRoom(root, {});
+    cleanups.push(dispose);
+    const hook = window.__room!;
+    const first = new InstancedMesh(new BoxGeometry(), new MeshStandardMaterial(), 1);
+    const second = new InstancedMesh(new BoxGeometry(), new MeshStandardMaterial(), 1);
+    const releases = [first, second].map((mesh) => {
+      mesh.setMatrixAt(0, new Matrix4());
+      const release = vi.fn();
+      mesh.addEventListener('dispose', release);
+      return release;
+    });
+    const load = async (mesh: InstancedMesh, url: string) => {
+      loadGlb.mockImplementationOnce((_url, accept) => accept({ scene: new Group().add(mesh), animations: [] }));
+      expect(await hook.loadModels({ duck: url })).toEqual({ loaded: ['duck'], failed: [] });
+    };
+    await load(first, '/first.glb');
+    await load(second, '/second.glb');
+    expect.soft(releases[0]).toHaveBeenCalledTimes(1);
+    expect.soft(releases[1]).not.toHaveBeenCalled();
+    dispose();
+    expect(releases[1]).toHaveBeenCalledTimes(1);
   });
 
   it('disposes a late GLB without replacing any object when the room is disposed during loading', async () => {

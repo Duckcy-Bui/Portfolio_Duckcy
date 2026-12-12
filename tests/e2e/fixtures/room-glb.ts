@@ -1,4 +1,4 @@
-export function roomGlb(): Buffer {
+export function roomGlb(overrides: Record<string, unknown> = {}): Buffer {
   const positions = [0, 0, 0, 2, 0, 0, 0, 0, 2, 0, 2, 0];
   const indices = [0, 1, 2, 0, 3, 1, 0, 2, 3, 1, 3, 2];
   const positionBytes = positions.length * 4;
@@ -22,6 +22,7 @@ export function roomGlb(): Buffer {
       { buffer: 0, byteOffset: positionBytes, byteLength: indexBytes, target: 34963 },
     ],
     buffers: [{ byteLength: bin.length }],
+    ...overrides,
   });
   const json = Buffer.alloc(Math.ceil(Buffer.byteLength(description) / 4) * 4, ' ');
   json.write(description);
