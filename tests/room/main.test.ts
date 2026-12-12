@@ -89,6 +89,7 @@ describe('startRoom', () => {
       room.root,
       expect.objectContaining({ duck: expect.any(Object) }),
       expect.objectContaining({ open: expect.any(Function), connect: expect.any(Function) }),
+      false,
     );
     expect(loadingState).toHaveBeenCalledExactlyOnceWith(true, false, false);
     expect(room.root.classList.contains('room--3d')).toBe(false);
@@ -113,6 +114,21 @@ describe('startRoom', () => {
 
     expect(room.progress.value).toBe(0.25);
     expect(room.progress.hidden).toBe(false);
+  });
+
+  it('passes the software renderer detected by the gate to the lazy app', async () => {
+    vi.resetModules();
+    const { startRoom: start } = await import('../../src/room/main');
+    const context = {
+      getExtension: (name: string) => name === 'WEBGL_debug_renderer_info' ? { UNMASKED_RENDERER_WEBGL: 0x9246 } : null,
+      getParameter: () => 'ANGLE (Google, SwiftShader Device (Subzero))',
+    } as unknown as WebGL2RenderingContext;
+    vi.mocked(HTMLCanvasElement.prototype.getContext).mockReturnValue(context);
+    mountRoom.mockResolvedValue({ dispose: vi.fn() });
+
+    await start();
+
+    expect(mountRoom).toHaveBeenCalledExactlyOnceWith(room.root, expect.any(Object), expect.any(Object), true);
   });
 
   it.each(['Escape', 'Close'])('returns focus to the opening button on %s', async (method) => {

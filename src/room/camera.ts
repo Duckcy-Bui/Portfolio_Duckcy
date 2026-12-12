@@ -96,6 +96,7 @@ export function flightTarget(def: RoomObjectDef, approachAzimuth = def.rotationY
 
 export interface CameraRig {
   flyTo(id: string | null): Promise<void>;
+  isFlying(): boolean;
   setReduced(v: boolean): void;
   dispose(): void;
   controls: OrbitControls;
@@ -144,6 +145,7 @@ export function createCameraRig(camera: PerspectiveCamera, domElement: HTMLEleme
 
   return {
     controls,
+    isFlying: () => stopFlight !== undefined,
     async flyTo(id) {
       if (disposed) return;
       const object = id === null ? undefined : getObject(id);

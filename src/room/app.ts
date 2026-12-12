@@ -1,8 +1,8 @@
 import { WebGLRenderer } from 'three';
 import { bindRoomUi } from './a11y';
 import { createCameraRig } from './camera';
-import { createDuckController } from './duck';
-import { qualityProfile } from './gate';
+import { createDuckController, type DuckEvent } from './duck';
+import { renderPolicy } from './gate';
 import { loadModels, type LoadReport } from './loader';
 import { MODEL_URLS } from './models';
 import { motionReduced, onMotionChange } from './motion';
@@ -29,6 +29,7 @@ export async function mountRoom(
   root: HTMLElement,
   content: Record<string, PanelContent>,
   sharedUi?: ReturnType<typeof bindRoomUi>,
+  softwareRenderer = false,
 ): Promise<{ dispose(): void }> {
   const doc = root.ownerDocument;
   const win = doc.defaultView;
@@ -53,8 +54,8 @@ export async function mountRoom(
 
   try {
     const nav = win.navigator as Navigator & { deviceMemory?: number };
-    const quality = qualityProfile(nav);
-    const contextOptions = { alpha: false, antialias: quality.shadows };
+    const quality = renderPolicy(nav, softwareRenderer);
+    const contextOptions = { alpha: false, antialias: quality.antialias };
     const context = canvas.getContext('webgl2', contextOptions) as WebGL2RenderingContext | null;
     if (!context) throw new Error('WebGL 2 is unavailable for the room canvas.');
     // Canvas đã mất context; lần dựng lại cần một canvas mới.
@@ -78,21 +79,49 @@ export async function mountRoom(
     render.shadowMap.enabled = parts.rendererConfig.shadows;
     render.shadowMap.type = parts.rendererConfig.shadowType;
 
+    let frames = 0;
+    let running = false;
+    let lastFrameTime: number | undefined;
+    let requestedFrame: number | undefined;
+    const paused = () => doc.hidden || doc.body.classList.contains('cr-game-open');
+    const requestFrame = () => {
+      if (!quality.onDemand || disposed || paused() || requestedFrame !== undefined) return;
+      requestedFrame = win.requestAnimationFrame((time) => {
+        requestedFrame = undefined;
+        onFrame(time);
+      });
+    };
+    const cancelFrame = () => {
+      if (requestedFrame !== undefined) win.cancelAnimationFrame(requestedFrame);
+      requestedFrame = undefined;
+    };
+
     let reduced = motionReduced(doc, win);
     const rig = createCameraRig(camera, canvas, reduced);
     cleanups.push(() => rig.dispose());
-    cleanups.push(onMotionChange((value) => {
-      reduced = value;
-      rig.setReduced(value);
-    }, doc, win));
+    if (quality.onDemand) {
+      rig.controls.addEventListener('change', requestFrame);
+      cleanups.push(() => rig.controls.removeEventListener('change', requestFrame));
+    }
 
     const duckId = ROOM_OBJECTS.find(({ kind }) => kind === 'duck')?.id;
     const duckGroup = duckId ? parts.objects.get(duckId) : undefined;
     const duckReduced = () => reduced;
-    let duck = duckGroup && createDuckController(duckGroup, [], duckReduced);
+    let duck = duckGroup && createDuckController(duckGroup, [], duckReduced, undefined, !quality.onDemand);
     cleanups.push(() => duck?.dispose());
+    const sendDuck = (event: DuckEvent) => {
+      if (duck?.send(event)) requestFrame();
+    };
+    cleanups.push(onMotionChange((value) => {
+      if (reduced === value) return;
+      reduced = value;
+      rig.setReduced(value);
+      if (quality.onDemand && reduced) sendDuck({ type: 'waveDone' });
+      requestFrame();
+    }, doc, win));
+
     let messages: Element | null = null;
-    const syncChatBusy = () => duck?.send({ type: 'chatBusy', busy: messages?.isConnected === true && messages.getAttribute('aria-busy') === 'true' });
+    const syncChatBusy = () => sendDuck({ type: 'chatBusy', busy: messages?.isConnected === true && messages.getAttribute('aria-busy') === 'true' });
     const chatObserver = duck && new MutationObserver(() => {
       if (messages?.isConnected) syncChatBusy();
     });
@@ -107,6 +136,13 @@ export async function mountRoom(
     if (chatObserver) {
       refreshChatLog();
       cleanups.push(() => chatObserver.disconnect());
+      if (quality.onDemand) {
+        const logObserver = new MutationObserver(() => {
+          if (!messages?.isConnected) refreshChatLog();
+        });
+        logObserver.observe(doc.body, { childList: true, subtree: true });
+        cleanups.push(() => logObserver.disconnect());
+      }
     }
 
     const ui = sharedUi ?? bindRoomUi(root, content);
@@ -154,6 +190,7 @@ export async function mountRoom(
             progress.max = 1;
             progress.value = fraction;
             progress.hidden = fraction === 1;
+            requestFrame();
           },
           onModel(id, model, clips) {
             const def = getObject(id)!;
@@ -165,11 +202,14 @@ export async function mountRoom(
                 duck?.dispose();
                 duckGroup.updateWorldMatrix(true, true);
                 // Track GLB gắn với cây model gốc, còn hình giữ chỗ chuyển động theo Group của phòng.
-                duck = createDuckController(clips.length ? model : duckGroup, clips, duckReduced, initial);
+                duck = createDuckController(clips.length ? model : duckGroup, clips, duckReduced, initial, !quality.onDemand);
                 syncChatBusy();
               }
               hitTest.refreshSkins();
-            } finally { updateHighlight(); }
+            } finally {
+              updateHighlight();
+              requestFrame();
+            }
           },
         });
         if (!disposed) for (const { id } of report.failed) console.warn(id);
@@ -180,19 +220,20 @@ export async function mountRoom(
 
     const flyTo = (id: string | null) => {
       void rig.flyTo(id).catch((error) => console.warn('room: không đổi được góc nhìn', error));
+      requestFrame();
     };
     cleanups.push(ui.connect({
       onActivate: (id) => {
-        if (id === duckId) duck?.send({ type: 'click' });
+        if (id === duckId && (!quality.onDemand || !reduced)) sendDuck({ type: 'click' });
         flyTo(id);
       },
       onClose: () => flyTo(null),
-      onFocus: (id) => { focused = id; updateHighlight(); },
-      onBlur: () => { focused = null; updateHighlight(); },
+      onFocus: (id) => { focused = id; updateHighlight(); requestFrame(); },
+      onBlur: () => { focused = null; updateHighlight(); requestFrame(); },
     }));
     cleanups.push(createPicker({
       canvas, camera, roots: pickingRoots, hitTest, onSelect: ui.open,
-      onHover: (id) => { hovered = id; updateHighlight(); },
+      onHover: (id) => { hovered = id; updateHighlight(); requestFrame(); },
       onMiss: () => { if (ui.isOpen()) ui.close(); else flyTo(null); },
     }).dispose);
 
@@ -205,6 +246,7 @@ export async function mountRoom(
       camera.aspect = width / height;
       camera.zoom = Math.min(1, camera.aspect);
       camera.updateProjectionMatrix();
+      requestFrame();
     };
     resize();
 
@@ -222,21 +264,18 @@ export async function mountRoom(
       clearHighlight();
       applyThemeScene(parts, currentTheme());
       updateHighlight();
+      requestFrame();
     });
     listen(canvas, 'webglcontextlost', (event) => {
       event.preventDefault();
       dispose();
     });
 
-    let frames = 0;
-    let running = false;
-    let lastFrameTime: number | undefined;
     let sinceChatCheck = 0;
-    const paused = () => doc.hidden || doc.body.classList.contains('cr-game-open');
     const draw = (now = win.performance.now()) => {
       const dt = Math.max(0, now - (lastFrameTime ?? now));
       lastFrameTime = now;
-      if (chatObserver) {
+      if (chatObserver && !quality.onDemand) {
         sinceChatCheck += dt;
         if (sinceChatCheck >= 500) {
           sinceChatCheck %= 500;
@@ -251,22 +290,34 @@ export async function mountRoom(
         void loadRoomModels(urlsById);
       }
     };
-    const onFrame = (now?: number) => {
+    function onFrame(now?: number) {
       if (disposed) return;
       if (paused()) {
         syncLoop();
         return;
       }
-      try { draw(now); } catch (error) {
+      try {
+        draw(now);
+        if (quality.onDemand) {
+          if (rig.isFlying() || duck?.isAnimating()) requestFrame();
+          // Thời gian đứng yên giữa hai lượt vẽ không thuộc đồng hồ hoạt hình.
+          if (requestedFrame === undefined) lastFrameTime = undefined;
+        }
+      } catch (error) {
         dispose();
         console.warn('room: lỗi khi dựng khung hình', error);
       }
-    };
+    }
     const syncLoop = () => {
       const next = !disposed && !paused();
       if (next === running) return;
       if (!next) lastFrameTime = undefined;
-      render.setAnimationLoop(next ? onFrame : null);
+      if (quality.onDemand) {
+        if (next) requestFrame();
+        else cancelFrame();
+      } else {
+        render.setAnimationLoop(next ? onFrame : null);
+      }
       running = next;
     };
     listen(doc, 'visibilitychange', syncLoop);
@@ -287,7 +338,7 @@ export async function mountRoom(
       cleanups.push(() => { if (win.__room === hook) delete win.__room; });
     }
 
-    cleanups.push(() => render.setAnimationLoop(null));
+    cleanups.push(quality.onDemand ? cancelFrame : () => render.setAnimationLoop(null));
     if (!paused()) draw();
     syncLoop();
     return { dispose };

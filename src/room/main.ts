@@ -21,7 +21,9 @@ export async function startRoom(): Promise<void> {
       ui = bindRoomUi(root, data);
       roomUis.set(root, ui);
     }
-    if (!stage || decideMode(detectEnv()) === 'list') return;
+    if (!stage) return;
+    const env = detectEnv();
+    if (decideMode(env) === 'list') return;
 
     startingRoom = true;
     root.classList.add('room--3d');
@@ -31,7 +33,7 @@ export async function startRoom(): Promise<void> {
       progress.hidden = false;
     }
     const { mountRoom } = await import('./app');
-    mountedRoom = await mountRoom(root, data, ui);
+    mountedRoom = await mountRoom(root, data, ui, env.softwareRenderer === true);
   } catch (error) {
     root.classList.remove('room--3d');
     if (stage) stage.hidden = true;

@@ -83,6 +83,32 @@ describe('mountRoom', () => {
     return messages;
   }
 
+  function fakeFrames() {
+    let now = 0;
+    let nextId = 0;
+    const pending = new Map<number, FrameRequestCallback>();
+    vi.spyOn(window.performance, 'now').mockImplementation(() => now);
+    const request = vi.spyOn(window, 'requestAnimationFrame').mockImplementation((callback) => {
+      pending.set(++nextId, callback);
+      return nextId;
+    });
+    vi.spyOn(window, 'cancelAnimationFrame').mockImplementation((id) => { pending.delete(id); });
+    return {
+      request,
+      advance(ms: number) {
+        for (let end = now + ms; now < end;) {
+          now = Math.min(end, now + 20);
+          for (const id of [...pending.keys()]) {
+            const callback = pending.get(id);
+            pending.delete(id);
+            callback?.(now);
+          }
+          renderer.setAnimationLoop.mock.lastCall?.[0]?.(now);
+        }
+      },
+    };
+  }
+
   beforeEach(() => {
     renderer.construct.mockReset();
     renderer.render.mockReset();
@@ -125,6 +151,176 @@ describe('mountRoom', () => {
     document.documentElement.dataset.theme = 'ocean';
     document.dispatchEvent(new CustomEvent('portfolio:themechange', { detail: { theme: 'sunset' } }));
     expect((scene.background as Color).getHexString()).toBe('020b18');
+  });
+
+  it('idles on software and wakes only for hover changes, a snapped pick, theme, resize and resume', async () => {
+    const { advance, request } = fakeFrames();
+    vi.spyOn(window.navigator, 'hardwareConcurrency', 'get').mockReturnValue(8);
+    history.replaceState(null, '', '/room/?room-test');
+    document.documentElement.dataset.motionPreference = 'paused';
+    sizeCanvas(1200, 720);
+    canvas.setPointerCapture = () => {};
+    canvas.releasePointerCapture = () => {};
+    cleanups.push((await mountRoom(root, buildRoomContent(), undefined, true)).dispose);
+    expect.soft(renderer.construct).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ antialias: false }));
+    expect.soft(renderer.setPixelRatio).toHaveBeenLastCalledWith(1);
+    expect.soft(renderer.shadowMap.enabled).toBe(false);
+    const hook = window.__room!;
+    await hook.loadModels({});
+    advance(20);
+    const expectIdle = () => {
+      const before = hook.frames();
+      const scheduled = request.mock.calls.length;
+      advance(2_000);
+      expect(hook.frames()).toBe(before);
+      expect(request).toHaveBeenCalledTimes(scheduled);
+    };
+    const expectWake = (action: () => void) => {
+      const before = hook.frames();
+      action();
+      advance(20);
+      expect(hook.frames()).toBeGreaterThan(before);
+      expectIdle();
+    };
+    expectIdle();
+
+    const point = hook.screenPoint('duck')!;
+    const pointer = (type: string) => {
+      const event = new MouseEvent(type, { clientX: point.x, clientY: point.y, button: 0 });
+      Object.defineProperty(event, 'pointerId', { value: 1 });
+      canvas.dispatchEvent(event);
+    };
+    expectWake(() => pointer('pointermove'));
+    pointer('pointermove');
+    expectIdle();
+    expectWake(() => {
+      const overview = hook.cameraPose();
+      pointer('pointerdown');
+      pointer('pointerup');
+      expect(hook.cameraPose()).not.toEqual(overview);
+      expect(hook.cameraPose().target).toEqual([0, 0.5, 0]);
+    });
+    expectWake(() => {
+      document.documentElement.dataset.theme = 'ocean';
+      document.dispatchEvent(new Event('portfolio:themechange'));
+    });
+    expectWake(() => window.dispatchEvent(new Event('resize')));
+    hidden = true;
+    document.dispatchEvent(new Event('visibilitychange'));
+    window.dispatchEvent(new Event('resize'));
+    expectIdle();
+    expectWake(() => {
+      hidden = false;
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    document.body.classList.add('cr-game-open');
+    await Promise.resolve();
+    expectIdle();
+    const stopped = hook.frames();
+    document.body.classList.remove('cr-game-open');
+    await Promise.resolve();
+    advance(20);
+    expect(hook.frames()).toBe(stopped + 1);
+    expectIdle();
+  });
+
+  it('starts a software wave at delta zero after idle, carries it into a GLB and stops without idle animation', async () => {
+    const { advance, request } = fakeFrames();
+    const createDuck = vi.spyOn(duckAnimation, 'createDuckController');
+    history.replaceState(null, '', '/room/?room-test');
+    const clickDuck = addDuckButton();
+    cleanups.push((await mountRoom(root, buildRoomContent(), undefined, true)).dispose);
+    const hook = window.__room!;
+    await hook.loadModels({});
+    advance(2_000);
+    const duck = renderer.render.mock.lastCall![0].getObjectByName('duck')!;
+    const baseY = duck.position.y;
+    const baseRotation = duck.rotation.y;
+    const update = vi.spyOn(createDuck.mock.results[0].value!, 'update');
+    clickDuck.click();
+    advance(20);
+    expect(update).toHaveBeenLastCalledWith(0);
+    expect(duck.rotation.y).toBeCloseTo(baseRotation);
+    advance(240);
+    expect(duck.rotation.y).toBeCloseTo(baseRotation + 0.32 * Math.sin(Math.PI * 0.24 / 1.2));
+
+    const model = new Group().add(new Mesh(new BoxGeometry(), new MeshStandardMaterial()));
+    const clips = ['Idle', 'Wave'].map((name) => new AnimationClip(name, 1, [
+      new NumberKeyframeTrack('.position[x]', [0, 1], [0, 1]),
+    ]));
+    parseGlb.mockImplementationOnce((_buffer, _path, accept) => accept({ scene: model, animations: clips }));
+    expect(await hook.loadModels({ duck: '/software-duck.glb' })).toEqual({ loaded: ['duck'], failed: [] });
+    const modelBaseX = model.position.x;
+    advance(20);
+    expect(model.position.x).toBeCloseTo(modelBaseX + 0.26);
+    advance(780);
+    expect(model.position.x).toBeCloseTo(modelBaseX);
+    const settled = hook.frames();
+    const scheduled = request.mock.calls.length;
+    advance(2_000);
+    expect(hook.frames()).toBe(settled);
+    expect(request).toHaveBeenCalledTimes(scheduled);
+    expect(duck.position.y).toBe(baseY);
+    expect(model.position.x).toBeCloseTo(modelBaseX);
+  });
+
+  it('keeps scheduling and bobbing at idle on hardware', async () => {
+    const { advance } = fakeFrames();
+    history.replaceState(null, '', '/room/?room-test');
+    cleanups.push((await mountRoom(root, {})).dispose);
+    const hook = window.__room!;
+    const initial = hook.frames();
+    const duck = renderer.render.mock.lastCall![0].getObjectByName('duck')!;
+    const baseY = duck.position.y;
+    advance(2_000);
+    expect(hook.frames()).toBe(initial + 100);
+    expect(duck.position.y).toBeGreaterThan(baseY);
+  });
+
+  it('wakes software rendering for a late chat log, orbit damping and model replacement', async () => {
+    const { advance, request } = fakeFrames();
+    history.replaceState(null, '', '/room/?room-test');
+    root.insertAdjacentHTML('beforeend', '<div id="room-loading"><progress></progress></div>');
+    sizeCanvas(1200, 720);
+    const createRig = vi.spyOn(roomCamera, 'createCameraRig');
+    cleanups.push((await mountRoom(root, {}, undefined, true)).dispose);
+    const hook = window.__room!;
+    await hook.loadModels({});
+    advance(20);
+    const duck = renderer.render.mock.lastCall![0].getObjectByName('duck')!;
+    const idle = hook.frames();
+    const log = chatLog(true);
+    document.body.append(log);
+    await Promise.resolve();
+    advance(240);
+    expect(hook.frames()).toBeGreaterThan(idle + 1);
+    expect(duck.rotation.z).toBeGreaterThan(0);
+    log.remove();
+    await Promise.resolve();
+    advance(20);
+    expect(duck.rotation.z).toBeCloseTo(0);
+
+    const beforeOrbit = hook.frames();
+    const { controls } = createRig.mock.results[0].value as roomCamera.CameraRig;
+    controls.rotateLeft(0.5);
+    const initialOrbit = hook.cameraPose();
+    advance(100);
+    expect(hook.frames()).toBeGreaterThan(beforeOrbit + 1);
+    expect(hook.cameraPose()).not.toEqual(initialOrbit);
+    advance(4_000);
+    const beforeSwap = hook.frames();
+    const scheduled = request.mock.calls.length;
+    advance(2_000);
+    expect(request).toHaveBeenCalledTimes(scheduled);
+    expect(hook.frames()).toBe(beforeSwap);
+
+    const model = new Group().add(new Mesh(new BoxGeometry(), new MeshStandardMaterial()));
+    parseGlb.mockImplementationOnce((_buffer, _path, accept) => accept({ scene: model, animations: [] }));
+    expect(await hook.loadModels({ duck: '/idle-static-duck.glb' })).toEqual({ loaded: ['duck'], failed: [] });
+    expect(hook.frames()).toBe(beforeSwap);
+    advance(20);
+    expect(duck.getObjectById(model.id)).toBe(model);
+    expect(hook.frames()).toBe(beforeSwap + 1);
   });
 
   it('animates Duckcy through a canvas pick and chatbot busy changes, then disconnects the observer', async () => {
