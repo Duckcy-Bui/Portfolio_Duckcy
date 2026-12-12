@@ -1,4 +1,4 @@
-import { expect, test, type Response } from '@playwright/test';
+import { expect, test, type Request, type Response } from '@playwright/test';
 
 const tourName = "Take a tour of Hai Duc's room";
 
@@ -109,70 +109,89 @@ test('the room tour keeps its keyboard focus outline inside the viewport on hove
 });
 
 test('room tour is a native link and Three.js stays off the home page', async ({ page }) => {
-  const paths: string[] = [];
-  const responses: Response[] = [];
-  const rendererScripts: string[] = [];
-  let inspected = 0;
-  page.on('request', (request) => paths.push(new URL(request.url()).pathname));
-  page.on('response', (response) => responses.push(response));
+  const requests: Request[] = [];
+  const rendererByRequest = new Map<Request, boolean>();
+  page.on('request', (request) => requests.push(request));
 
   const roomScripts = /\/_astro\/(?:app\.|room\.astro|GLTFLoader|meshopt)|\/three(?:[./@-]|$)/i;
-  const expectHomePaths = (recorded: string[]) => {
-    expect(recorded.filter((path) => roomScripts.test(path))).toEqual([]);
+  const expectHomePaths = (recorded: Iterable<Request>) => {
+    const paths = Array.from(recorded, (request) => new URL(request.url()).pathname);
+    expect(paths.filter((path) => roomScripts.test(path))).toEqual([]);
   };
   const settle = async () => {
     await page.waitForLoadState('networkidle');
     await page.waitForTimeout(500);
   };
-  const inspectScripts = async (limit = Infinity) => {
-    while (inspected < Math.min(limit, responses.length)) {
-      const response = responses[inspected++];
-      const url = response.url();
-      const script = response.request().resourceType() === 'script' || /\.(?:js|mjs)$/i.test(new URL(url).pathname)
-        || /(?:java|ecma)script/i.test(response.headers()['content-type'] ?? '');
-      if (script && (await response.text()).includes('WebGLRenderer')) rendererScripts.push(url);
+  const waitForResponse = async (request: Request) => {
+    const path = new URL(request.url()).pathname;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`No response within 5000 ms for home request ${path}`)), 5_000);
+    });
+    try {
+      const response: Response | null = await Promise.race([request.response(), timeout]);
+      if (!response) throw new Error(`No response for home request ${path}`);
+      return response;
+    } finally {
+      clearTimeout(timer);
     }
-    expect(rendererScripts).toEqual([]);
+  };
+  const inspectScripts = async (recorded: Iterable<Request>) => {
+    const results = await Promise.all(Array.from(recorded, async (request) => {
+      const response = await waitForResponse(request);
+      const url = response.url();
+      const script = request.resourceType() === 'script' || /\.(?:js|mjs)$/i.test(new URL(url).pathname)
+        || /(?:java|ecma)script/i.test(response.headers()['content-type'] ?? '');
+      if (!script) return null;
+      if (!rendererByRequest.has(request)) {
+        rendererByRequest.set(request, (await response.text()).includes('WebGLRenderer'));
+      }
+      return rendererByRequest.get(request) ? url : null;
+    }));
+    expect(results.filter((url) => url !== null)).toEqual([]);
   };
 
   await page.goto('/');
   await expect(page).toHaveURL(new URL('/', page.url()).href);
   await settle();
-  expectHomePaths(paths);
+  expectHomePaths(requests);
 
   const tour = page.getByRole('link', { name: tourName, exact: true });
   await expect(tour).toHaveAttribute('href', '/room/');
   await tour.focus();
   await expect(tour).toBeFocused();
   await tour.hover();
+  // Cuộn mượt có thể còn chạy sau hover khi máy bận: chờ hộp nút đứng yên rồi đặt lại con trỏ,
+  // để nhấn và nhả chuột cùng nằm trên nút.
+  let lastBox = '';
+  let steady = 0;
+  for (let attempt = 0; attempt < 100 && steady < 5; attempt += 1) {
+    const box = JSON.stringify(await tour.boundingBox());
+    steady = box === lastBox ? steady + 1 : 0;
+    lastBox = box;
+    await page.waitForTimeout(50);
+  }
+  expect(steady).toBeGreaterThanOrEqual(5);
+  await tour.hover();
   await page.mouse.down();
   await settle();
-  expectHomePaths(paths);
+  expectHomePaths(requests);
+  // Đọc body đã tải xong trước khi Chromium thay tài liệu và giải phóng body cũ.
+  await inspectScripts(requests);
 
   const roomURL = new URL('/room/', page.url()).href;
-  let homeAtCommit: { paths: string[]; responseCount: number } | undefined;
+  let homeRequests: Set<Request> | undefined;
   page.on('framenavigated', (frame) => {
-    if (frame === page.mainFrame() && frame.url() === roomURL && !homeAtCommit) {
-      homeAtCommit = { paths: [...paths], responseCount: responses.length };
+    if (frame === page.mainFrame() && frame.url() === roomURL && !homeRequests) {
+      homeRequests = new Set(requests.filter((request) => !(
+        request.url() === roomURL && request.isNavigationRequest() && request.frame() === frame
+      )));
     }
   });
-  const checkedClick = Promise.withResolvers<void>();
-  await page.route(roomURL, async (route) => {
-    if (!route.request().isNavigationRequest()) return route.continue();
-    // Đọc body trang chủ trước khi Chromium chuyển tài liệu, kể cả response đến trong lúc đọc.
-    try {
-      await inspectScripts();
-      expectHomePaths([...paths]);
-      checkedClick.resolve();
-    } catch (error) {
-      checkedClick.reject(error);
-    } finally {
-      await route.continue();
-    }
-  });
-  await Promise.all([page.waitForURL(roomURL, { waitUntil: 'commit' }), checkedClick.promise, page.mouse.up()]);
-  expect(homeAtCommit).toBeDefined();
-  expectHomePaths(homeAtCommit!.paths);
-  await inspectScripts(homeAtCommit!.responseCount);
+  await page.mouse.up();
+  await page.waitForURL(roomURL, { waitUntil: 'commit' });
+  expect(homeRequests).toBeDefined();
+  expectHomePaths(homeRequests!);
+  await inspectScripts(homeRequests!);
   await expect(page.getByRole('heading', { level: 1, name: "Hai Duc's room" })).toBeVisible();
 });
