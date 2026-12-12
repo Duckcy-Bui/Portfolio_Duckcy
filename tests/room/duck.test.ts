@@ -164,12 +164,16 @@ describe('duck controller', () => {
     duck.dispose();
   });
 
-  it('clamps carried wave time to the new clip duration', () => {
+  it('keeps the carried wave clock and clamps only the mixer playback to the new clip duration', () => {
     const group = new Group();
+    const mixerUpdate = vi.spyOn(AnimationMixer.prototype, 'update');
     const wave = new AnimationClip('Wave', 0.4, [new NumberKeyframeTrack('.position[x]', [0, 0.4], [0, 1])]);
-    const duck = createDuckController(group, [wave], () => false, { state: 'wave', elapsed: 0.9 });
-    expect(duck.snapshot()).toEqual({ state: 'wave', elapsed: 0.4 });
+    const initial = { state: 'wave', elapsed: 0.9 } as const;
+    const duck = createDuckController(group, [wave], () => false, initial);
+    expect.soft(duck.snapshot()).toEqual(initial);
+    expect(mixerUpdate).not.toHaveBeenCalled();
     duck.update(0);
+    expect(mixerUpdate).toHaveBeenNthCalledWith(1, 0.4);
     expect(duck.snapshot()).toEqual({ state: 'idle', elapsed: 0 });
     expect(group.position.x).toBe(0);
     duck.dispose();

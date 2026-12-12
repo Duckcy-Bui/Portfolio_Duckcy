@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mountRoom } from '../../src/room/app';
 import * as roomCamera from '../../src/room/camera';
 import { buildRoomContent } from '../../src/room/content';
+import * as duckAnimation from '../../src/room/duck';
 import type { ParseModel } from '../../src/room/loader';
 import { MODEL_URLS } from '../../src/room/models';
 import { idFromObject } from '../../src/room/picking';
@@ -263,6 +264,80 @@ describe('mountRoom', () => {
     expect(duck.rotation.y).toBe(0);
     frame(1350);
     expect(duck.position.y).toBeGreaterThan(0);
+  });
+
+  it.each(['running', 'game', 'hidden'])('keeps 650 ms through short and long clip swaps with rendering %s', async (mode) => {
+    glbFixture.real = true;
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => new Response(animatedDuckGlb(false, url === '/short-wave.glb' ? 0.25 : 1))));
+    vi.spyOn(window.performance, 'now').mockReturnValue(0);
+    const create = vi.spyOn(duckAnimation, 'createDuckController');
+    history.replaceState(null, '', '/room/?room-test');
+    const clickDuck = addDuckButton();
+    cleanups.push((await mountRoom(root, buildRoomContent())).dispose);
+    const [scene] = renderer.render.mock.lastCall!;
+    const duck = scene.getObjectByName('duck')!;
+    const hook = window.__room!;
+    clickDuck.click();
+    renderer.setAnimationLoop.mock.lastCall![0]!(650);
+    expect(duck.rotation.y).toBeGreaterThan(0.2);
+    if (mode === 'game') document.body.classList.add('cr-game-open');
+    if (mode === 'hidden') {
+      hidden = true;
+      document.dispatchEvent(new Event('visibilitychange'));
+    }
+    await Promise.resolve();
+    if (mode !== 'running') expect(renderer.setAnimationLoop).toHaveBeenLastCalledWith(null);
+
+    const frames = hook.frames();
+    expect(await hook.loadModels({ duck: '/short-wave.glb' })).toEqual({ loaded: ['duck'], failed: [] });
+    expect(await hook.loadModels({ duck: '/long-wave.glb' })).toEqual({ loaded: ['duck'], failed: [] });
+    expect(hook.frames()).toBe(frames);
+    expect.soft(create.mock.lastCall?.[3]).toEqual({ state: 'wave', elapsed: 0.65 });
+    if (mode === 'game') document.body.classList.remove('cr-game-open');
+    if (mode === 'hidden') {
+      hidden = false;
+      document.dispatchEvent(new Event('visibilitychange'));
+    }
+    await Promise.resolve();
+
+    const firstFrame = mode === 'running' ? 650 : 30_000;
+    const frame = renderer.setAnimationLoop.mock.lastCall![0]!;
+    const body = duck.getObjectByName('DuckBody')!;
+    frame(firstFrame);
+    expect.soft(body.position.x).toBeCloseTo(1.25 * 0.65, 5);
+    frame(firstFrame + 349);
+    expect.soft(body.position.x).toBeCloseTo(1.25 * 0.999, 5);
+    frame(firstFrame + 351);
+    expect(body.position.x).toBe(0);
+  });
+
+  it('keeps the 1.2 s procedural deadline after three consecutive model swaps', async () => {
+    glbFixture.real = true;
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => new Response(url === '/procedural.glb'
+      ? Uint8Array.from(roomGlb()) : animatedDuckGlb(false, url === '/short.glb' ? 0.25 : 0.5))));
+    vi.spyOn(window.performance, 'now').mockReturnValue(0);
+    const create = vi.spyOn(duckAnimation, 'createDuckController');
+    history.replaceState(null, '', '/room/?room-test');
+    const clickDuck = addDuckButton();
+    cleanups.push((await mountRoom(root, buildRoomContent())).dispose);
+    const [scene] = renderer.render.mock.lastCall!;
+    const duck = scene.getObjectByName('duck')!;
+    const frame = renderer.setAnimationLoop.mock.lastCall![0]!;
+    const hook = window.__room!;
+    clickDuck.click();
+    frame(650);
+    const frames = hook.frames();
+    for (const url of ['/short.glb', '/medium.glb', '/procedural.glb']) {
+      expect(await hook.loadModels({ duck: url })).toEqual({ loaded: ['duck'], failed: [] });
+    }
+    expect(hook.frames()).toBe(frames);
+    expect.soft(create.mock.lastCall?.[3]).toEqual({ state: 'wave', elapsed: 0.65 });
+    frame(650);
+    expect.soft(duck.rotation.y).toBeCloseTo(0.32 * Math.sin(Math.PI * 0.65 / 1.2), 5);
+    frame(1199);
+    expect(duck.rotation.y).toBeGreaterThan(0);
+    frame(1201);
+    expect(duck.rotation.y).toBe(0);
   });
 
   it('carries the idle phase into a loaded Duckcy clip', async () => {

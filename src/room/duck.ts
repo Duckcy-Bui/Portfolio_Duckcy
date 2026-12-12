@@ -41,7 +41,6 @@ export function createDuckController(
   };
   const mixer = byState.idle || byState.wave || byState.think ? new AnimationMixer(group) : undefined;
   let { state, elapsed } = initial;
-  if (state === 'wave') elapsed = Math.min(elapsed, byState.wave?.duration ?? waveDuration);
   let sampledTime = 0;
   let stateChanged = true;
   let hasAnimated = false;
@@ -96,13 +95,18 @@ export function createDuckController(
       const changed = stateChanged;
       syncPose();
       if (action && mixer) {
-        const delta = elapsed - sampledTime;
-        sampledTime = elapsed;
+        // Giới hạn thời điểm lấy mẫu clip, giữ nguyên đồng hồ trạng thái để chuyển model.
+        const waveEnd = state === 'wave' ? wave?.duration : undefined;
+        const playbackTime = Math.min(elapsed, waveEnd ?? elapsed);
+        const delta = playbackTime - sampledTime;
+        sampledTime = playbackTime;
         mixer.update(delta);
-        // Sự kiện finished đổi trạng thái. Chuyển action sau khi mixer cập nhật xong.
+        if (waveEnd !== undefined && elapsed >= waveEnd) send({ type: 'waveDone' });
+        // Chuyển action sau khi mixer cập nhật xong.
         if (stateChanged) {
           syncPose();
           mixer.update(0);
+          return true;
         }
         return changed || delta !== 0;
       }

@@ -1,4 +1,4 @@
-export function animatedDuckGlb(skinned = false): Uint8Array<ArrayBuffer> {
+export function animatedDuckGlb(skinned = false, duration = 1): Uint8Array<ArrayBuffer> {
   const positions = [-0.35, 0.1, 0, 0.35, 0.1, 0, 0, 0.7, 0, 0, 0.26, 0.24];
   const indices = [0, 2, 1, 0, 1, 3, 1, 2, 3, 0, 3, 2];
   // Cả bốn đỉnh nhận toàn bộ trọng số từ một joint.
@@ -12,7 +12,7 @@ export function animatedDuckGlb(skinned = false): Uint8Array<ArrayBuffer> {
   };
   const indexBytes = Buffer.alloc(indices.length * 2);
   indices.forEach((index, offset) => indexBytes.writeUInt16LE(index, offset * 2));
-  const chunks = [floats(positions), indexBytes, joints, weights, floats([0, 1]), floats([0, 0, 0, 1.25, 0, 0])];
+  const chunks = [floats(positions), indexBytes, joints, weights, floats([0, duration]), floats([0, 0, 0, 1.25, 0, 0])];
   let offset = 0;
   const bufferViews = chunks.map(({ length }) => {
     const view = { buffer: 0, byteOffset: offset, byteLength: length };
@@ -35,7 +35,7 @@ export function animatedDuckGlb(skinned = false): Uint8Array<ArrayBuffer> {
       { bufferView: 1, componentType: 5123, type: 'SCALAR', count: 12 },
       { bufferView: 2, componentType: 5121, type: 'VEC4', count: 4 },
       { bufferView: 3, componentType: 5126, type: 'VEC4', count: 4 },
-      { bufferView: 4, componentType: 5126, type: 'SCALAR', count: 2, min: [0], max: [1] },
+      { bufferView: 4, componentType: 5126, type: 'SCALAR', count: 2, min: [0], max: [duration] },
       { bufferView: 5, componentType: 5126, type: 'VEC3', count: 2 },
     ],
     bufferViews,
