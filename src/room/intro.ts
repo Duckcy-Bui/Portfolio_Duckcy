@@ -1,9 +1,11 @@
 import { BoxGeometry, Group, Mesh, MeshStandardMaterial, type PerspectiveCamera, Vector3 } from 'three';
-import { ease } from './camera';
+import { ease, type CameraPose } from './camera';
+import { HOUSE } from './house';
 import { disposeObject } from './resources';
 
 const seenKey = 'room-intro-seen';
 const duration = 1_800;
+const minCameraHeight = HOUSE.height + 0.6;
 
 export function shouldPlayIntro(storage: Storage, reduced: boolean): boolean {
   if (reduced) return false;
@@ -38,16 +40,34 @@ function makeBox() {
   return { box, lid };
 }
 
-export function startRoomIntro({ stage, duck, camera, target, reduced, onSkip }: {
+export function startRoomIntro({ stage, duck, camera, target, reduced, onSkip, endPose }: {
   stage: HTMLElement;
   duck: Group;
   camera: PerspectiveCamera;
   target: Vector3;
   reduced: boolean;
   onSkip(): void;
+  endPose: CameraPose;
 }) {
+  const [x, y, z] = endPose.position;
+  const landing = new Vector3(x, Math.max(y, minCameraHeight), z);
+  const landingTarget = new Vector3(...endPose.target);
+  const aimCamera = () => {
+    camera.lookAt(target);
+    camera.updateMatrixWorld(true);
+  };
+  const land = () => {
+    camera.position.copy(landing);
+    target.copy(landingTarget);
+    aimCamera();
+  };
+  if (reduced) {
+    land();
+    return;
+  }
+
   const parent = duck.parent;
-  if (reduced || !parent) return;
+  if (!parent) return;
   const doc = stage.ownerDocument;
   try {
     const storage = doc.defaultView?.localStorage;
@@ -56,15 +76,16 @@ export function startRoomIntro({ stage, duck, camera, target, reduced, onSkip }:
     if (storage.getItem(seenKey) !== '1') return;
   } catch { return; }
 
+  const anchor = duck.getWorldPosition(new Vector3());
+  const high = landing.clone().add(new Vector3(0, HOUSE.height, 0));
+  const highTarget = anchor.clone().add(new Vector3(0, 0.55, 0));
   const { box, lid } = makeBox();
-  // Nhấc cả nhóm để không đổi tư thế gốc mà controller hoặc GLB dùng.
+  box.position.copy(duck.position);
+  const liftStart = parent.worldToLocal(anchor.clone().add(new Vector3(0, -0.43, 0))).sub(duck.position);
+  // Nhấc cả nhóm theo trục đứng thế giới để không đổi tư thế gốc của vịt.
   const lift = new Group();
   lift.add(duck);
   parent.add(lift, box);
-  const overview = camera.position.clone();
-  const overviewTarget = target.clone();
-  const high = new Vector3(0, 7.6, 1.5);
-  const highTarget = new Vector3(0, 0.55, 0);
 
   const skip = doc.createElement('button');
   skip.id = 'room-intro-skip';
@@ -77,29 +98,30 @@ export function startRoomIntro({ stage, duck, camera, target, reduced, onSkip }:
     font: 'inherit', cursor: 'pointer',
   });
   skip.addEventListener('click', onSkip);
-  stage.append(skip);
+  // Giữ nút bỏ qua trước các chip khi điều hướng bằng Tab.
+  stage.prepend(skip);
 
   let elapsed = 0;
   const update = (dt: number) => {
     elapsed += dt;
     const progress = elapsed / duration;
-    const cameraProgress = ease(progress);
-    camera.position.lerpVectors(high, overview, cameraProgress);
-    target.lerpVectors(highTarget, overviewTarget, cameraProgress);
+    if (progress >= 1) land();
+    else {
+      const cameraProgress = ease(progress);
+      camera.position.lerpVectors(high, landing, cameraProgress);
+      target.lerpVectors(highTarget, landingTarget, cameraProgress);
+      aimCamera();
+    }
     lid.rotation.x = (-Math.PI / 2) * ease(progress / 0.42);
-    lift.position.y = -0.43 * (1 - ease((progress - 0.16) / 0.59));
+    lift.position.copy(liftStart).multiplyScalar(1 - ease((progress - 0.16) / 0.59));
     box.scale.setScalar(1 - ease((progress - 0.73) / 0.27));
     return progress < 1;
   };
+  update(0);
   return {
     update,
-    finish(restoreOverview: boolean, restoreFocus: boolean) {
-      if (restoreOverview) {
-        camera.position.copy(overview);
-        target.copy(overviewTarget);
-        camera.lookAt(target);
-        camera.updateMatrixWorld(true);
-      }
+    finish(landCamera: boolean, restoreFocus: boolean) {
+      if (landCamera) land();
       parent.add(duck);
       duck.updateWorldMatrix(true, true);
       parent.remove(lift, box);

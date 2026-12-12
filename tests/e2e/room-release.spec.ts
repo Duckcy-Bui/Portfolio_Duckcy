@@ -1,4 +1,5 @@
 import { expect, test } from '@playwright/test';
+import { HOUSE } from '../../src/room/house';
 
 for (const query of ['', '?room-test', '?room-test=0', '?room-intro', '?room-test&room-intro']) {
   test('release follows first-visit intro rules and exposes no hook with ' + (query || 'no query'), async ({ page }) => {
@@ -38,12 +39,21 @@ test('software release keeps the room interactive without requesting GLBs', asyn
   await expect(progress).toBeHidden();
   await expect(progress).not.toHaveAttribute('aria-busy', 'true');
   await page.getByRole('link', { name: 'Back to the 2D site' }).focus();
-  await page.keyboard.press('Tab');
   const duck = page.locator('#room-list').getByRole('button', { name: 'Duckcy' });
-  await expect(duck).toBeFocused();
+  const order = [
+    page.locator('#room-view-controls button[data-room-mode="walk"]'),
+    ...HOUSE.rooms.map(({ id }) => page.locator(`#room-chips button[data-room="${id}"]`)),
+    duck,
+  ];
+  for (const control of order) {
+    await page.keyboard.press('Tab');
+    await expect(control).toBeFocused();
+    expect(await control.evaluate((element) => element.matches(':focus-visible'))).toBe(true);
+  }
   await page.keyboard.press('Enter');
   const panel = page.locator('#room-panel');
-  await expect(panel.getByRole('heading', { name: 'Duckcy' })).toBeFocused();
+  await expect(panel.locator('#room-panel-title')).toHaveText('Duckcy');
+  await expect(panel.locator('#room-panel-title')).toBeFocused();
   await page.keyboard.press('Escape');
   await expect(panel).toBeHidden();
   await expect(duck).toBeFocused();
@@ -52,4 +62,5 @@ test('software release keeps the room interactive without requesting GLBs', asyn
   await expect(progress).toBeHidden();
   await expect(progress).not.toHaveAttribute('aria-busy', 'true');
   expect(modelRequests).toEqual([]);
+  expect(await page.evaluate(() => Object.hasOwn(window, '__room'))).toBe(false);
 });

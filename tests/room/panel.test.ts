@@ -104,6 +104,106 @@ describe('room panel', () => {
     });
   });
 
+  it('renders facts as a definition list and sections as lists', () => {
+    const { panel } = panelFixture();
+    const id = 'project-sblt-cup';
+    const data = content[id];
+    panel.open(id);
+    const body = element('room-panel-body');
+    const facts = body.querySelector('dl');
+    expect(facts).not.toBeNull();
+    expect([...facts!.children].map((node) => [node.localName, node.textContent])).toEqual(
+      data.facts!.flatMap(({ label, value }) => [['dt', label], ['dd', value]]),
+    );
+    const stack = body.querySelector('section');
+    expect(stack?.querySelector('h3')?.textContent).toBe('Tech stack');
+    expect([...stack!.querySelectorAll('ul > li')].map((item) => item.textContent)).toEqual(data.sections![0].items);
+    expect(body.querySelector('.room-panel-tags')).toBeNull();
+    expect(element('room-panel-links').querySelector('a')?.textContent).toBe('GitHub');
+
+    panel.open('exp-utc');
+    expect(body.querySelector('p')?.textContent).toBe(content['exp-utc'].paragraphs[0]);
+    expect(body.querySelector('section')).toBeNull();
+    expect(body.querySelector('.room-panel-tags')).toBeNull();
+    panel.open('duck');
+    expect(body.querySelector('dl, section')).toBeNull();
+    expect(body.querySelector('.room-panel-tags')).not.toBeNull();
+  });
+
+  it('skips blank facts, headings and section items and shows tags only without details', () => {
+    const panel = createPanel(element('room-root'), {
+      cv: {
+        ...content.cv,
+        facts: [{ label: 'Role', value: ' ' }, { label: 'Period', value: '' }, { label: 'Issuer', value: 'Public' }],
+        sections: [
+          { heading: 'Empty', items: [] }, { heading: 'Blank', items: [' ', ''] },
+          { heading: '\t', items: ['Without a heading'] }, { heading: 'Skills', items: ['', 'Published'] },
+        ],
+        tags: ['Unused tag'],
+      },
+      duck: { ...content.duck, facts: [{ label: 'Role', value: '' }], sections: [{ heading: 'Empty', items: [] }] },
+    }, { onClose: vi.fn() });
+    cleanups.push(panel.dispose);
+    panel.open('cv');
+    const body = element('room-panel-body');
+    expect([...body.querySelectorAll('dt, dd, h3, li')].map((node) => node.textContent)).toEqual(['Issuer', 'Public', 'Skills', 'Published']);
+    expect(body.querySelector('.room-panel-tags')).toBeNull();
+    panel.open('duck');
+    expect(body.querySelector('dl, section')).toBeNull();
+    expect(body.querySelector('.room-panel-tags')).not.toBeNull();
+  });
+
+  it('measures room stage space on presentation and updates it while the panel is open', () => {
+    const root = element('room-root');
+    root.insertAdjacentHTML('afterbegin', '<div id="room-stage"></div>');
+    const stage = element('room-stage');
+    const bounds = vi.spyOn(stage, 'getBoundingClientRect').mockReturnValue(new DOMRect(16, 180, 358, 520));
+    const { panel } = panelFixture();
+    const style = element('room-panel').style;
+    panel.open('duck');
+    expect(style.getPropertyValue('--room-stage-visible')).toBe('300px');
+    bounds.mockReturnValue(new DOMRect(16, 100, 288, 300));
+    window.dispatchEvent(new Event('resize'));
+    expect(style.getPropertyValue('--room-stage-visible')).toBe('175px');
+    panel.close();
+    window.dispatchEvent(new Event('resize'));
+    expect(bounds).toHaveBeenCalledTimes(2);
+  });
+
+  it('reveals stage space before opening a short portrait sheet at its minimum height', () => {
+    vi.stubGlobal('innerWidth', 320);
+    vi.stubGlobal('innerHeight', 568);
+    element('room-root').insertAdjacentHTML('afterbegin', '<div id="room-stage"></div>');
+    const bounds = vi.spyOn(element('room-stage'), 'getBoundingClientRect').mockReturnValue(new DOMRect(16, 220, 288, 352));
+    const scroll = vi.spyOn(window, 'scrollBy').mockImplementation((options?: number | ScrollToOptions) => {
+      if (typeof options === 'object') bounds.mockReturnValue(new DOMRect(16, 220 - (options.top ?? 0), 288, 352));
+    });
+    const { panel } = panelFixture();
+    panel.open('duck');
+    expect(scroll).toHaveBeenCalledExactlyOnceWith({ top: 60, behavior: 'instant' });
+    expect(element('room-panel').style.getPropertyValue('--room-stage-visible')).toBe('248px');
+  });
+
+  it('treats fact values and list items as text and resets panel scroll on each open', () => {
+    const raw = '<img src="fixture" onerror="alert(1)">';
+    const panel = createPanel(element('room-root'), {
+      duck: { ...content.duck, facts: [{ label: raw, value: raw }], sections: [{ heading: raw, items: [raw] }] },
+      cv: content.cv,
+    }, { onClose: vi.fn() });
+    cleanups.push(panel.dispose);
+    panel.open('duck');
+    const body = element('room-panel-body');
+    expect(body.querySelector('img')).toBeNull();
+    expect(body.querySelector('dt')?.textContent).toBe(raw);
+    expect(body.querySelector('dd')?.textContent).toBe(raw);
+    expect(body.querySelector('h3')?.textContent).toBe(raw);
+    expect(body.querySelector('section li')?.textContent).toBe(raw);
+    element('room-panel').scrollTop = 400;
+    panel.open('cv');
+    expect(element('room-panel').scrollTop).toBe(0);
+    expect(document.activeElement).toBe(element('room-panel-title'));
+  });
+
   it.each(['Escape', 'Close'])('returns focus to the invoking element on %s', (method) => {
     const { panel, onClose } = panelFixture();
     const opener = element<HTMLButtonElement>('opener');
@@ -185,7 +285,7 @@ describe('room panel', () => {
     expect(onClose).not.toHaveBeenCalled();
   });
 
-  it.each(['close', 'dispose'] as const)('removes the one document Escape listener on %s', (action) => {
+  it.each(['close', 'dispose'] as const)('removes both document Escape listeners on %s', (action) => {
     const add = vi.spyOn(document, 'addEventListener');
     const remove = vi.spyOn(document, 'removeEventListener');
     const { panel } = panelFixture();
@@ -193,10 +293,10 @@ describe('room panel', () => {
     panel.open('arcade');
 
     const registrations = add.mock.calls.filter(([type]) => type === 'keydown');
-    expect(registrations).toHaveLength(1);
-    const [, listener] = registrations[0];
+    expect(registrations).toHaveLength(2);
+    expect(registrations.map(([, , capture]) => capture)).toEqual([true, undefined]);
     panel[action]();
-    expect(remove).toHaveBeenCalledWith('keydown', listener);
+    for (const registration of registrations) expect(remove).toHaveBeenCalledWith(...registration);
     expect(panel.isOpen()).toBe(false);
   });
 
@@ -250,6 +350,10 @@ describe('room panel', () => {
     expect(hooks.onFocus).toHaveBeenCalledWith('duck');
     button.click();
     expect(hooks.onActivate).toHaveBeenCalledTimes(1);
+    expect(ui.isOpen()).toBe(false);
+    expect(button.getAttribute('aria-expanded')).toBe('true');
+    expect(document.activeElement).toBe(button);
+    ui.present('duck');
     expect(hooks.onBlur).toHaveBeenCalledTimes(1);
     expect(document.activeElement).toBe(element('room-panel-title'));
     ui.close();

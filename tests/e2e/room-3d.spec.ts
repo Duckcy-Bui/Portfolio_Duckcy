@@ -1,10 +1,12 @@
 import AxeBuilder from '@axe-core/playwright';
 import { expect, test, type Locator, type Page } from '@playwright/test';
+import { overviewPose } from '../../src/room/camera';
 import { buildRoomContent } from '../../src/room/content';
+import { HOUSE, objectRoom, type RoomId } from '../../src/room/house';
 import { ROOM_OBJECTS } from '../../src/room/registry';
 import { PROXY_URL } from '../../src/scripts/chatbot';
 import { roomGlb } from './fixtures/room-glb';
-import { panelGeometryIssues } from './room-panel-geometry';
+import { readRoomPanelGeometryIssues } from './room-panel-geometry';
 
 test.use({
   launchOptions: {
@@ -105,17 +107,42 @@ function expectPose(actual: CameraPose, expected: CameraPose) {
   actual.target.forEach((coordinate, index) => expect(coordinate).toBeCloseTo(expected.target[index], 6));
 }
 
-test('picks all 17 real GLBs with reduced motion and returns to overview on Escape', async ({ page }) => {
+function expectOverview(actual: CameraPose, room: RoomId | null = null) {
+  expectPose(actual, overviewPose(room));
+  expect(actual.position[1]).toBeGreaterThan(HOUSE.height + 0.6);
+  const [x, , z] = actual.target;
+  expect(x).toBeGreaterThanOrEqual(HOUSE.bounds.minX);
+  expect(x).toBeLessThanOrEqual(HOUSE.bounds.maxX);
+  expect(z).toBeGreaterThanOrEqual(HOUSE.bounds.minZ);
+  expect(z).toBeLessThanOrEqual(HOUSE.bounds.maxZ);
+}
+
+async function tabThroughRoomControls(page: Page) {
+  const ordered = [
+    page.locator('#room-view-controls button[data-room-mode="walk"]'),
+    ...HOUSE.rooms.map(({ id }) => page.locator(`#room-chips button[data-room="${id}"]`)),
+    page.locator('#room-list button[data-room-id="duck"]'),
+  ];
+  for (const control of ordered) {
+    await page.keyboard.press('Tab');
+    await expect(control).toBeFocused();
+    expect(await control.evaluate((element) => element.matches(':focus-visible'))).toBe(true);
+  }
+}
+
+test('picks all 17 real GLBs with reduced motion and returns to their rooms on Escape', async ({ page }) => {
   allowRealModelTime();
   await openTestRoom(page);
   await expectRealModels(page);
   const overview = await page.evaluate(() => window.__room!.cameraPose());
+  expectOverview(overview);
   const panel = page.locator('#room-panel');
   const content = buildRoomContent();
 
   for (const { id, label, position: [x, y, z], size: [, height] } of ROOM_OBJECTS) {
     await pickObject(page, id);
-    await expect(panel.getByRole('heading', { name: content[id].title, exact: true })).toBeFocused();
+    await expect(panel.locator('#room-panel-title')).toHaveText(content[id].title);
+    await expect(panel.locator('#room-panel-title')).toBeFocused();
     await expect(panel.getByRole('link', { name: `Xem bản 2D · ${label}`, exact: true })).toHaveAttribute('href', content[id].twoDHref);
     const pose = await page.evaluate(() => window.__room!.cameraPose());
     expect(pose, id).not.toEqual(overview);
@@ -127,6 +154,9 @@ test('picks all 17 real GLBs with reduced motion and returns to overview on Esca
     expectPose(afterFrame, pose);
     await page.keyboard.press('Escape');
     await expect(panel).toBeHidden();
+    expectOverview(await page.evaluate(() => window.__room!.cameraPose()), objectRoom(id));
+    // Từ góc cả nhà, từng lượt chọn kiểm lại tia trúng của vật gốc.
+    await page.keyboard.press('Escape');
     expectPose(await page.evaluate(() => window.__room!.cameraPose()), overview);
   }
 });
@@ -162,7 +192,6 @@ test('keeps a pickable placeholder after a GLB 404 while another model loads', a
 
 test('Escape closes Duckcy from the header after any open mobile menu', async ({ page, isMobile }) => {
   await openTestRoom(page);
-  const overview = await page.evaluate(() => window.__room!.cameraPose());
   await pickObject(page, 'duck');
   const panel = page.locator('#room-panel');
   await expect(panel.getByRole('heading', { name: 'Duckcy' })).toBeFocused();
@@ -186,8 +215,9 @@ test('Escape closes Duckcy from the header after any open mobile menu', async ({
   }
   await page.keyboard.press('Escape');
   await expect(panel).toBeHidden();
-  await expect(page.locator('#room-list button[data-room-id="duck"]')).toBeFocused();
-  expectPose(await page.evaluate(() => window.__room!.cameraPose()), overview);
+  // Duckcy được chọn từ cảnh nên focus trở về stage, không về nút danh sách bị ẩn.
+  await expect(page.locator('#room-stage')).toBeFocused();
+  expectOverview(await page.evaluate(() => window.__room!.cameraPose()), objectRoom('duck'));
 });
 
 test('wheel zooms, right drag pans and Escape resets a closed-panel camera after orbit or pan', async ({ page }) => {
@@ -234,29 +264,69 @@ test('downloads the CV PDF without leaving the room', async ({ page }) => {
   await expect(panel.getByRole('link', { name: 'Xem bản 2D · Download CV', exact: true })).toHaveAttribute('href', '/');
 });
 
-test('docks the panel clear of the chatbot FAB on desktop and at 390 px on mobile', async ({ page, isMobile }) => {
-  if (isMobile) await page.setViewportSize({ width: 390, height: 844 });
+test('drawer at 1440 px and sheet at 390 px stay inside the viewport and do not cover the Close button', async ({ page, isMobile }) => {
+  test.setTimeout(60_000);
+  const viewports = isMobile
+    ? [{ width: 390, height: 844 }, { width: 320, height: 568 }, { width: 844, height: 390 }]
+    : [{ width: 1440, height: 1000 }, { width: 899, height: 844 }, { width: 900, height: 844 }];
   await openTestRoom(page);
-  await pickObject(page, 'duck');
   const panel = page.locator('#room-panel');
+  const walk = page.getByRole('button', { name: 'Walk', exact: true });
+  const overview = page.getByRole('button', { name: 'Overview', exact: true });
+  const close = panel.getByRole('button', { name: 'Close', exact: true });
+  const opener = page.locator('#room-list button[data-room-id="exp-utc"]');
   const fab = page.locator('#chatbot-fab');
-  await expect(panel).toBeVisible();
-  await expect(fab).toBeVisible();
-  const viewport = page.viewportSize();
-  const [panelBounds, fabBounds, stageBounds] = await Promise.all([
-    panel.boundingBox(), fab.boundingBox(), page.locator('#room-stage').boundingBox(),
-  ]);
-  expect(viewport).not.toBeNull();
-  expect(panelBounds).not.toBeNull();
-  expect(fabBounds).not.toBeNull();
-  expect(stageBounds).not.toBeNull();
-  expect(panelGeometryIssues(viewport!, panelBounds!, fabBounds!, stageBounds!.y)).toEqual([]);
+  for (const viewport of viewports) {
+    await page.setViewportSize(viewport);
+    for (const mode of ['Overview', 'Walk']) {
+      await test.step(`${mode} ${viewport.width}×${viewport.height}`, async () => {
+        await page.evaluate(() => window.scrollTo({ top: 0, behavior: 'instant' }));
+        // Chờ bố cục yên (cạnh trên stage không đổi qua 8 khung liên tiếp) trước khi mở bảng, vì bảng đo vị trí stage lúc mở.
+        await page.evaluate(() => new Promise<void>((resolve) => {
+          const stage = document.getElementById('room-stage');
+          let last = Number.NaN;
+          let steady = 0;
+          const tick = () => {
+            const top = stage?.getBoundingClientRect().top ?? 0;
+            steady = top === last ? steady + 1 : 0;
+            last = top;
+            if (steady >= 8) resolve();
+            else requestAnimationFrame(tick);
+          };
+          requestAnimationFrame(tick);
+        }));
+        if (mode === 'Walk') {
+          await walk.click();
+          await expect(overview).toBeVisible();
+          await expect(fab).toBeHidden();
+        } else {
+          await expect(fab).toBeVisible();
+        }
+        await opener.evaluate((button) => (button as HTMLButtonElement).click());
+        await expect(panel).toBeVisible();
+        // Nội dung dài bảo đảm cuộn thật ngay cả khi ngăn kéo desktop rất cao.
+        await panel.locator('#room-panel-body').evaluate((body) => {
+          const paragraph = document.createElement('p');
+          paragraph.textContent = 'GeometryFixture'.repeat(350);
+          body.append(paragraph);
+        });
+        // Bố cục bảng còn ổn định lại sau khi đổi cỡ cửa sổ, nên đọc lặp đến 3 giây thay vì một lần (tránh flaky khi tải nặng).
+        await expect.poll(() => readRoomPanelGeometryIssues(page), { timeout: 3_000 }).toEqual([]);
+        await close.click();
+        await expect(panel).toBeHidden();
+        if (mode === 'Walk') {
+          await overview.click();
+          await expect(walk).toBeVisible();
+        }
+      });
+    }
+  }
 });
 
 test('supports Tab and Enter and keeps the room still while typing in chat', async ({ page }) => {
   await openTestRoom(page);
   await page.getByRole('link', { name: 'Back to the 2D site' }).focus();
-  await page.keyboard.press('Tab');
+  await tabThroughRoomControls(page);
   const duck = page.locator('#room-list button[data-room-id="duck"]');
   await expect(duck).toBeFocused();
   await expect(page.locator('#room-hover-label')).toHaveText('Duckcy');
@@ -375,16 +445,18 @@ test('snaps the camera with the stored Pause decorations preference alone', asyn
   await expectRealModels(page);
   await expect(page.locator('html')).toHaveAttribute('data-motion-preference', 'paused');
   const overview = await page.evaluate(() => window.__room!.cameraPose());
+  expectOverview(overview);
   await pickObject(page, 'duck');
   const pose = await page.evaluate(() => window.__room!.cameraPose());
   expect(pose.position).not.toEqual(overview.position);
-  expect(pose.target).toEqual([0, expect.closeTo(0.5), 0]);
+  const { position: [x, y, z], size: [, height] } = ROOM_OBJECTS.find(({ id }) => id === 'duck')!;
+  expect(pose.target).toEqual([x, expect.closeTo(y + height / 2), z]);
   const afterFrame = await page.evaluate(() => new Promise<CameraPose>((resolve) => {
     requestAnimationFrame(() => resolve(window.__room!.cameraPose()));
   }));
   expectPose(afterFrame, pose);
   await page.keyboard.press('Escape');
-  expectPose(await page.evaluate(() => window.__room!.cameraPose()), overview);
+  expectOverview(await page.evaluate(() => window.__room!.cameraPose()), objectRoom('duck'));
 });
 
 test('the real-asset room is error-free and has no horizontal overflow at 390 px', async ({ page }) => {
@@ -459,9 +531,10 @@ test('Duckcy plays the real Wave and Thinking clips and keeps the wave clock acr
     await page.locator('#room-list button[data-room-id="duck"]').focus();
     await page.keyboard.press('Enter');
     const panel = page.locator('#room-panel');
-    await expect(panel.getByRole('heading', { name: 'Duckcy' })).toBeFocused();
+    await expect.poll(() => page.evaluate(() => window.__room!.effectState().active), { timeout: readyTimeout }).toBe('duck');
     await page.clock.runFor(40);
-    await page.clock.fastForward(80);
+    await page.clock.fastForward(800);
+    await expect(panel.locator('#room-panel-title')).toBeFocused();
     expect((await status()).clip?.name.toLowerCase()).toBe('wave');
     await panel.getByRole('button', { name: 'Chat', exact: true }).focus();
     await page.keyboard.press('Enter');
@@ -510,6 +583,8 @@ test('plays the intro once and stops the software render loop after the room set
   expect(await page.evaluate(() => localStorage.getItem('room-intro-seen'))).toBe('1');
   await page.clock.fastForward(2_000);
   await expect(skip).toHaveCount(0);
+  const overview = await page.evaluate(() => window.__room!.cameraPose());
+  expectOverview(overview);
   // Cho khung hình dọn cảnh chạy trước khi đo trạng thái nghỉ.
   await page.clock.runFor(40);
   const settled = await frames();
@@ -519,7 +594,7 @@ test('plays the intro once and stops the software render loop after the room set
   await page.reload({ waitUntil: 'domcontentloaded' });
   await expectReady(page);
   await expect(skip).toHaveCount(0);
-  expect(await page.evaluate(() => window.__room!.cameraPose().position[1])).toBeCloseTo(6.8);
+  expectPose(await page.evaluate(() => window.__room!.cameraPose()), overview);
 });
 
 test('reduced motion skips the requested intro without saving the seen key', async ({ page }) => {
@@ -528,7 +603,7 @@ test('reduced motion skips the requested intro without saving the seen key', asy
   await expectReady(page);
   await expect(page.getByRole('button', { name: 'Skip intro' })).toHaveCount(0);
   expect(await page.evaluate(() => localStorage.getItem('room-intro-seen'))).toBeNull();
-  expect(await page.evaluate(() => window.__room!.cameraPose().position[1])).toBeCloseTo(6.8);
+  expectOverview(await page.evaluate(() => window.__room!.cameraPose()));
 });
 
 for (const key of ['Enter', 'Escape'] as const) {
@@ -538,10 +613,12 @@ for (const key of ['Enter', 'Escape'] as const) {
     await back.focus();
     await page.keyboard.press('Tab');
     await expect(skip).toBeFocused();
+    expect(await skip.evaluate((element) => element.matches(':focus-visible'))).toBe(true);
     await page.keyboard.press(key);
     await expect(skip).toHaveCount(0);
     await expect(back).toBeFocused();
-    expect(await page.evaluate(() => window.__room!.cameraPose().position[1])).toBeCloseTo(6.8);
+    expectOverview(await page.evaluate(() => window.__room!.cameraPose()));
+    await tabThroughRoomControls(page);
   });
 }
 
@@ -560,5 +637,9 @@ test('the intro lid absorbs the first tap and the next tap opens Duckcy', async 
   await expect(skip).toHaveCount(0);
   await expect(panel).toBeHidden();
   await tapDuck('duck');
-  await expect(panel.getByRole('heading', { name: 'Duckcy' })).toBeFocused();
+  await expect.poll(() => page.evaluate(() => window.__room!.effectState().active), { timeout: readyTimeout }).toBe('duck');
+  await page.clock.runFor(40);
+  await page.clock.fastForward(800);
+  await expect(panel.locator('#room-panel-title')).toHaveText('Duckcy');
+  await expect(panel.locator('#room-panel-title')).toBeFocused();
 });

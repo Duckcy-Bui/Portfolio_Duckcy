@@ -2,7 +2,10 @@ import {
   AmbientLight, Box3, BoxGeometry, Color, DirectionalLight, Fog, Group, type Material,
   Mesh, MeshBasicMaterial, MeshStandardMaterial, PCFShadowMap, PerspectiveCamera, Scene, Vector3,
 } from 'three';
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+import { OVERVIEW_CAMERA_FAR, OVERVIEW_FOG_NEAR } from './camera';
 import type { Quality } from './gate';
+import { doorPieces, HOUSE, HOUSE_DOOR_HEIGHT, type HouseDoor, type HouseWall, type Rect, type RoomId } from './house';
 import { makePlaceholder } from './placeholders';
 import { ROOM_OBJECTS } from './registry';
 import { disposeObject } from './resources';
@@ -11,14 +14,22 @@ import type { RoomObjectDef } from './types';
 
 export { disposeObject as disposeScene } from './resources';
 
-export const ROOM_WALL_HEIGHT = 2.45;
+export const ROOM_WALL_HEIGHT = HOUSE.height;
 export const WINDOW_PANE_NAME = 'room-window-pane';
 
-interface SceneParts {
+const { minX: houseMinX, maxX: houseMaxX, minZ: houseMinZ, maxZ: houseMaxZ } = HOUSE.bounds;
+const houseDiagonal = Math.hypot(houseMaxX - houseMinX, houseMaxZ - houseMinZ);
+const shadowCenter = new Vector3((houseMinX + houseMaxX) / 2, 0, (houseMinZ + houseMaxZ) / 2);
+const shadowRadius = Math.hypot(houseDiagonal / 2, ROOM_WALL_HEIGHT);
+const lightDistance = 2 * shadowRadius;
+
+export interface SceneParts {
   scene: Scene;
   camera: PerspectiveCamera;
   rendererConfig: { shadows: boolean; shadowType: typeof PCFShadowMap };
   objects: Map<string, Group>;
+  rooms: Map<RoomId, Mesh>;
+  walls: Array<{ id: string; mesh: Mesh; rect: Rect }>;
   occluders: Mesh[];
   sky: Color;
   fog: Fog;
@@ -30,19 +41,53 @@ interface SceneParts {
   pane: Mesh<BoxGeometry, MeshBasicMaterial>;
 }
 
+function box({ minX, maxX, minZ, maxZ }: Rect, bottom: number, top: number): BoxGeometry {
+  return new BoxGeometry(maxX - minX, top - bottom, maxZ - minZ)
+    .translate((minX + maxX) / 2, (bottom + top) / 2, (minZ + maxZ) / 2);
+}
+
+function wallGeometry(wall: HouseWall, door?: HouseDoor) {
+  const { height } = wall;
+  if (!door) return box(wall.rect, 0, height);
+
+  const [left, opening, right] = doorPieces(wall, door);
+  // Giữ một mesh cho mỗi ID tường, với hai trụ và lanh tô bao quanh cửa.
+  const pieces = [box(left, 0, height), box(opening, HOUSE_DOOR_HEIGHT, height), box(right, 0, height)];
+  try {
+    const geometry = mergeGeometries(pieces);
+    if (!geometry) throw new Error('Cannot merge the room doorway geometry.');
+    return geometry;
+  } finally {
+    for (const piece of pieces) piece.dispose();
+  }
+}
+
+const raycastVisibleWall: Mesh['raycast'] = function (this: Mesh, raycaster, intersects) {
+  // Raycaster vẫn thử mesh ẩn; tường đã cắt không được chắn tia chọn.
+  if (this.visible) Mesh.prototype.raycast.call(this, raycaster, intersects);
+};
+
+export function setWallCutaway(parts: SceneParts, hidden: ReadonlySet<string>): void {
+  for (const { id, mesh } of parts.walls) mesh.visible = !hidden.has(id);
+}
+
 export function createScene({ quality, theme }: { quality: Quality; theme: ThemeScene }): SceneParts {
   const scene = new Scene();
   try {
     const sky = new Color();
-    const fog = new Fog(0, 9, 18);
+    const fog = new Fog(0, OVERVIEW_FOG_NEAR, OVERVIEW_CAMERA_FAR);
     scene.background = sky;
     scene.fog = fog;
 
     const ambient = new AmbientLight();
     const key = new DirectionalLight();
+    key.target.position.copy(shadowCenter);
     key.castShadow = quality.shadows;
     key.shadow.mapSize.set(1024, 1024);
-    Object.assign(key.shadow.camera, { left: -4.5, right: 4.5, top: 4.5, bottom: -4.5, near: 0.5, far: 16 });
+    Object.assign(key.shadow.camera, {
+      left: -shadowRadius, right: shadowRadius, top: shadowRadius, bottom: -shadowRadius,
+      near: lightDistance - shadowRadius, far: lightDistance + shadowRadius,
+    });
     key.shadow.camera.updateProjectionMatrix();
     key.shadow.normalBias = 0.025;
     scene.add(ambient, key, key.target);
@@ -50,19 +95,37 @@ export function createScene({ quality, theme }: { quality: Quality; theme: Theme
     const floor = new MeshStandardMaterial({ roughness: 0.9 });
     const wall = new MeshStandardMaterial({ roughness: 0.88 });
     const rug = new MeshStandardMaterial({ roughness: 1 });
-    const occluders: Mesh[] = [];
-    const addBox = (width: number, height: number, depth: number, x: number, y: number, z: number, material: MeshStandardMaterial) => {
-      const mesh = new Mesh(new BoxGeometry(width, height, depth), material);
-      mesh.position.set(x, y, z);
+    const rooms = new Map<RoomId, Mesh>();
+    for (const { id, bounds } of HOUSE.rooms) {
+      // Mặt trên của sàn nằm ở y = 0.
+      const mesh = new Mesh(box(bounds, -0.16, 0), floor);
+      mesh.userData.roomId = id;
+      mesh.name = 'room-floor-' + id;
       mesh.receiveShadow = true;
       scene.add(mesh);
-      occluders.push(mesh);
-    };
-    // Mặt trên của sàn ở y = 0. Cạnh trước để mở cho góc nhìn toàn phòng.
-    addBox(6, 0.16, 6, 0, -0.08, 0, floor);
-    addBox(6.24, ROOM_WALL_HEIGHT, 0.12, 0, ROOM_WALL_HEIGHT / 2, -3.06, wall);
-    for (const side of [-1, 1]) addBox(0.12, ROOM_WALL_HEIGHT, 6, side * 3.06, ROOM_WALL_HEIGHT / 2, 0, wall);
-    addBox(2.75, 0.012, 2.05, 0, 0.006, 0, rug);
+      rooms.set(id, mesh);
+    }
+    const doorsByWall = new Map(HOUSE.doors.map((door) => [door.wallId, door]));
+    const walls = HOUSE.walls.map((def) => {
+      const mesh = new Mesh(wallGeometry(def, doorsByWall.get(def.id)), wall);
+      mesh.name = def.id;
+      mesh.receiveShadow = true;
+      mesh.raycast = raycastVisibleWall;
+      scene.add(mesh);
+      return { id: def.id, mesh, rect: { ...def.rect } };
+    });
+    const occluders = [...rooms.values(), ...walls.map(({ mesh }) => mesh)];
+
+    const duckRoom = HOUSE.rooms.find(({ id }) => id === 'duckcy');
+    if (!duckRoom) throw new Error('Missing Duckcy room for the rug and window.');
+    const northWall = walls.find(({ id }) => id === 'duckcy-north');
+    if (!northWall) throw new Error('Missing Duckcy north wall for the window.');
+    const duckBounds = duckRoom.bounds;
+    const carpet = new Mesh(new BoxGeometry(2.75, 0.012, 2.05), rug);
+    carpet.name = 'room-rug';
+    carpet.position.set((duckBounds.minX + duckBounds.maxX) / 2, 0.006, (duckBounds.minZ + duckBounds.maxZ) / 2);
+    carpet.receiveShadow = true;
+    scene.add(carpet);
 
     const objects = new Map<string, Group>();
     for (const def of ROOM_OBJECTS) {
@@ -74,13 +137,15 @@ export function createScene({ quality, theme }: { quality: Quality; theme: Theme
     }
     const pane = new Mesh(new BoxGeometry(1.18, 0.55, 0.02), new MeshBasicMaterial());
     pane.name = WINDOW_PANE_NAME;
-    pane.position.set(0, 1.86, -2.98);
-    scene.add(pane);
+    pane.position.set(carpet.position.x, 1.86, duckBounds.minZ + HOUSE.wallThickness / 2 + 0.02);
+    // Ô kính là trang trí và ẩn cùng tường Bắc khi cắt tường.
+    pane.raycast = () => {};
+    northWall.mesh.add(pane);
 
     const parts = {
-      scene, camera: new PerspectiveCamera(52, 1, 0.08, 30),
+      scene, camera: new PerspectiveCamera(52, 1, 0.08, OVERVIEW_CAMERA_FAR),
       rendererConfig: { shadows: quality.shadows, shadowType: PCFShadowMap },
-      objects, occluders, sky, fog, ambient, key, floor, rug, wall, pane,
+      objects, rooms, walls, occluders, sky, fog, ambient, key, floor, rug, wall, pane,
     } satisfies SceneParts;
     applyThemeScene(parts, theme);
     return parts;
@@ -97,7 +162,7 @@ export function applyThemeScene(parts: SceneParts, theme: ThemeScene): void {
   parts.ambient.intensity = theme.ambient.intensity;
   parts.key.color.set(theme.key.color);
   parts.key.intensity = theme.key.intensity;
-  parts.key.position.fromArray(theme.key.direction);
+  parts.key.position.fromArray(theme.key.direction).setLength(lightDistance).add(parts.key.target.position);
   parts.floor.color.set(theme.floor);
   parts.wall.color.set(theme.wall);
   parts.pane.material.color.set(theme.windowGlow);

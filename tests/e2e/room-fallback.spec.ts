@@ -15,7 +15,7 @@ test.use({
 async function expectRoomList(page: Page) {
   const response = await page.goto('/room/');
   expect(response?.status()).toBe(200);
-  await expect(page.locator('h1')).toHaveText(["Hai Duc's room"]);
+  await expect(page.locator('h1')).toHaveText(["Hai Duc's room – House tour"]);
   await expect(page.locator('#room-stage')).toBeHidden();
   await expect(page.getByRole('link', { name: 'Back to the 2D site' })).toBeVisible();
 
@@ -76,6 +76,8 @@ for (const capability of ['no WebGL', 'saveData', 'prefers-reduced-data'] as con
 }
 
 test('tabs through all 17 room objects in order and returns focus to each opener', async ({ page }) => {
+  // 17 vòng mở và đóng bảng dài hơn 30 giây trên runner CI chậm (đã hết giờ một lần ở lượt đầu).
+  test.slow();
   await page.addInitScript(() => { HTMLCanvasElement.prototype.getContext = () => null; });
   await expectRoomList(page);
   const list = page.locator('#room-list');
@@ -88,7 +90,7 @@ test('tabs through all 17 room objects in order and returns focus to each opener
     await expect(opener).toBeFocused();
     expect(await opener.evaluate((element) => element.matches(':focus-visible'))).toBe(true);
     await page.keyboard.press('Enter');
-    await expect(panel.getByRole('heading')).toBeFocused();
+    await expect(panel.locator('#room-panel-title')).toBeFocused();
     await page.keyboard.press('Escape');
     await expect(panel).toBeHidden();
     await expect(opener).toBeFocused();
@@ -141,7 +143,7 @@ test('the unenhanced room has no serious or critical Axe violations', async ({ p
   await page.route('**/_astro/**/*.js', (route) => route.abort());
   await expectRoomList(page);
   await expect(page.locator('#room-list button[data-room-id]:disabled')).toHaveCount(17);
-  await expect(page.locator('#room-list')).toHaveAccessibleDescription(/Explore a room with Duckcy/);
+  await expect(page.locator('#room-list')).toHaveAccessibleDescription(/four-room house in Overview or Walk mode with room chips/);
   await expectNoSeriousViolations(page);
 });
 
@@ -151,7 +153,7 @@ test.describe('the room without JavaScript', () => {
   test('retains the list and its native 2D links', async ({ page }) => {
     await expectRoomList(page);
     await expect(page.locator('#room-list button[data-room-id]:disabled')).toHaveCount(17);
-    await expect(page.locator('#room-list')).toHaveAccessibleDescription(/Explore a room with Duckcy/);
+    await expect(page.locator('#room-list')).toHaveAccessibleDescription(/four-room house in Overview or Walk mode with room chips/);
     await expect(page.locator('#room-canvas')).toHaveAttribute('aria-hidden', 'true');
   });
 });

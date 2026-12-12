@@ -63,6 +63,23 @@ Các pane nhận màu theme thuộc cảnh cố định. GLB đèn không cần 
 
 Khi đưa tài sản mới vào, kiểm cả lỗi giải mã texture, xác nhận thu hồi blob URL và kiểm đường loader không báo model đã tải nếu texture bắt buộc giải mã lỗi.
 
+## Bố cục và điều khiển ngôi nhà
+
+- Sảnh nối bốn phòng Duckcy, Skills, Projects và Experience. `src/room/house.ts` định nghĩa tường, ô cửa, vật cản và điểm đáp. `src/room/registry.ts` đặt 17 đồ vật trong các phòng.
+- **Overview** dùng góc nhìn từ trên. Kéo để xoay, dùng bánh xe hoặc chụm ngón để zoom. Chọn sàn hoặc chip để tập trung một phòng. Đóng bảng đưa camera về phòng của vật. Escape khi bảng đóng đưa camera về cả nhà.
+- **Walk** dùng góc nhìn ngang mắt. WASD hoặc phím mũi tên để đi, Q/E để xoay, kéo để nhìn. Trên điện thoại, cần gạt trái điều khiển di chuyển và vùng vuốt bên phải điều khiển hướng nhìn. Cửa tự mở khi tới gần. Chọn vật trong tầm 3,5 m hoặc dùng danh sách để đi thẳng tới điểm xem. Chip đưa người chơi tới cửa phòng. Escape đóng game, bảng rồi thoát Walk.
+- 17 đồ vật dùng hiệu ứng thủ tục như vẫy tay, mở nắp, rút giấy, nâng cúp hoặc bật màn hình. Các hiệu ứng dùng cùng nhóm mesh với GLB hoặc hình giữ chỗ. Walk và hiệu ứng tải theo nhu cầu. Chế độ giảm chuyển động mở bảng ngay và giữ trình bày tĩnh. Nếu khung hình ngừng khi đang chọn, bảng mở sau khoảng hai giây và vật trở về tư thế gốc.
+
+## Kiểm thử ngôi nhà và giới hạn
+
+`room-house.spec.ts` kiểm hai chế độ, đường đi qua cửa, joystick cảm ứng, thứ tự Escape, bố cục điện thoại và đường danh sách dự phòng. Bản hook bật bằng `/room/?room-test` cung cấp chế độ hiện tại, vị trí Walk, điểm dịch chuyển, trạng thái hiệu ứng và ID tường đang ẩn. Các ca dùng nút thật để kiểm chuyển động chuyển chế độ. `setMode()` của hook chỉ dùng để đặt chế độ vào trạng thái sẵn sàng cho ca kế tiếp.
+
+Ngưỡng Lighthouse tự động của trang phòng vẫn là 75, còn mục tiêu nghiệm thu cho ngôi nhà là điểm trung vị di động ít nhất 90. Bản dựng phần mềm dùng hình giữ chỗ nên kết quả này không đo chi phí dựng GLB thật trên GPU. Phép đo Galaxy A06 gồm thời gian đến khung sẵn sàng, FPS khi đứng yên, đi bộ và xoay Overview, JS heap với mục tiêu tối đa 10 MB và các long task. Kết quả trên máy thật do controller ghi.
+
+## Số đo hiệu năng ngôi nhà
+
+Galaxy A06 chưa được đo cho ngôi nhà: điện thoại không nối với laptop vào lúc đo (13/12/2026), nên thời gian đến khung sẵn sàng, FPS Walk, FPS xoay Overview, heap và long task trên máy thật vẫn là việc còn nợ; đo bằng bản phát hành qua đường adb của laptop như lần đo phòng đơn trước. Thay vào đó controller đo bản phát hành bằng Chromium SwiftShader giả lập Pixel 7 với CPU giảm 4 lần. Đây chỉ là chi phí JavaScript mỗi khung, không phản ánh GPU: trang sẵn sàng sau khoảng 1,1 giây; JS mỗi khung là 2,7 ms khi Overview đứng yên, 3,1 ms khi xoay, 2,7 ms khi Walk đứng yên và 3,8 ms khi đẩy cần gạt; heap JS 6 đến 22 MB; hai long task 323 ms và 464 ms trong lúc tải. Lighthouse cold mobile của `/room/` đạt 95 đến 96 điểm (bản phòng đơn cũ 91 đến 93).
+
 ## Known gaps of the release gates
 
 - **N1.** Ngoại lệ Chatbot dựa vào tên chunk, các marker và khả năng được nạp từ Home. Xác minh nguồn gốc cần đối chiếu với một baseline của entry kế thừa.

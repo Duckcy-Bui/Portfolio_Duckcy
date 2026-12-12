@@ -27,7 +27,6 @@ describe('ROOM_OBJECTS', () => {
       ['theme-lamp', 'Change theme'],
     ]);
     expect(getObject('duck')?.kind).toBe('duck');
-    expect(getObject('duck')?.position).toEqual([0, 0, 0]);
     expect(getObject('arcade')?.kind).toBe('game');
     expect(getObject('theme-lamp')?.kind).toBe('theme');
     expect(getObject('unknown')).toBeUndefined();
@@ -42,27 +41,26 @@ describe('ROOM_OBJECTS', () => {
     }
   });
 
-  it('keeps every footprint on the 6 m floor without overlaps', () => {
-    const footprints = ROOM_OBJECTS.map(({ id, position: [x, , z], size: [width, , depth] }) => ({
-      id,
-      left: x - width / 2,
-      right: x + width / 2,
-      back: z - depth / 2,
-      front: z + depth / 2,
-    }));
-
-    for (const [index, footprint] of footprints.entries()) {
-      expect(footprint.left, footprint.id).toBeGreaterThanOrEqual(-3);
-      expect(footprint.right, footprint.id).toBeLessThanOrEqual(3);
-      expect(footprint.back, footprint.id).toBeGreaterThanOrEqual(-3);
-      expect(footprint.front, footprint.id).toBeLessThanOrEqual(3);
-
-      for (const other of footprints.slice(index + 1)) {
-        const overlaps = footprint.left < other.right && footprint.right > other.left
-          && footprint.back < other.front && footprint.front > other.back;
-        expect(overlaps, `${footprint.id} overlaps ${other.id}`).toBe(false);
-      }
-    }
+  it('uses the approved house placement for every object', () => {
+    expect(ROOM_OBJECTS.map(({ id, position, rotationY }) => [id, position, rotationY])).toEqual([
+      ['duck', [0.8, 0, -4.6], 0],
+      ['bookshelf', [-1.5, 0, -6.9], 0],
+      ['skill-devops', [6.9, 0, -1.8], -Math.PI / 2],
+      ['skill-languages', [6.9, 0, -0.6], -Math.PI / 2],
+      ['skill-data', [6.9, 0, 0.6], -Math.PI / 2],
+      ['skill-practices', [6.9, 0, 1.8], -Math.PI / 2],
+      ['project-sblt-cup', [-1.6, 0, 6.9], Math.PI],
+      ['project-classes369', [0, 0, 6.9], Math.PI],
+      ['project-investor-ai', [1.6, 0, 6.9], Math.PI],
+      ['exp-nestscale', [-6.9, 0, -1.6], Math.PI / 2],
+      ['exp-utc', [-6.9, 0, 0], Math.PI / 2],
+      ['exp-sfit', [-6.9, 0, 1.6], Math.PI / 2],
+      ['certificate', [-4, 0, -2.1], 0],
+      ['contact', [-1.95, 0, -4.4], Math.PI / 2],
+      ['cv', [1.5, 0, -6.9], 0],
+      ['arcade', [1.95, 0, 4], -Math.PI / 2],
+      ['theme-lamp', [1.8, 0, 1.8], -3 * Math.PI / 4],
+    ]);
   });
 
   it('covers every 2D source', () => {
