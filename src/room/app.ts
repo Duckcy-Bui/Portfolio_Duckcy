@@ -1,4 +1,4 @@
-import { Euler, Group, MathUtils, Matrix4, Quaternion, Vector3, WebGLRenderer } from 'three';
+import { Box3, Euler, Group, MathUtils, Matrix4, Quaternion, Vector3, WebGLRenderer } from 'three';
 import { bindRoomUi } from './a11y';
 import { createCameraRig, ease, overviewPose, wallsToHide } from './camera';
 import { createDuckController, type DuckEvent, type DuckState } from './duck';
@@ -21,6 +21,8 @@ import type { PanelContent } from './types';
 const cutawayWalls = new Set<string>();
 const walkModeKey = 'room-mode';
 const modeFlightDuration = 900;
+// Phần bù của media query ngăn kéo trong room.css, kể cả điện thoại nằm ngang.
+const panelSheetQuery = '(width < 900px) and (height > 500px), (width < 900px) and (orientation: portrait)';
 type WalkModule = typeof import('./walk');
 type EffectsModule = typeof import('./effects');
 type Effects = ReturnType<EffectsModule['createEffects']>;
@@ -199,7 +201,8 @@ export async function mountRoom(
         effects?.cancel();
         if (selection) {
           selection.walking?.update(0);
-          presentSelection(selection);
+          if (selection.presented) syncPanelView();
+          else presentSelection(selection);
         }
       }
       requestFrame();
@@ -231,6 +234,9 @@ export async function mountRoom(
 
     const ui = sharedUi ?? bindRoomUi(root, content);
     if (!sharedUi) cleanups.push(ui.dispose);
+    const panel = root.querySelector<HTMLElement>('#room-panel');
+    const header = doc.querySelector<HTMLElement>('.site-header');
+    const panelSheet = win.matchMedia?.(panelSheetQuery);
     const walkStatus = stage.querySelector<HTMLElement>('#room-walk-status');
     const effectLoadMessage = 'Object effect could not load.';
     ui.setRoom(null);
@@ -312,6 +318,7 @@ export async function mountRoom(
               hitTest.refreshSkins();
               loadedModels.add(id);
             } finally {
+              if (selection?.id === id && selection.presented) syncPanelView();
               updateHighlight();
               requestFrame();
             }
@@ -325,8 +332,9 @@ export async function mountRoom(
 
     const moveCamera = (flight: () => Promise<void>) => {
       stopIntro(false);
-      void flight().catch((error) => console.warn('room: không đổi được góc nhìn', error));
+      const movement = flight().catch((error) => console.warn('room: không đổi được góc nhìn', error));
       requestFrame();
+      return movement;
     };
     const setCurrentRoom = (room: RoomId | null) => {
       currentRoom = room;
@@ -344,14 +352,59 @@ export async function mountRoom(
       setCurrentRoom(room);
       moveCamera(() => rig.flyToRoom(room));
     };
+    const clearPanelView = () => {
+      if (!camera.view?.enabled) return;
+      camera.clearViewOffset();
+      requestFrame();
+    };
+    const subjectBounds = new Box3();
+    const subjectCentre = new Vector3();
+    const syncPanelView = () => {
+      const object = selection?.presented && panelSheet?.matches && ui.isOpen()
+        ? parts.objects.get(selection.id) : undefined;
+      if (!object || subjectBounds.setFromObject(object).isEmpty()) {
+        clearPanelView();
+        return;
+      }
+
+      const width = Math.max(1, stage.clientWidth);
+      const height = Math.max(1, stage.clientHeight);
+      const rect = canvas.getBoundingClientRect();
+      const top = Math.max(0, rect.top, header?.getBoundingClientRect().bottom ?? 0);
+      const bottom = Math.min(win.innerHeight, rect.bottom, panel?.getBoundingClientRect().top ?? rect.bottom);
+      let targetY = 0.6;
+      if (bottom > top) {
+        // Giữ tâm vật trong phần canvas thực sự thấy được, kể cả khi trang đã cuộn.
+        const padding = (bottom - top) / 4;
+        const target = MathUtils.clamp(rect.top + rect.height * 0.2, top + padding, bottom - padding);
+        targetY = 1 - 2 * (target - rect.top) / rect.height;
+      }
+
+      camera.updateWorldMatrix(true, false);
+      const projectedY = subjectBounds.getCenter(subjectCentre).project(camera).y;
+      const view = camera.view;
+      // Bỏ phần bù cũ khỏi tọa độ chiếu để tính lại mà không làm trôi khung nhìn.
+      const previousShift = view?.enabled ? 2 * view.offsetY / view.height : 0;
+      const offsetY = (targetY - projectedY + previousShift) * height / 2;
+      if (!Number.isFinite(offsetY)) {
+        clearPanelView();
+        return;
+      }
+      if (view?.enabled && view.fullWidth === width && view.fullHeight === height && Math.abs(view.offsetY - offsetY) < 0.01) return;
+      camera.setViewOffset(width, height, 0, offsetY, width, height);
+      requestFrame();
+    };
     const presentSelection = (request: Selection) => {
       if (disposed || selection !== request || request.presented) return;
       request.presented = true;
       ui.present(request.id);
+      syncPanelView();
     };
-    const importEffects = () => effectsImport ??= (async () => {
-      try { return await loadEffects(); } catch { return undefined; }
-    })();
+    const importEffects = () => effectsImport ??= (async () => loadEffects())().catch(() => {
+      // Các lượt đang chờ cùng nhận kết quả lỗi. Lượt chọn sau có thể thử lại.
+      effectsImport = undefined;
+      return undefined;
+    });
     const prepareEffects = (module: EffectsModule) => {
       if (effects) return effects;
       // Controller giữ pose gốc, kể cả khi import xong giữa lúc vịt đang vẫy.
@@ -390,11 +443,13 @@ export async function mountRoom(
         effects?.cancel();
         if (walkStatus && !request.presented) walkStatus.textContent = effectLoadMessage;
       }
-      presentSelection(request);
+      if (snap && request.presented && selection === request) syncPanelView();
+      else presentSelection(request);
     };
     const clearSelection = (reason: PanelCloseReason) => {
       const previous = selection;
       selection = undefined;
+      clearPanelView();
       previous?.walking?.cancelTeleport();
       const previousEffect = effects?.active();
       if (reason === 'dismiss' && previous?.presented) void effects?.finish();
@@ -439,7 +494,9 @@ export async function mountRoom(
           walk.setInputEnabled(false);
           travel = walk.teleport(viewPoint(id), source === 'scene');
         } else {
-          moveCamera(() => rig.flyTo(id));
+          void moveCamera(() => rig.flyTo(id)).then(() => {
+            if (selection === request && request.presented) syncPanelView();
+          });
         }
         // Bảng hiện ngay khi giảm chuyển động. Module đến sau chỉ đặt trạng thái tĩnh.
         if (reduced) presentSelection(request);
@@ -509,6 +566,7 @@ export async function mountRoom(
       resizeViewport();
       if (!walk && !modeFlight) camera.zoom = overviewZoom;
       camera.updateProjectionMatrix();
+      syncPanelView();
       requestFrame();
     };
     resize();
@@ -681,10 +739,16 @@ export async function mountRoom(
     if (enterWalkButton) listen(enterWalkButton, 'click', () => { void requestWalk(); });
     if (overviewButton) listen(overviewButton, 'click', exitWalk);
     listen(win, 'resize', resize);
+    panelSheet?.addEventListener?.('change', syncPanelView);
+    cleanups.push(() => panelSheet?.removeEventListener?.('change', syncPanelView));
     if (typeof ResizeObserver !== 'undefined') {
-      const observer = new ResizeObserver(resize);
+      const observer = new ResizeObserver((entries) => {
+        if (entries.some(({ target }) => target === stage)) resize();
+        else syncPanelView();
+      });
       cleanups.push(() => observer.disconnect());
       observer.observe(stage);
+      if (panel) observer.observe(panel);
     }
     listen(doc, 'portfolio:themechange', () => {
       clearHighlight();

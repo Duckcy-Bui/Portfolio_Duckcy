@@ -42,7 +42,7 @@ function escape(element: HTMLElement) {
   element.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
 }
 
-it('expands the opener before activation and moves focus only when presenting', () => {
+it('the list opener has aria-expanded true at activation and the panel is shown only after present', () => {
   const { ui, arcade, title } = fixture();
   const onActivate = vi.fn(() => {
     expect(arcade.getAttribute('aria-expanded')).toBe('true');
@@ -58,7 +58,7 @@ it('expands the opener before activation and moves focus only when presenting', 
   expect(document.activeElement).toBe(title);
 });
 
-it('opens at once on the fallback list and starts the game only from Play', () => {
+it('no-scene path (list without WebGL) opens the panel immediately', () => {
   const { ui, arcade, play, close, title } = fixture();
   const startGame = vi.fn();
   play.addEventListener('click', startGame);
