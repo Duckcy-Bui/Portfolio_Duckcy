@@ -1,7 +1,21 @@
-import { PerspectiveCamera, Vector3 } from 'three';
+import { Box3, PerspectiveCamera, Ray, Raycaster, Vector3 } from 'three';
 import { describe, expect, it, vi } from 'vitest';
 import { createCameraRig, ease, flightTarget, MIN_CAMERA_DISTANCE } from '../../src/room/camera';
 import { ROOM_OBJECTS } from '../../src/room/registry';
+import { createScene, disposeScene } from '../../src/room/scene';
+import { themeScene } from '../../src/room/theme-scene';
+
+const footprints = ROOM_OBJECTS.map(({ id, position: [x, y, z], size: [width, height, depth], rotationY }) => {
+  const sideways = Math.abs(Math.sin(rotationY)) > 0.5;
+  const halfWidth = (sideways ? depth : width) / 2;
+  const halfDepth = (sideways ? width : depth) / 2;
+  const footprint = new Box3(new Vector3(x - halfWidth, 0, z - halfDepth), new Vector3(x + halfWidth, 0, z + halfDepth));
+  return { id, top: y + height, footprint };
+});
+
+const approachCases = ROOM_OBJECTS.flatMap((object) =>
+  Array.from({ length: 8 }, (_, index) => ({ object, id: object.id, azimuth: index * Math.PI / 4 })),
+);
 
 describe('room camera', () => {
   it('eases monotonically between both endpoints', () => {
@@ -21,8 +35,81 @@ describe('room camera', () => {
     expect(y).toBeGreaterThan(0);
     expect(target).toEqual([objectX, objectY + height / 2, objectZ]);
     const distance = Math.hypot(x - target[0], y - target[1], z - target[2]);
-    expect(distance).toBeGreaterThanOrEqual(MIN_CAMERA_DISTANCE);
+    expect(distance).toBeGreaterThanOrEqual(0.8);
     expect(distance).toBeCloseTo(Math.max(MIN_CAMERA_DISTANCE, 1.6 * Math.max(width, depth)), 1);
+  });
+
+  it.each(approachCases)('finds a clear stop for $id from azimuth $azimuth', ({ object, azimuth }) => {
+    const { position, target } = flightTarget(object, azimuth);
+    const [x, y, z] = position;
+    expect(Math.abs(x)).toBeLessThanOrEqual(2.8);
+    expect(Math.abs(z)).toBeLessThanOrEqual(2.8);
+    expect(z).toBeGreaterThanOrEqual(target[2] - 1e-10);
+    expect(new Vector3(...position).distanceTo(new Vector3(...target))).toBeGreaterThanOrEqual(0.8);
+
+    const origin = new Vector3(x, 0, z);
+    const span = new Vector3(target[0], 0, target[2]).sub(origin);
+    const line = new Ray(origin, span.clone().normalize());
+    const collisions: string[] = [];
+    const blockedViews: string[] = [];
+    for (const other of footprints) {
+      if (other.id === object.id) continue;
+      if (y <= other.top + 0.15 && other.footprint.clone().expandByScalar(0.15).containsPoint(origin)) collisions.push(other.id);
+      const hit = y < other.top && line.intersectBox(other.footprint, new Vector3());
+      if (hit && origin.distanceTo(hit) <= span.length()) blockedViews.push(other.id);
+    }
+    expect({ collisions, blockedViews }).toEqual({ collisions: [], blockedViews: [] });
+  });
+
+  it('keeps every object the first mesh hit from the overview and the sampled approaches', async () => {
+    const { scene, objects } = createScene({ quality: { pixelRatioMax: 1.5, shadows: false }, theme: themeScene('dark') });
+    const camera = new PerspectiveCamera(52, 1, 0.1, 30);
+    const rig = createCameraRig(camera, document.createElement('canvas'), true);
+    try {
+      scene.updateMatrixWorld(true);
+      const meshes = [...objects.values()];
+      const misses: Array<{ target: string; approach: number | 'overview'; firstHit: string }> = [];
+      const cast = (id: string, approach: number | 'overview', position: Vector3, target: Vector3) => {
+        const view = target.clone().sub(position);
+        const ray = new Raycaster(position, view.clone().normalize(), 0, view.length());
+        const firstHit = ray.intersectObjects(meshes, true)[0]?.object.userData.roomId;
+        if (firstHit !== id) misses.push({ target: id, approach, firstHit: firstHit ?? 'none' });
+      };
+      for (const object of ROOM_OBJECTS) {
+        await rig.flyTo(null);
+        await rig.flyTo(object.id);
+        cast(object.id, 'overview', camera.position, rig.controls.target);
+      }
+      for (const { object, azimuth } of approachCases) {
+        const { position, target } = flightTarget(object, azimuth);
+        cast(object.id, azimuth, new Vector3(...position), new Vector3(...target));
+      }
+      expect(misses).toEqual([]);
+    } finally {
+      rig.dispose();
+      disposeScene(scene);
+    }
+  });
+
+  it('keeps an unobstructed current approach instead of swinging to another side', async () => {
+    const camera = new PerspectiveCamera(52, 1, 0.1, 30);
+    const rig = createCameraRig(camera, document.createElement('canvas'), true);
+    try {
+      camera.position.set(-2, 1.6, 2);
+      rig.controls.update();
+      await rig.flyTo('duck');
+
+      expect(rig.controls.getAzimuthalAngle()).toBeCloseTo(-Math.PI / 4, 6);
+    } finally {
+      rig.dispose();
+    }
+  });
+
+  it('tries the object facing when the current approach would cross the room boundary', () => {
+    const bookshelf = ROOM_OBJECTS.find(({ id }) => id === 'bookshelf')!;
+    const { position, target } = flightTarget(bookshelf, -Math.PI / 2);
+
+    expect(Math.atan2(position[0] - target[0], position[2] - target[2])).toBeCloseTo(bookshelf.rotationY, 6);
   });
 
   it('limits the normal orbit to the open front and enables damping and cursor zoom', () => {
@@ -39,10 +126,12 @@ describe('room camera', () => {
         zoomToCursor: true,
         enableDamping: true,
       });
+      expect(rig.controls.minDistance).toBeGreaterThanOrEqual(0.8);
       expect(camera.position.z).toBeGreaterThan(rig.controls.target.z);
       expect(rig.controls.getAzimuthalAngle()).toBeCloseTo(0);
       const small = flightTarget({ ...ROOM_OBJECTS[0], size: [0.1, 0.1, 0.1] });
       expect(new Vector3(...small.position).distanceTo(new Vector3(...small.target))).toBeCloseTo(MIN_CAMERA_DISTANCE, 8);
+      expect(new Vector3(...small.position).distanceTo(new Vector3(...small.target))).toBeGreaterThanOrEqual(0.8);
     } finally {
       rig.dispose();
     }
@@ -159,7 +248,9 @@ describe('room camera', () => {
     const rig = createCameraRig(camera, document.createElement('canvas'), true);
     try {
       const cv = ROOM_OBJECTS.find(({ id }) => id === 'cv')!;
-      const { position } = flightTarget(cv);
+      const [x, , z] = cv.position;
+      const azimuth = Math.atan2(camera.position.x - x, camera.position.z - z);
+      const { position } = flightTarget(cv, azimuth);
       await rig.flyTo(cv.id);
 
       expect(camera.position.z).toBeGreaterThanOrEqual(rig.controls.target.z - 1e-10);
