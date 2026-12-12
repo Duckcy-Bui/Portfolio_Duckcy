@@ -44,8 +44,11 @@ function mixedPercent(value: string) {
   });
 }
 
-function dashTelephone() {
-  return profile.telephone.replace(/^(\d{3})(\d{4})(\d+)$/, '$1\u2011$2\u2011$3');
+const telephoneSeparators = [['Unicode dashes', '\u2011'], ['ASCII tabs', '\t']] as const;
+
+function separatedTelephone(separator: string) {
+  return profile.telephone.replace(/^(\d{3})(\d{4})(\d+)$/, (_value, first, second, third) =>
+    [first, second, third].join(separator));
 }
 
 function containsPrivateOutput(text: string, forms: string[]) {
@@ -146,7 +149,7 @@ describe('room check helpers', () => {
     expect(normalized).toEqual(['123456']);
     const values = { dateOfBirth: '12/34/56' };
     expect(findPrivate(['12\u202934\u203f56'], values)).toEqual(['dateOfBirth']);
-    expect(findPrivate(['[12,34,56]', '12;34;56', '12a34b56'], values)).toEqual([]);
+    expect(findPrivate(['[12,34,56]', '12;34;56', '12a34b56', '12\n34\n56', '12\r34\r56', '12\r\n34\r\n56'], values)).toEqual([]);
     expect(redactDiagnostic('before 12\u201134\u221256 after', values)).toBe('before<redacted:dateOfBirth>after');
     expect(redactDiagnostic('/absent/12\u201134\u221256-detail/next', values)).toBe('/absent/<redacted:dateOfBirth>/next');
     expect(redactDiagnostic('asset-12\u201134\u221256.js', values)).toBe('<redacted:dateOfBirth>');
@@ -158,18 +161,81 @@ describe('room check helpers', () => {
     expect(findPrivate([href], values)).toEqual(['location']);
     expect(redactDiagnostic(href, values)).toBe('/absent/<redacted:location>/next');
   });
+
+  it.each([['tab', '\t'], ['vertical tab', '\v'], ['form feed', '\f'], ['next line U+0085', '\u0085']])
+    ('joins digit groups across %s and redacts the resulting run', (_label, separator) => {
+      const formatted = separatedTelephone(separator);
+      const values = { telephone: profile.telephone };
+      expect(digitStreams(formatted)).toEqual([profile.telephone]);
+      expect(findPrivate([formatted], values)).toEqual(['telephone']);
+      expect(redactDiagnostic('before ' + formatted + ' after', values)).toBe('before<redacted:telephone>after');
+    });
 });
 
 const fuzzSeed = 0x09a3c979;
 const fuzzCases = 20_000;
+const asciiSeparators = '\t\v\f -./()+';
+
+const decimalEntity = (char: string) => '&#' + char.codePointAt(0) + ';';
+const jsEscape = (text: string) => text.replace(/[\s\S]/g, (char) => '\\u' + char.charCodeAt(0).toString(16).padStart(4, '0'));
+
+// Oracle độc lập cho chữ số ASCII tổng hợp. Xuống dòng CR/LF vẫn cắt chuỗi.
+const leakedDigits = (text: string, digits: string) => normalizeForScan(text).some((view: string) =>
+  (view.match(/[\d\p{Pd}\p{Zs}\p{Zl}\p{Zp}\p{Cf}\p{Pc}\t\v\f\u0085()+./·•−]+/gu) ?? [])
+    .some((run) => run.replace(/\D/g, '').includes(digits)));
+
+it('pins nonempty frozen detection and masking across ASCII separator and encoding shapes', () => {
+  const names = new Map([
+    ['\t', '&Tab;'], [' ', '&nbsp;'], ['.', '&period;'], ['/', '&sol;'],
+    ['(', '&lpar;'], [')', '&rpar;'], ['+', '&plus;'],
+  ]);
+  const shapes = [
+    ['tab', '\t'], ['vertical tab', '\v'], ['form feed', '\f'], ['space', ' '],
+    ['hyphen', '-'], ['dot', '.'], ['slash', '/'], ['left parenthesis', '('], ['right parenthesis', ')'],
+    ['plus', '+'], ['legacy mix', '\t -.+()'], ['extended mix', '\t\v\f -./()+'],
+  ];
+  const encoders = [
+    ['raw', (text: string) => text],
+    ['percent', encodeURIComponent],
+    ['decimal entity', (text: string) => Array.from(text, decimalEntity).join('')],
+    // Thêm entity tên ở biên. VT, FF và dấu gạch ASCII không có entity tên tương đương.
+    ['named entity', (text: string) => '&nbsp;' + Array.from(text, (char) => /\d/.test(char)
+      ? char : names.get(char) ?? decimalEntity(char)).join('')],
+    ['JavaScript escape', jsEscape],
+  ] as const;
+  let frozenDetected = 0;
+  let frozenMasked = 0;
+  for (const [shape, separator] of shapes) {
+    const formatted = separatedTelephone(separator);
+    // Matcher cũ nhận VT, FF và slash bằng so khớp nguyên dạng, không ghép số qua các dấu này.
+    const values = { telephone: /[\v\f/]/.test(separator) ? formatted : profile.telephone };
+    for (const [encoding, encode] of encoders) {
+      const label = shape + ', ' + encoding;
+      const text = 'Synthetic value: ' + encode(formatted);
+      const previousDetection = frozenFindPrivate([text], values).includes('telephone');
+      const previousOutput = frozenRedactDiagnostic(text, values);
+      const previousMask = previousOutput !== text && !leakedDigits(previousOutput, profile.telephone);
+      frozenDetected += Number(previousDetection);
+      frozenMasked += Number(previousMask);
+      expect.soft(previousDetection, label + ' frozen detection').toBe(true);
+      expect.soft(previousMask, label + ' frozen masking').toBe(true);
+      const output = redactDiagnostic(text, values);
+      expect.soft(findPrivate([text], values).includes('telephone'), label + ' detection').toBe(true);
+      expect.soft(output !== text && !leakedDigits(output, profile.telephone), label + ' masking').toBe(true);
+    }
+  }
+  expect(frozenDetected).toBeGreaterThan(0);
+  expect(frozenMasked).toBeGreaterThan(0);
+});
 
 function syntheticPrivacyCorpus() {
   const separatorCategory = /[\p{Pd}\p{Zs}\p{Cf}]/u;
-  const separators: string[] = [];
+  const separatorSet = new Set(asciiSeparators);
   for (let point = 0; point <= 0x10ffff; point++) {
     const char = String.fromCodePoint(point);
-    if (separatorCategory.test(char)) separators.push(char);
+    if (separatorCategory.test(char)) separatorSet.add(char);
   }
+  const separators = [...separatorSet];
   let state = fuzzSeed;
   const random = (max: number) => {
     state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
@@ -182,9 +248,9 @@ function syntheticPrivacyCorpus() {
     (text: string) => percent(text).toLowerCase(),
     (text: string) => percent(text).replace(/%../g, (escape) => random(2) ? escape.toLowerCase() : escape),
     (text: string) => encodeURIComponent(percent(text)),
-    (text: string) => Array.from(text, (char) => `&#${char.codePointAt(0)};`).join(''),
+    (text: string) => Array.from(text, decimalEntity).join(''),
     (text: string) => Array.from(text, (char) => `&#x${char.codePointAt(0)!.toString(16)};`).join(''),
-    (text: string) => text.replace(/[\s\S]/g, (char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, '0')}`),
+    jsEscape,
   ];
   const placements = [
     (text: string) => `plain ${text} proof`,
@@ -221,35 +287,36 @@ function syntheticPrivacyCorpus() {
 it('ratchets 20,000 seeded privacy compositions against the frozen 403c979 matcher', () => {
   const start = performance.now();
   const { generate, separators, used } = syntheticPrivacyCorpus();
-  // Oracle độc lập cho các chữ số ASCII tổng hợp trong fixture.
-  const leaked = (text: string, digits: string) => normalizeForScan(text).some((view: string) =>
-    (view.match(/[\d\p{Pd}\p{Zs}\p{Zl}\p{Zp}\p{Cf}\p{Pc}()+./·•−]+/gu) ?? [])
-      .some((run) => run.replace(/\D/g, '').includes(digits)));
-  let frozenDetectionMisses = 0;
-  let frozenMaskingMisses = 0;
+  let frozenDetected = 0;
+  let frozenMasked = 0;
   let newDetectionMisses = 0;
   let newMaskingMisses = 0;
   let detectionRegressions = 0;
   let maskingRegressions = 0;
   for (const { text, digits, values } of generate()) {
-    const frozenDetected = frozenFindPrivate([text], values).includes('phone');
+    const previousDetection = frozenFindPrivate([text], values).includes('phone');
     const detected = findPrivate([text], values).includes('phone');
     const frozenOutput = frozenRedactDiagnostic(text, values);
     const output = redactDiagnostic(text, values);
-    const frozenMasked = frozenOutput !== text && !leaked(frozenOutput, digits);
-    const masked = output !== text && !leaked(output, digits);
-    frozenDetectionMisses += Number(!frozenDetected);
-    frozenMaskingMisses += Number(!frozenMasked);
+    const previousMask = frozenOutput !== text && !leakedDigits(frozenOutput, digits);
+    const masked = output !== text && !leakedDigits(output, digits);
+    frozenDetected += Number(previousDetection);
+    frozenMasked += Number(previousMask);
     newDetectionMisses += Number(!detected);
     newMaskingMisses += Number(!masked);
-    detectionRegressions += Number(frozenDetected && !detected);
-    maskingRegressions += Number(frozenMasked && !masked);
+    detectionRegressions += Number(previousDetection && !detected);
+    maskingRegressions += Number(previousMask && !masked);
   }
   const elapsedMs = Math.round(performance.now() - start);
-  console.info('Room privacy corpus', { seed: fuzzSeed, cases: fuzzCases, elapsedMs, separatorCount: separators.length, frozenDetectionMisses, frozenMaskingMisses });
+  console.info('Room privacy corpus', {
+    seed: fuzzSeed, cases: fuzzCases, elapsedMs, separatorCount: separators.length,
+    frozenDetected, frozenMasked, frozenDetectionMisses: fuzzCases - frozenDetected, frozenMaskingMisses: fuzzCases - frozenMasked,
+  });
   expect(used.size).toBe(separators.length);
-  expect(frozenDetectionMisses).toBeGreaterThan(0);
-  expect(frozenMaskingMisses).toBeGreaterThan(0);
+  expect(frozenDetected).toBeGreaterThan(0);
+  expect(frozenMasked).toBeGreaterThan(0);
+  expect(frozenDetected).toBeLessThan(fuzzCases);
+  expect(frozenMasked).toBeLessThan(fuzzCases);
   expect({ newDetectionMisses, newMaskingMisses, detectionRegressions, maskingRegressions })
     .toEqual({ newDetectionMisses: 0, newMaskingMisses: 0, detectionRegressions: 0, maskingRegressions: 0 });
   expect(elapsedMs).toBeLessThan(10_000);
@@ -309,10 +376,11 @@ describe('room verification gate', () => {
     }
   });
 
-  it('detects Unicode dashes in an encoded telephone and masks every verify output', async () => {
+  it.each(telephoneSeparators)('detects %s in an encoded telephone and masks every verify output', async (_label, separator) => {
     const error = vi.spyOn(console, 'error').mockImplementation(() => {});
     const log = vi.spyOn(console, 'log').mockImplementation(() => {});
-    const encoded = mixedPercent(dashTelephone());
+    const formatted = separatedTelephone(separator);
+    const encoded = mixedPercent(formatted);
     const options = await fixture({
       'room/index.html': html(roomRoute, `<a href="/absent/${encoded}/tail">Synthetic link</a>`),
       [`_astro/${encoded}.js`]: 'export {};',
@@ -322,7 +390,7 @@ describe('room verification gate', () => {
     expect.soft(report.failures.some(({ message }) => message === 'Private profile field: telephone')).toBe(true);
     expect.soft(stderr.includes('/absent/<redacted:telephone>/tail')).toBe(true);
     const outputs = [stderr, JSON.stringify(log.mock.calls), JSON.stringify(report), await readFile(options.output, 'utf8')];
-    expect(outputs.some((output) => containsPrivateOutput(output, [dashTelephone(), encoded]))).toBe(false);
+    expect(outputs.some((output) => containsPrivateOutput(output, [formatted, encoded]))).toBe(false);
   });
 
   it.each([
@@ -524,10 +592,11 @@ describe('QA report Lighthouse coverage', () => {
       expect((await run(summary)).status).toBe(1);
     });
 
-  it('redacts encoded manifest paths and copied evidence strings in the QA JSON and process output', async () => {
+  it.each(telephoneSeparators)('redacts encoded manifest paths and copied evidence strings in the QA JSON and process output (%s)', async (_label, separator) => {
     const { run, write, workspace, pages } = await qaFixture();
     const encoded = mixedPercent(profile.location);
-    const encodedTelephone = mixedPercent(dashTelephone());
+    const formatted = separatedTelephone(separator);
+    const encodedTelephone = mixedPercent(formatted);
     await write(`dist/_astro/${encoded}.js`, 'synthetic');
     await write(`dist/_astro/${encodedTelephone}.js`, 'synthetic');
     const manifest = await artifactManifest(join(workspace, 'dist'));
@@ -540,7 +609,7 @@ describe('QA report Lighthouse coverage', () => {
     expect.soft(json.includes('<redacted:location>')).toBe(true);
     expect.soft(json.includes('<redacted:telephone>')).toBe(true);
     for (const output of [stdout, stderr, json]) {
-      expect(containsPrivateOutput(output, [profile.location, encoded, dashTelephone(), encodedTelephone])).toBe(false);
+      expect(containsPrivateOutput(output, [profile.location, encoded, formatted, encodedTelephone])).toBe(false);
     }
   });
 });

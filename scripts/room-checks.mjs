@@ -156,7 +156,8 @@ export function normalizeForScan(text) {
   return [...scanViews(text)];
 }
 
-const digitLikeRun = /[\p{Nd}\p{Pd}\p{Zs}\p{Zl}\p{Zp}\p{Cf}\p{Pc}()+./·•−‐‑‒–—―﹣－]+/gu;
+// Chấp nhận các dấu phân cách dạng khoảng trắng nhưng giữ LF và CR làm ranh giới.
+const digitLikeRun = /[\p{Nd}\p{Pd}\p{Zs}\p{Zl}\p{Zp}\p{Cf}\p{Pc}\t\v\f\u0085()+./·•−‐‑‒–—―﹣－]+/gu;
 const decimalDigit = /\p{Nd}/u;
 const asciiDigits = new Map();
 
