@@ -12,6 +12,7 @@ import type { ParseModel } from '../../src/room/loader';
 import { doorPoint, HOUSE } from '../../src/room/house';
 import { MODEL_URLS } from '../../src/room/models';
 import { idFromObject } from '../../src/room/picking';
+import * as roomPicking from '../../src/room/picking';
 import { getObject, ROOM_OBJECTS } from '../../src/room/registry';
 import * as roomScene from '../../src/room/scene';
 import { themeScene } from '../../src/room/theme-scene';
@@ -277,7 +278,6 @@ describe('mountRoom', () => {
     expect(hook.cameraPose().position[1]).toBeCloseTo(overview.position[1]);
     advance(460);
     expect(hook.cameraPose().position[1]).toBeGreaterThan(1.55);
-    expect(hook.cameraPose().position[1]).toBeLessThan(overview.position[1]);
     advance(460);
     const atDoor = doorPoint('skills');
     expect(hook.cameraPose().position).toEqual([atDoor.x, 1.55, atDoor.z]);
@@ -298,6 +298,155 @@ describe('mountRoom', () => {
     expect(rig.mock.results[0].value!.controls.enabled).toBe(true);
     expect(camera.fov).toBe(52);
     expect(localStorage.getItem('room-mode')).toBe('overview');
+  });
+
+  it('moves at roof clearance before descending from the minimum Overview camera height', async () => {
+    const { advance } = fakeFrames();
+    const { enter } = addWalkControls();
+    const scene = vi.spyOn(roomScene, 'createScene');
+    cleanups.push((await mountRoom(root, {}, undefined, true, async () => walkModule)).dispose);
+    const { camera } = scene.mock.results[0].value!;
+    const height = HOUSE.height + 0.6;
+    const start = new Vector3(0, height, 9);
+    aimCamera(camera, start, new Vector3(0, HOUSE.height / 2, 0));
+    enter.click();
+    await vi.waitFor(() => expect(root.classList.contains('room--walk')).toBe(true));
+    const point = HOUSE.spawn;
+    advance(240);
+    expect(camera.position.y).toBe(height);
+    expect(camera.position.z).toBeLessThan(start.z);
+    expect(camera.position.z).toBeGreaterThan(point.z);
+    advance(440);
+    expect(camera.position.x).toBe(point.x);
+    expect(camera.position.z).toBe(point.z);
+    expect(camera.position.y).toBeLessThan(height);
+    advance(260);
+    expect(camera.position.toArray()).toEqual([point.x, 1.55, point.z]);
+  });
+
+  it('interpolates fov and zoom on both mode flights', async () => {
+    const { advance } = fakeFrames();
+    sizeCanvas(1200, 720);
+    const { enter, exit } = addWalkControls();
+    const scene = vi.spyOn(roomScene, 'createScene');
+    cleanups.push((await mountRoom(root, {}, undefined, true, async () => walkModule)).dispose);
+    const { camera } = scene.mock.results[0].value!;
+    const overviewZoom = camera.zoom;
+    const expectBetween = () => {
+      expect(camera.fov).toBeGreaterThan(52);
+      expect(camera.fov).toBeLessThan(70);
+      expect(camera.zoom).toBeGreaterThan(1);
+      expect(camera.zoom).toBeLessThan(overviewZoom);
+    };
+    enter.click();
+    await vi.waitFor(() => expect(root.classList.contains('room--walk')).toBe(true));
+    expect(camera.fov).toBe(52);
+    expect(camera.zoom).toBe(overviewZoom);
+    advance(450);
+    expectBetween();
+    advance(500);
+    expect(camera.fov).toBe(70);
+    expect(camera.zoom).toBe(1);
+    exit.click();
+    expect(camera.fov).toBe(70);
+    expect(camera.zoom).toBe(1);
+    window.dispatchEvent(new Event('resize'));
+    expect(camera.zoom).toBe(1);
+    advance(450);
+    expectBetween();
+    advance(500);
+    expect(camera.fov).toBe(52);
+    expect(camera.zoom).toBe(overviewZoom);
+  });
+
+  it('returns to usable Overview when the Walk factory throws synchronously', async () => {
+    const { advance } = fakeFrames();
+    history.replaceState(null, '', '/room/?room-test');
+    const { enter, exit, status } = addWalkControls();
+    const nav = addRoomChips();
+    const rig = vi.spyOn(roomCamera, 'createCameraRig');
+    const createWalk = vi.fn(() => { throw new Error('Walk constructor failed'); });
+    cleanups.push((await mountRoom(root, {}, undefined, true, async () => ({ ...walkModule, createWalk }))).dispose);
+    nav.querySelector<HTMLButtonElement>('[data-room="experience"]')!.click();
+    enter.click();
+    await vi.waitFor(() => expect(status.textContent).toBe('Walk mode could not load.'));
+    expect(createWalk).toHaveBeenCalledOnce();
+    expect(rig.mock.results[0].value!.controls.enabled).toBe(true);
+    expect(exit.hidden).toBe(true);
+    expect(enter.hidden || enter.disabled).toBe(false);
+    expect(root.classList.contains('room--walk')).toBe(false);
+    expect(document.body.classList.contains('room-walk-open')).toBe(false);
+    expectPose(window.__room!.cameraPose(), roomCamera.overviewPose('experience'));
+    const escape = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
+    enter.dispatchEvent(escape);
+    expect(escape.defaultPrevented).toBe(true);
+    advance(620);
+    expectPose(window.__room!.cameraPose(), roomCamera.overviewPose(null));
+  });
+
+  it('restores scene, picking, listeners, focus and scroll after repeated Walk visits with the panel open', async () => {
+    const { advance } = fakeFrames();
+    document.documentElement.dataset.motionPreference = 'paused';
+    const { enter, exit } = addWalkControls();
+    const { panel, button } = addIntroPickerUi();
+    const hits = vi.spyOn(roomPicking, 'createRoomHitTest');
+    const createWalk = vi.fn(walkModule.createWalk);
+    const scroll = vi.spyOn(window, 'scrollTo').mockImplementation(() => {});
+    const scrollY = vi.spyOn(window, 'scrollY', 'get');
+    const add = vi.spyOn(EventTarget.prototype, 'addEventListener');
+    const remove = vi.spyOn(EventTarget.prototype, 'removeEventListener');
+    const targets = new Set<EventTarget>([window, document, document.body, root, ...root.querySelectorAll('*')]);
+    const snapshotListeners = () => {
+      const calls = [add, remove].flatMap((spy) => spy.mock.calls.map(([type, handler, options], index) => ({
+        type, handler, capture: typeof options === 'boolean' ? options : Boolean(options?.capture),
+        target: spy.mock.contexts[index]!, order: spy.mock.invocationCallOrder[index], add: spy === add,
+      }))).filter(({ target }) => targets.has(target)).sort((a, b) => a.order - b.order);
+      const live: typeof calls = [];
+      for (const call of calls) {
+        const index = live.findIndex(({ target, type, handler, capture }) =>
+          target === call.target && type === call.type && handler === call.handler && capture === call.capture);
+        if (call.add && index === -1) live.push(call);
+        if (!call.add && index !== -1) live.splice(index, 1);
+      }
+      return live.map(({ order }) => order);
+    };
+
+    cleanups.push((await mountRoom(root, buildRoomContent(), undefined, true, async () => ({ ...walkModule, createWalk }))).dispose);
+    advance(20);
+    const [scene] = renderer.render.mock.lastCall!;
+    const roots = hits.mock.calls[0][1];
+    const originalRoots = roots.slice();
+    const originalChildren = scene.children.length;
+    const originalListeners = snapshotListeners();
+    for (const y of [60, 120, 400]) {
+      scrollY.mockReturnValue(y);
+      enter.click();
+      await vi.waitFor(() => expect(root.classList.contains('room--walk')).toBe(true));
+      const doors = createWalk.mock.lastCall![1]!.doors!;
+      expect(createWalk.mock.lastCall![0].reach).toBe(3.5);
+      expect(scene.children).toContain(doors);
+      expect(roots).toContain(doors);
+      expect(doors.children).toHaveLength(HOUSE.doors.length);
+      expect(canvas.style.touchAction).toBe('none');
+      expect(document.body.classList.contains('room-walk-open')).toBe(true);
+      expect(document.activeElement).toBe(exit);
+      button.click();
+      expect(panel.hidden).toBe(false);
+      exit.click();
+      expect(panel.hidden).toBe(true);
+      expect(doors.children).toHaveLength(0);
+      expect(scene.children).not.toContain(doors);
+      expect(scene.children).toHaveLength(originalChildren);
+      expect(roots).toEqual(originalRoots);
+      expect(snapshotListeners()).toEqual(originalListeners);
+      expect(canvas.style.touchAction).toBe('pan-y');
+      expect(root.classList.contains('room--walk')).toBe(false);
+      expect(document.body.classList.contains('room-walk-open')).toBe(false);
+      expect(exit.hidden).toBe(true);
+      expect(document.activeElement).toBe(enter);
+      expect(scroll).toHaveBeenLastCalledWith({ left: 0, top: y, behavior: 'instant' });
+    }
+    expect(scroll).toHaveBeenCalledTimes(3);
   });
 
   it('teleports from a Walk chip, closes game then panel then Walk, and disposes a later Walk visit', async () => {
@@ -321,17 +470,19 @@ describe('mountRoom', () => {
     expect(panel.hidden).toBe(false);
     const escape = () => document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
     document.body.classList.add('cr-game-open');
-    const closeGame = (event: KeyboardEvent) => {
+    const overlay = document.createElement('div');
+    document.body.append(overlay);
+    overlay.addEventListener('keydown', (event) => {
       if (event.key === 'Escape') {
-        event.preventDefault();
         document.body.classList.remove('cr-game-open');
+        overlay.remove();
       }
-    };
-    document.addEventListener('keydown', closeGame, { capture: true, once: true });
-    escape();
+    });
+    const gameEscape = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
+    overlay.dispatchEvent(gameEscape);
     expect(document.body.classList.contains('cr-game-open')).toBe(false);
-    expect(panel.hidden).toBe(false);
     expect(root.classList.contains('room--walk')).toBe(true);
+    button.click();
     escape();
     expect(panel.hidden).toBe(true);
     expect(root.classList.contains('room--walk')).toBe(true);
@@ -353,12 +504,18 @@ describe('mountRoom', () => {
     document.documentElement.dataset.motionPreference = 'paused';
     const nav = addRoomChips();
     const { enter, status } = addWalkControls();
+    const hint = root.querySelector<HTMLElement>('#room-walk-hint')!;
     const { button, panel } = addIntroPickerUi();
     const load = vi.fn(async () => { throw new Error('blocked chunk'); });
     cleanups.push((await mountRoom(root, buildRoomContent(), undefined, true, load)).dispose);
+    expect(status.getAttribute('role')).toBe('status');
+    expect(status.hidden).toBe(false);
+    expect(status.textContent).toBe('');
+    expect(hint.getAttribute('role')).toBe('status');
+    expect(hint.hidden).toBe(false);
     enter.click();
     await vi.waitFor(() => expect(status.textContent).toBe('Walk mode could not load.'));
-    expect(status.getAttribute('role')).toBe('status');
+    expect(status.hidden).toBe(false);
     expect(enter.disabled).toBe(false);
     expect(root.classList.contains('room--walk')).toBe(false);
     nav.querySelector<HTMLButtonElement>('[data-room="experience"]')!.click();
@@ -385,24 +542,58 @@ describe('mountRoom', () => {
     expect(localStorage.getItem('room-mode')).toBeNull();
   });
 
-  it.each([false, true])('restores a saved Walk preference only on desktop (coarse=%s)', async (coarse) => {
+  it.each([null, '(pointer: coarse)', '(max-width: 720px)'])('restores a saved Walk preference unless %s matches', async (mobileQuery) => {
     fakeFrames();
     document.documentElement.dataset.motionPreference = 'paused';
     localStorage.setItem('room-mode', 'walk');
     vi.spyOn(window, 'matchMedia').mockImplementation((query) => ({
-      matches: coarse && query === '(pointer: coarse)', media: query,
+      matches: query === mobileQuery, media: query,
       addEventListener: vi.fn(), removeEventListener: vi.fn(),
     } as unknown as MediaQueryList));
     addWalkControls();
     const load = vi.fn(async () => walkModule);
     cleanups.push((await mountRoom(root, {}, undefined, true, load)).dispose);
-    if (coarse) {
+    if (mobileQuery) {
       expect(load).not.toHaveBeenCalled();
       expect(root.classList.contains('room--walk')).toBe(false);
     } else {
       await vi.waitFor(() => expect(root.classList.contains('room--walk')).toBe(true));
       expect(load).toHaveBeenCalledOnce();
     }
+  });
+
+  it('keeps Overview usable when storage rejects the saved mode read', async () => {
+    const { enter } = addWalkControls();
+    const load = vi.fn(async () => walkModule);
+    vi.spyOn(window, 'matchMedia').mockReturnValue({
+      matches: false, addEventListener: vi.fn(), removeEventListener: vi.fn(),
+    } as unknown as MediaQueryList);
+    const get = Storage.prototype.getItem;
+    const read = vi.spyOn(Storage.prototype, 'getItem').mockImplementation(function (this: Storage, key) {
+      if (key === 'room-mode') throw new Error('blocked read');
+      return get.call(this, key);
+    });
+    cleanups.push((await mountRoom(root, {}, undefined, true, load)).dispose);
+    expect(read).toHaveBeenCalledWith('room-mode');
+    expect(load).not.toHaveBeenCalled();
+    expect(enter.hidden || enter.disabled).toBe(false);
+  });
+
+  it('switches in both directions when storage rejects saving the mode', async () => {
+    document.documentElement.dataset.motionPreference = 'paused';
+    const { enter, exit } = addWalkControls();
+    const set = Storage.prototype.setItem;
+    const save = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (this: Storage, key, value) {
+      if (key === 'room-mode') throw new Error('blocked write');
+      set.call(this, key, value);
+    });
+    cleanups.push((await mountRoom(root, {}, undefined, true, async () => walkModule)).dispose);
+    enter.click();
+    await vi.waitFor(() => expect(root.classList.contains('room--walk')).toBe(true));
+    exit.click();
+    expect(root.classList.contains('room--walk')).toBe(false);
+    expect(save).toHaveBeenCalledWith('room-mode', 'walk');
+    expect(save).toHaveBeenCalledWith('room-mode', 'overview');
   });
 
   it('flies to a room from the real chip markup, tracks aria-current and resets on Escape', async () => {

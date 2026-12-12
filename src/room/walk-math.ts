@@ -2,6 +2,7 @@ import type { Rect } from './house';
 
 export const eyeHeight = 1.55;
 export const stepSpeed = 1.8;
+const maxSubsteps = 200;
 
 function slideAxis(position: number, across: number, step: number, xAxis: boolean, radius: number, rects: readonly Rect[]): number {
   if (step === 0) return position;
@@ -32,12 +33,13 @@ export function moveWithCollision(
   radius: number,
   rects: readonly Rect[],
 ): { x: number; z: number } {
-  const steps = Math.ceil(Math.hypot(delta.x, delta.z) / (radius / 2));
-  if (!Number.isFinite(radius) || radius <= 0 || !Number.isSafeInteger(steps)
-    || !Number.isFinite(position.x) || !Number.isFinite(position.z)) {
+  if (!Number.isFinite(radius) || radius <= 0 || !Number.isFinite(position.x) || !Number.isFinite(position.z)) {
     throw new RangeError('Walk movement requires finite coordinates and a positive radius.');
   }
   const result = { x: position.x, z: position.z };
+  // Bỏ qua delta không hữu hạn. Mỗi bước vẫn quét dọc trục khi phải giới hạn số bước.
+  if (!Number.isFinite(delta.x) || !Number.isFinite(delta.z)) return result;
+  const steps = Math.min(maxSubsteps, Math.ceil(Math.hypot(delta.x, delta.z) / (radius / 2)));
   if (steps === 0) return result;
 
   const stepX = delta.x / steps;

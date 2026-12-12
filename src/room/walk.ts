@@ -6,6 +6,7 @@ import { getObject } from './registry';
 import { eyeHeight, headBob, moveWithCollision, stepSpeed } from './walk-math';
 
 export { eyeHeight } from './walk-math';
+export const walkFov = 70;
 
 type WalkPoint = { x: number; z: number; yaw: number };
 
@@ -42,6 +43,7 @@ const radius = 0.3;
 const doorReach = 1.5;
 const doorDuration = 400;
 const teleportDuration = 600;
+const aimInterval = 100;
 const lookSensitivity = 0.005;
 const pitchLimit = Math.PI / 2 - 0.12;
 const turnSpeed = 1.8;
@@ -59,8 +61,6 @@ type Gesture = {
   dragged: boolean;
 };
 
-export function createWalk(options: WalkOptions): WalkController;
-export function createWalk(options: WalkOptions, environment: WalkScene): WalkController;
 export function createWalk({
   stage, canvas, camera, reduced, quality, onExit, onSelect, pick, reach,
 }: WalkOptions, environment: WalkScene = {}): WalkController {
@@ -70,6 +70,8 @@ export function createWalk({
   const knob = joystick?.querySelector<HTMLElement>('[data-joystick-knob]');
   const look = stage.querySelector<HTMLElement>('#room-walk-look');
   const hint = stage.querySelector<HTMLElement>('#room-walk-hint');
+  const panel = doc.getElementById('room-panel');
+  const dialogs = doc.getElementsByTagName('dialog');
   const isReduced = environment.isReduced ?? (() => reduced);
   const wake = () => environment.wake?.();
   const doorRoot = environment.doors ?? camera.parent;
@@ -110,12 +112,19 @@ export function createWalk({
   let joystickRadius = 1;
   let aim: { x: number; y: number } | undefined;
   let aimDirty = true;
+  let inspectedAim: typeof aim;
+  let sinceInspect = aimInterval;
+  let canvasRect: DOMRect;
   let hinted = false;
   let hovered: string | null = null;
   let flight: { from: WalkPoint; to: WalkPoint; yawDelta: number; elapsed: number; resolve(): void } | undefined;
 
-  const blocked = () => doc.hidden || doc.body.classList.contains('cr-game-open')
-    || doc.body.classList.contains('nav-open') || doc.querySelector('#room-panel:not([hidden]), dialog[open]') !== null;
+  const blocked = () => {
+    if (doc.hidden || doc.body.classList.contains('cr-game-open') || doc.body.classList.contains('nav-open')
+      || (panel?.isConnected && !panel.hidden)) return true;
+    for (const dialog of dialogs) if (dialog.open) return true;
+    return false;
+  };
   const acceptsInput = () => active && inputEnabled && !flight && !blocked();
 
   const updateView = (moving = false) => {
@@ -149,7 +158,6 @@ export function createWalk({
 
   const showAim = (id: string | null, outOfReach: boolean) => {
     if (hint && hinted !== outOfReach) {
-      hint.hidden = !outOfReach;
       hint.textContent = outOfReach ? 'Get closer' : '';
     }
     hinted = outOfReach;
@@ -160,8 +168,7 @@ export function createWalk({
   };
 
   const inspect = (point: { x: number; y: number } | undefined, select = false) => {
-    const rect = canvas.getBoundingClientRect();
-    const id = pick(point?.x ?? rect.left + rect.width / 2, point?.y ?? rect.top + rect.height / 2);
+    const id = pick(point?.x ?? canvasRect.left + canvasRect.width / 2, point?.y ?? canvasRect.top + canvasRect.height / 2);
     const object = id && getObject(id);
     if (!object || !id) { showAim(null, false); return; }
     const tooFar = Math.hypot(position.x - object.position[0], position.z - object.position[2]) > reach;
@@ -190,6 +197,7 @@ export function createWalk({
     release(gesture);
     aim = undefined;
     aimDirty = true;
+    sinceInspect = aimInterval;
     showAim(null, false);
   };
 
@@ -258,14 +266,14 @@ export function createWalk({
   const bindInput = () => {
     const keyCode = (event: KeyboardEvent) => event.code || keyAliases[event.key.toLowerCase()] || event.key;
     listen(doc, 'keydown', (event: KeyboardEvent) => {
-      if (event.defaultPrevented || blocked()) return;
+      if (event.defaultPrevented || event.ctrlKey || event.altKey || event.metaKey || blocked()) return;
       const element = event.target as Element | null;
       if (element?.closest?.('input, textarea, select, [contenteditable]')) return;
       const code = keyCode(event);
       if (code === 'Escape') {
         event.preventDefault();
         onExit();
-      } else if (acceptsInput() && walkKeys.has(code) && !event.ctrlKey && !event.altKey && !event.metaKey) {
+      } else if (acceptsInput() && walkKeys.has(code)) {
         event.preventDefault();
         keys.add(code);
         wake();
@@ -277,7 +285,11 @@ export function createWalk({
     });
     listen(doc, 'keyup', (event: KeyboardEvent) => { if (keys.delete(keyCode(event))) wake(); });
     listen(win, 'blur', () => { resetInput(); wake(); });
-    listen(win, 'resize', () => { resetInput(); wake(); });
+    listen(win, 'resize', () => {
+      canvasRect = canvas.getBoundingClientRect();
+      resetInput();
+      wake();
+    });
     listen(doc, 'visibilitychange', () => { if (doc.hidden) resetInput(); });
     attachLook(canvas);
     if (look) attachLook(look);
@@ -330,7 +342,8 @@ export function createWalk({
         active = true;
         bindInput();
         canvas.style.touchAction = 'none';
-        camera.fov = 70;
+        canvasRect = canvas.getBoundingClientRect();
+        camera.fov = walkFov;
         camera.zoom = 1;
         camera.updateProjectionMatrix();
       }
@@ -340,8 +353,9 @@ export function createWalk({
       wake();
     },
     update(dt) {
-      if (!active || disposed) return false;
+      if (!active || disposed || !Number.isFinite(dt)) return false;
       const elapsed = MathUtils.clamp(dt, 0, 1_000);
+      sinceInspect += elapsed;
       const seconds = elapsed / 1000;
       let doorsMoving = updateDoors(elapsed);
       let moving = false;
@@ -350,11 +364,11 @@ export function createWalk({
         const { from, to, yawDelta } = flight;
         flight.elapsed += elapsed;
         const finished = isReduced() || flight.elapsed >= teleportDuration;
-        if (finished && isReduced()) relocate(to);
+        if (finished) relocate(to);
         else {
           const t = ease(flight.elapsed / teleportDuration);
           move(MathUtils.lerp(from.x, to.x, t) - position.x, MathUtils.lerp(from.z, to.z, t) - position.z);
-          position.yaw = finished ? to.yaw : from.yaw + yawDelta * t;
+          position.yaw = from.yaw + yawDelta * t;
         }
         aimDirty = true;
         if (finished) settleFlight();
@@ -378,11 +392,15 @@ export function createWalk({
         continuing = moving || Boolean(turn) || (!elapsed && Boolean(right || forward));
       }
       updateView(moving);
-      if (aimDirty && acceptsInput()) {
+      const pendingInspect = aimDirty && acceptsInput();
+      const changedAim = aim?.x !== inspectedAim?.x || aim?.y !== inspectedAim?.y;
+      if (pendingInspect && (changedAim || sinceInspect >= aimInterval)) {
         inspect(aim);
+        inspectedAim = aim;
+        sinceInspect = 0;
         aimDirty = false;
       }
-      return continuing || doorsMoving;
+      return continuing || doorsMoving || (pendingInspect && aimDirty);
     },
     teleport(point, animate) {
       if (!active || disposed) return Promise.resolve();

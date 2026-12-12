@@ -92,6 +92,16 @@
   pointer-events: none;
 }
 
+#room-walk-status:empty, #room-walk-hint:empty {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  border: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+
 #room-walk-joystick, #room-walk-look { display: none; }
 
 html:has(body.room-walk-open), body.room-walk-open {

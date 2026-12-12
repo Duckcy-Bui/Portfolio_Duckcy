@@ -1,4 +1,4 @@
-import { Euler, Group, Matrix4, Quaternion, Vector3, WebGLRenderer } from 'three';
+import { Euler, Group, MathUtils, Matrix4, Quaternion, Vector3, WebGLRenderer } from 'three';
 import { bindRoomUi } from './a11y';
 import { createCameraRig, ease, overviewPose, wallsToHide } from './camera';
 import { createDuckController, type DuckEvent, type DuckState } from './duck';
@@ -8,6 +8,7 @@ import { startRoomIntro } from './intro';
 import { loadModels, type LoadReport } from './loader';
 import { MODEL_URLS } from './models';
 import { createModeMachine, type RoomMode } from './mode';
+import { modePath } from './mode-path';
 import { motionReduced, onMotionChange } from './motion';
 import { createPicker, createRoomHitTest } from './picking';
 import { getObject, ROOM_OBJECTS } from './registry';
@@ -90,6 +91,7 @@ export async function mountRoom(
     const currentTheme = () => themeScene(doc.documentElement.dataset.theme ?? 'dark');
     const parts = createScene({ quality, theme: currentTheme() });
     const { camera, scene } = parts;
+    const overviewFov = camera.fov;
     cleanups.push(() => disposeScene(scene));
     render.shadowMap.enabled = parts.rendererConfig.shadows;
     render.shadowMap.type = parts.rendererConfig.shadowType;
@@ -388,13 +390,20 @@ export async function mountRoom(
       resolution?.addEventListener?.('change', onResolution);
     };
     cleanups.push(() => resolution?.removeEventListener?.('change', onResolution));
-    const resize = () => {
+    let overviewZoom = camera.zoom;
+    let walkBounds: DOMRect;
+    const resizeViewport = () => {
       const width = Math.max(1, stage.clientWidth);
       const height = Math.max(1, stage.clientHeight);
       syncDpr();
       render.setSize(width, height, false);
       camera.aspect = width / height;
-      camera.zoom = walk && !modeFlight ? 1 : Math.min(1.6, camera.aspect / 0.5);
+      overviewZoom = Math.min(1.6, camera.aspect / 0.5);
+      if (walk) walkBounds = canvas.getBoundingClientRect();
+    };
+    const resize = () => {
+      resizeViewport();
+      if (!walk && !modeFlight) camera.zoom = overviewZoom;
       camera.updateProjectionMatrix();
       requestFrame();
     };
@@ -418,18 +427,24 @@ export async function mountRoom(
       closingForMode = true;
       try { ui.close(); } finally { closingForMode = false; }
     };
-    const animateMode = (position: Vector3, rotation: Quaternion, complete: () => void) => {
+    const animateMode = (position: Vector3, rotation: Quaternion, mode: RoomMode, complete: () => void) => {
       const fromPosition = camera.position.clone();
       const fromRotation = camera.quaternion.clone();
+      const fromFov = camera.fov;
+      const fromZoom = camera.zoom;
+      const toFov = mode === 'walk' ? walkModule!.walkFov : overviewFov;
+      const updateLens = (progress: number) => {
+        camera.fov = MathUtils.lerp(fromFov, toFov, progress);
+        camera.zoom = MathUtils.lerp(fromZoom, mode === 'walk' ? 1 : overviewZoom, progress);
+        camera.updateProjectionMatrix();
+      };
       const safeHeight = HOUSE.height + 0.6;
-      const ascending = fromPosition.y < safeHeight && position.y > safeHeight;
-      const descending = position.y < safeHeight && fromPosition.y > safeHeight;
-      const clearanceTime = (safeHeight - fromPosition.y) / (position.y - fromPosition.y);
       let elapsed = 0;
       const finish = () => {
         modeFlight = undefined;
         camera.position.copy(position);
         camera.quaternion.copy(rotation);
+        updateLens(1);
         camera.updateMatrixWorld(true);
         complete();
       };
@@ -439,14 +454,12 @@ export async function mountRoom(
         update(dt) {
           elapsed += dt;
           if (elapsed >= modeFlightDuration) { finish(); return; }
-          const t = ease(elapsed / modeFlightDuration);
-          // Chỉ dịch ngang ở phía trên tường, rồi hạ thẳng xuống điểm vào phòng.
-          let horizontal = t;
-          if (ascending) horizontal = Math.max(0, (t - clearanceTime) / (1 - clearanceTime));
-          else if (descending) horizontal = Math.min(1, t / clearanceTime);
-          camera.position.lerpVectors(fromPosition, position, horizontal);
-          camera.position.y = fromPosition.y + (position.y - fromPosition.y) * t;
+          const progress = elapsed / modeFlightDuration;
+          const { x, y, z } = modePath(fromPosition, position, progress, safeHeight);
+          const t = ease(progress);
+          camera.position.set(x, y, z);
           camera.quaternion.slerpQuaternions(fromRotation, rotation, t);
+          updateLens(t);
           camera.updateMatrixWorld(true);
         },
       };
@@ -468,7 +481,7 @@ export async function mountRoom(
           const position = new Vector3(...pose.position);
           const target = new Vector3(...pose.target);
           const rotation = new Quaternion().setFromRotationMatrix(new Matrix4().lookAt(position, target, camera.up));
-          animateMode(position, rotation, () => {
+          animateMode(position, rotation, mode, () => {
             rig.controls.target.copy(target);
             rig.setEnabled(true);
           });
@@ -478,6 +491,7 @@ export async function mountRoom(
         savedScroll = { left: win.scrollX, top: win.scrollY };
         root.classList.add('room--walk');
         doc.body.classList.add('room-walk-open');
+        walkBounds = canvas.getBoundingClientRect();
         if (enterWalkButton) enterWalkButton.hidden = true;
         if (overviewButton) { overviewButton.hidden = false; overviewButton.focus({ preventScroll: true }); }
         clearHighlight();
@@ -490,7 +504,7 @@ export async function mountRoom(
         pickingRoots.push(walkDoors);
         const controller = walkModule!.createWalk({
           stage, canvas, camera, reduced, quality, onExit: exitWalk, onSelect: ui.open,
-          pick: (x, y) => hitTest(canvas.getBoundingClientRect(), x, y), reach: 3.5,
+          pick: (x, y) => hitTest(walkBounds, x, y), reach: 3.5,
         }, {
           doors: walkDoors, doorMaterial: parts.wall, wake: requestFrame, isReduced: () => reduced,
           onHover: (id) => { hovered = id; updateHighlight(); },
@@ -498,7 +512,7 @@ export async function mountRoom(
         walk = controller;
         const point = room === null ? HOUSE.spawn : doorPoint(room);
         const rotation = new Quaternion().setFromEuler(new Euler(0, point.yaw, 0, 'YXZ'));
-        animateMode(new Vector3(point.x, walkModule!.eyeHeight, point.z), rotation, () => {
+        animateMode(new Vector3(point.x, walkModule!.eyeHeight, point.z), rotation, mode, () => {
           controller.enter(point);
           controller.setInputEnabled(!paused() && !ui.isOpen());
         });
@@ -512,6 +526,7 @@ export async function mountRoom(
           }
           return;
         }
+        const { fov, zoom } = camera;
         walk?.dispose();
         walk = undefined;
         if (walkDoors) {
@@ -526,7 +541,13 @@ export async function mountRoom(
           enterWalkButton.hidden = false;
           if (!disposed) enterWalkButton.focus({ preventScroll: true });
         }
-        if (!disposed) resize();
+        if (!disposed) {
+          // Giữ ống kính Walk làm mốc đầu của chuyến bay lên.
+          resizeViewport();
+          camera.fov = fov;
+          camera.zoom = zoom;
+          camera.updateProjectionMatrix();
+        }
         if (savedScroll) {
           win.scrollTo({ ...savedScroll, behavior: 'instant' });
           savedScroll = undefined;
@@ -539,7 +560,7 @@ export async function mountRoom(
       if (disposed || walk || importingWalk || paused()) return;
       importingWalk = true;
       if (enterWalkButton) enterWalkButton.disabled = true;
-      if (walkStatus) { walkStatus.hidden = true; walkStatus.textContent = ''; }
+      if (walkStatus) walkStatus.textContent = '';
       try {
         walkModule ??= await loadWalk();
         if (disposed || paused()) return;
@@ -547,8 +568,11 @@ export async function mountRoom(
         modes.request('walk', { room: currentRoom });
       } catch {
         if (!disposed) {
-          if (modes.mode() === 'walk') exitWalk();
-          if (walkStatus) { walkStatus.textContent = 'Walk mode could not load.'; walkStatus.hidden = false; }
+          if (modes.mode() === 'walk') {
+            modes.request('overview', { room: currentRoom });
+            modeFlight?.finish();
+          }
+          if (walkStatus) walkStatus.textContent = 'Walk mode could not load.';
         }
       } finally {
         importingWalk = false;
@@ -581,6 +605,8 @@ export async function mountRoom(
     listen(canvas, 'wheel', () => stopIntro(false), true);
     listen(doc, 'keydown', (event) => {
       if ((event as KeyboardEvent).key !== 'Escape' || event.defaultPrevented || paused()) return;
+      const { ctrlKey, altKey, metaKey } = event as KeyboardEvent;
+      if (walk && (ctrlKey || altKey || metaKey)) return;
       if (!intro && (!frames || ui.isOpen())) return;
       if (event.target instanceof win.Element && event.target.closest('input, textarea, select, [contenteditable]')) return;
       // Menu có thể xử lý Escape sau listener này, nên kiểm cả trạng thái mở.

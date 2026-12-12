@@ -12,7 +12,7 @@ afterEach(() => {
 function fixture(reduced = false, from = { x: 0, z: 1, yaw: 0 }) {
   document.body.innerHTML = `<div id="room-stage"><canvas id="room-canvas"></canvas>
     <div id="room-walk-joystick"><span data-joystick-knob></span></div>
-    <div id="room-walk-look"></div><p id="room-walk-hint" hidden></p></div>
+    <div id="room-walk-look"></div><p id="room-walk-hint" role="status"></p></div>
     <aside id="room-panel" hidden></aside>`;
   const stage = document.querySelector<HTMLElement>('#room-stage')!;
   const canvas = stage.querySelector('canvas')!;
@@ -39,8 +39,8 @@ function fixture(reduced = false, from = { x: 0, z: 1, yaw: 0 }) {
   return { controller, canvas, joystick, look, hint, camera, doors, onExit, onSelect, pick, wake };
 }
 
-function key(code: string, type = 'keydown', target: EventTarget = document) {
-  const event = new KeyboardEvent(type, { code, key: code, bubbles: true, cancelable: true });
+function key(code: string, type = 'keydown', target: EventTarget = document, modifiers: KeyboardEventInit = {}) {
+  const event = new KeyboardEvent(type, { code, key: code, bubbles: true, cancelable: true, ...modifiers });
   target.dispatchEvent(event);
   return event;
 }
@@ -117,6 +117,8 @@ describe('Walk controller', () => {
 
   it('selects a visible object within reach, but shows Get closer for a distant one', () => {
     const { controller, canvas, onSelect, pick, hint } = fixture(true);
+    expect(hint.getAttribute('role')).toBe('status');
+    expect(hint.hidden).toBe(false);
     pick.mockReturnValue('duck');
     pointer(canvas, 'pointerdown', 1, 200, 300, 'mouse');
     pointer(canvas, 'pointerup', 1, 200, 300, 'mouse');
@@ -127,7 +129,8 @@ describe('Walk controller', () => {
     pick.mockReturnValue('theme-lamp');
     key('Enter');
     expect(onSelect).toHaveBeenCalledExactlyOnceWith('theme-lamp');
-    expect(hint.hidden).toBe(true);
+    expect(hint.hidden).toBe(false);
+    expect(hint.textContent).toBe('');
     controller.setInputEnabled(false);
     key('Enter');
     expect(onSelect).toHaveBeenCalledOnce();
@@ -188,6 +191,180 @@ describe('Walk controller', () => {
     controller.dispose();
     await flight;
     expect(controller.update(300)).toBe(false);
+  });
+
+  it('lands exactly at the animated destination across a wall', async () => {
+    const { controller, camera } = fixture(false, { x: 0, z: 1, yaw: 0 });
+    const destination = house.doorPoint('skills');
+    const flight = controller.teleport(destination, true);
+    controller.update(300);
+    expect(controller.position()).not.toEqual(destination);
+    controller.update(300);
+    await flight;
+    expect(controller.position()).toEqual(destination);
+    expect(camera.position.toArray()).toEqual([destination.x, 1.55, destination.z]);
+  });
+
+  it('rejects movement, selection and look input during a teleport', async () => {
+    const { controller, canvas, onSelect, pick } = fixture(false);
+    pick.mockReturnValue('theme-lamp');
+    const target = { x: 0, z: 0, yaw: 0 };
+    const flight = controller.teleport(target, true);
+    expect(key('KeyW').defaultPrevented).toBe(false);
+    expect(key('Enter').defaultPrevented).toBe(false);
+    pointer(canvas, 'pointerdown', 2, 150, 150);
+    pointer(canvas, 'pointerup', 2, 150, 150);
+    expect(onSelect).not.toHaveBeenCalled();
+    controller.update(600);
+    await flight;
+    controller.update(100);
+    expect(controller.position()).toEqual(target);
+  });
+
+  it('releases held keys and both pointers when input is disabled', () => {
+    const { controller, joystick, look } = fixture(true);
+    key('KeyW');
+    pointer(joystick, 'pointerdown', 11, 40, 0);
+    pointer(look, 'pointerdown', 22, 200, 180);
+    const before = controller.position();
+    controller.setInputEnabled(false);
+    expect(joystick.releasePointerCapture).toHaveBeenCalledWith(11);
+    expect(look.releasePointerCapture).toHaveBeenCalledWith(22);
+    controller.setInputEnabled(true);
+    controller.update(100);
+    expect(controller.position()).toEqual(before);
+  });
+
+  it.each(['input', 'textarea', 'select', 'editable'])('ignores Walk commands from %s', (tag) => {
+    const { controller, onExit, onSelect, pick } = fixture(true);
+    pick.mockReturnValue('theme-lamp');
+    const field = document.createElement(tag === 'editable' ? 'div' : tag);
+    if (tag === 'editable') field.setAttribute('contenteditable', 'true');
+    document.body.append(field);
+    for (const code of ['KeyW', 'Escape', 'Enter']) expect(key(code, 'keydown', field).defaultPrevented).toBe(false);
+    controller.update(100);
+    expect(controller.position().z).toBe(1);
+    expect(onExit).not.toHaveBeenCalled();
+    expect(onSelect).not.toHaveBeenCalled();
+  });
+
+  it.each(['ctrlKey', 'altKey', 'metaKey'] as const)('ignores shortcuts with %s held', (modifier) => {
+    const { controller, onExit, onSelect, pick } = fixture(true);
+    pick.mockReturnValue('theme-lamp');
+    for (const code of ['KeyW', 'Escape', 'Enter']) {
+      expect(key(code, 'keydown', document, { [modifier]: true }).defaultPrevented).toBe(false);
+    }
+    controller.update(100);
+    expect(controller.position().z).toBe(1);
+    expect(onExit).not.toHaveBeenCalled();
+    expect(onSelect).not.toHaveBeenCalled();
+  });
+
+  it.each([['KeyQ', 0.36], ['KeyE', -0.36]] as const)('turns %s in the expected direction', (code, yaw) => {
+    const { controller } = fixture(true);
+    key(code);
+    controller.update(200);
+    expect(controller.position()).toEqual({ x: 0, z: 1, yaw: expect.closeTo(yaw) });
+  });
+
+  it('normalizes diagonal walking speed', () => {
+    const { controller } = fixture(true);
+    key('KeyW');
+    key('KeyD');
+    controller.update(200);
+    const { x, z } = controller.position();
+    expect(x).toBeCloseTo(0.36 / Math.SQRT2);
+    expect(1 - z).toBeCloseTo(x);
+  });
+
+  it('clamps large finite frame intervals to one second', () => {
+    const { controller } = fixture(true);
+    key('KeyQ');
+    controller.update(10_000);
+    expect(controller.position().yaw).toBeCloseTo(1.8);
+  });
+
+  it.each([NaN, Infinity, -Infinity])('ignores non-finite frame interval %s', (dt) => {
+    const { controller, camera, doors, pick } = fixture(false, { x: 0, z: -1.25, yaw: 0 });
+    const door = doors.getObjectByName('door-duckcy')!;
+    const start = camera.position.clone();
+    key('KeyQ');
+    expect(controller.update(dt)).toBe(false);
+    expect(camera.position.equals(start)).toBe(true);
+    expect(controller.position().yaw).toBe(0);
+    expect(door.position.x).toBe(0);
+    expect(pick).not.toHaveBeenCalled();
+    controller.update(200);
+    expect(door.position.x).toBeCloseTo(0.6);
+  });
+
+  it('clears held input when the document becomes hidden', () => {
+    const { controller, look } = fixture(true);
+    const visibility = vi.spyOn(document, 'hidden', 'get').mockReturnValue(false);
+    key('KeyW');
+    pointer(look, 'pointerdown', 22, 200, 180);
+    visibility.mockReturnValue(true);
+    document.dispatchEvent(new Event('visibilitychange'));
+    visibility.mockReturnValue(false);
+    controller.update(100);
+    expect(look.releasePointerCapture).toHaveBeenCalledExactlyOnceWith(22);
+    expect(controller.position().z).toBe(1);
+  });
+
+  it('returns to eye height when walking stops', () => {
+    const { controller, camera } = fixture();
+    key('KeyW');
+    controller.update(100);
+    expect(camera.position.y).not.toBe(1.55);
+    key('KeyW', 'keyup');
+    controller.update(100);
+    expect(camera.position.y).toBe(1.55);
+  });
+
+  it('releases the captured look gesture on pointerup', () => {
+    const { controller, look } = fixture(true);
+    pointer(look, 'pointerdown', 22, 200, 180);
+    pointer(look, 'pointermove', 22, 240, 180);
+    pointer(look, 'pointerup', 22, 240, 180);
+    expect(look.releasePointerCapture).toHaveBeenCalledExactlyOnceWith(22);
+    const { yaw } = controller.position();
+    pointer(look, 'pointermove', 22, 280, 180);
+    expect(controller.position().yaw).toBe(yaw);
+  });
+
+  it('throttles stationary crosshair checks, checks new aim immediately and refreshes bounds on resize', () => {
+    const { controller, canvas, pick } = fixture(true);
+    const rect = vi.mocked(canvas.getBoundingClientRect);
+    key('KeyQ');
+    for (let frame = 0; frame < 10; frame++) controller.update(10);
+    expect(pick).toHaveBeenCalledExactlyOnceWith(200, 300);
+    controller.update(10);
+    expect(pick).toHaveBeenCalledTimes(2);
+    expect(rect).toHaveBeenCalledOnce();
+
+    pointer(canvas, 'pointermove', 1, 110, 120);
+    controller.update(10);
+    expect(pick).toHaveBeenLastCalledWith(110, 120);
+    rect.mockReturnValue(new DOMRect(10, 20, 200, 100));
+    window.dispatchEvent(new Event('resize'));
+    controller.update(10);
+    expect(rect).toHaveBeenCalledTimes(2);
+    expect(pick).toHaveBeenLastCalledWith(110, 70);
+  });
+
+  it('blocks open dialogs added after Walk starts without querying on every frame', () => {
+    const { controller } = fixture(true);
+    const query = vi.spyOn(document, 'querySelector');
+    const dialog = document.createElement('dialog');
+    key('KeyW');
+    document.body.append(dialog);
+    dialog.open = true;
+    controller.update(100);
+    expect(controller.position().z).toBe(1);
+    dialog.remove();
+    controller.update(100);
+    expect(controller.position().z).toBeCloseTo(0.82);
+    expect(query).not.toHaveBeenCalled();
   });
 
   it('releases pointers and removes keyboard input when disposed', () => {

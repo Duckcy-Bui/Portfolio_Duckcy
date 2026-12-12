@@ -13,6 +13,26 @@ function clearance({ x, z }: { x: number; z: number }, rect: Rect): number {
 }
 
 describe('Walk collision', () => {
+  it.each([NaN, Infinity, -Infinity])('keeps the position for non-finite delta %s', (bad) => {
+    const start = { x: 0, z: 1 };
+    expect(moveWithCollision(start, { x: bad, z: 0.5 }, radius, rects)).toEqual(start);
+    expect(moveWithCollision(start, { x: 0.5, z: bad }, radius, rects)).toEqual(start);
+  });
+
+  it('bounds the substeps for an enormous delta and still clips against a wall', () => {
+    const wall = { minX: 1, maxX: 2, minZ: -20, maxZ: 20 };
+    let probes = 0;
+    const next = moveWithCollision({ x: 0, z: 0 }, { x: 1e9, z: 0 }, radius, [{
+      ...wall,
+      get minX() {
+        if (++probes > 200) throw new Error('Too many collision substeps');
+        return wall.minX;
+      },
+    }]);
+    expect(next.x).toBeCloseTo(0.7);
+    expect(next.z).toBe(0);
+  });
+
   it.each([0.2, 1])('does not cross the Duckcy west wall with a %ss step', (seconds) => {
     const start = { x: -2.1, z: -5 };
     const next = moveWithCollision(start, { x: -stepSpeed * seconds, z: 0 }, radius, rects);
