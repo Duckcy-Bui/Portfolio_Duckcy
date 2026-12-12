@@ -1,0 +1,432 @@
+import { BoxGeometry, MathUtils, Mesh, MeshStandardMaterial, type Group, type Material, type PerspectiveCamera } from 'three';
+import { ease } from './camera';
+import type { Quality } from './gate';
+import { HOUSE, HOUSE_DOOR_HEIGHT, obstacleRects } from './house';
+import { getObject } from './registry';
+import { eyeHeight, headBob, moveWithCollision, stepSpeed } from './walk-math';
+
+export { eyeHeight } from './walk-math';
+
+type WalkPoint = { x: number; z: number; yaw: number };
+
+interface WalkOptions {
+  stage: HTMLElement;
+  canvas: HTMLCanvasElement;
+  camera: PerspectiveCamera;
+  reduced: boolean;
+  quality: Quality;
+  onExit(): void;
+  onSelect(id: string): void;
+  pick(clientX: number, clientY: number): string | null;
+  reach: number;
+}
+
+interface WalkScene {
+  doors?: Group;
+  doorMaterial?: Material;
+  wake?(): void;
+  onHover?(id: string | null): void;
+  isReduced?(): boolean;
+}
+
+interface WalkController {
+  enter(from: { x: number; z: number; yaw: number }): void;
+  update(dt: number): boolean;
+  teleport(point: { x: number; z: number; yaw: number }, animate: boolean): Promise<void>;
+  setInputEnabled(enabled: boolean): void;
+  position(): { x: number; z: number; yaw: number };
+  dispose(): void;
+}
+
+const radius = 0.3;
+const doorReach = 1.5;
+const doorDuration = 400;
+const teleportDuration = 600;
+const lookSensitivity = 0.005;
+const pitchLimit = Math.PI / 2 - 0.12;
+const turnSpeed = 1.8;
+const walkKeys = new Set(['KeyW', 'KeyA', 'KeyS', 'KeyD', 'KeyQ', 'KeyE', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight']);
+const keyAliases: Record<string, string> = { w: 'KeyW', a: 'KeyA', s: 'KeyS', d: 'KeyD', q: 'KeyQ', e: 'KeyE' };
+
+type Gesture = {
+  id: number;
+  element: HTMLElement;
+  x: number;
+  y: number;
+  startX: number;
+  startY: number;
+  startedAt: number;
+  dragged: boolean;
+};
+
+export function createWalk(options: WalkOptions): WalkController;
+export function createWalk(options: WalkOptions, environment: WalkScene): WalkController;
+export function createWalk({
+  stage, canvas, camera, reduced, quality, onExit, onSelect, pick, reach,
+}: WalkOptions, environment: WalkScene = {}): WalkController {
+  const doc = stage.ownerDocument;
+  const win = doc.defaultView;
+  const joystick = stage.querySelector<HTMLElement>('#room-walk-joystick');
+  const knob = joystick?.querySelector<HTMLElement>('[data-joystick-knob]');
+  const look = stage.querySelector<HTMLElement>('#room-walk-look');
+  const hint = stage.querySelector<HTMLElement>('#room-walk-hint');
+  const isReduced = environment.isReduced ?? (() => reduced);
+  const wake = () => environment.wake?.();
+  const doorRoot = environment.doors ?? camera.parent;
+  const ownMaterial = environment.doorMaterial ? undefined : new MeshStandardMaterial({ color: '#786957', roughness: 0.88 });
+  const material = environment.doorMaterial ?? ownMaterial!;
+  const doors = HOUSE.doors.map(({ id, center: [x, z], width, axis }) => {
+    const halfWidth = width / 2;
+    const halfWall = HOUSE.wallThickness / 2;
+    const alongX = axis === 'x';
+    const mesh = new Mesh(new BoxGeometry(alongX ? width : HOUSE.wallThickness, HOUSE_DOOR_HEIGHT, alongX ? HOUSE.wallThickness : width), material);
+    mesh.name = id;
+    mesh.position.set(x, HOUSE_DOOR_HEIGHT / 2, z);
+    mesh.castShadow = quality.shadows;
+    mesh.receiveShadow = quality.shadows;
+    doorRoot?.add(mesh);
+    const rect = alongX
+      ? { minX: x - halfWidth, maxX: x + halfWidth, minZ: z - halfWall, maxZ: z + halfWall }
+      : { minX: x - halfWall, maxX: x + halfWall, minZ: z - halfWidth, maxZ: z + halfWidth };
+    return { mesh, rect, x, z, axis, width, progress: 0 };
+  });
+  const obstacles = [...obstacleRects(), ...doors.map(({ rect }) => rect)];
+
+  const keys = new Set<string>();
+  const cleanups: Array<() => void> = [];
+  const position: WalkPoint = { ...HOUSE.spawn };
+  const originalFov = camera.fov;
+  const originalZoom = camera.zoom;
+  const originalTouchAction = canvas.style.touchAction;
+  let active = false;
+  let disposed = false;
+  let inputEnabled = true;
+  let pitch = 0;
+  let distance = 0;
+  let joystickDrag: Gesture | undefined;
+  let lookDrag: Gesture | undefined;
+  let joystickX = 0;
+  let joystickY = 0;
+  let joystickRadius = 1;
+  let aim: { x: number; y: number } | undefined;
+  let aimDirty = true;
+  let hinted = false;
+  let hovered: string | null = null;
+  let flight: { from: WalkPoint; to: WalkPoint; yawDelta: number; elapsed: number; resolve(): void } | undefined;
+
+  const blocked = () => doc.hidden || doc.body.classList.contains('cr-game-open')
+    || doc.body.classList.contains('nav-open') || doc.querySelector('#room-panel:not([hidden]), dialog[open]') !== null;
+  const acceptsInput = () => active && inputEnabled && !flight && !blocked();
+
+  const updateView = (moving = false) => {
+    const y = eyeHeight + (moving ? headBob(distance, isReduced()) : 0);
+    if (camera.position.x === position.x && camera.position.y === y && camera.position.z === position.z
+      && camera.rotation.order === 'YXZ' && camera.rotation.x === pitch && camera.rotation.y === position.yaw && camera.rotation.z === 0) return;
+    camera.position.set(position.x, y, position.z);
+    camera.rotation.set(pitch, position.yaw, 0, 'YXZ');
+    camera.updateMatrixWorld(true);
+  };
+
+  const updateDoors = (dt: number) => {
+    let animating = false;
+    for (const door of doors) {
+      const goal = Math.hypot(position.x - door.x, position.z - door.z) <= doorReach ? 1 : 0;
+      const progress = isReduced() ? goal : door.progress + MathUtils.clamp(goal - door.progress, -dt / doorDuration, dt / doorDuration);
+      if (door.progress !== progress) {
+        door.progress = progress;
+        const offset = progress * door.width;
+        door.mesh.position[door.axis] = (door.axis === 'x' ? door.x : door.z) + offset;
+        door.mesh.updateWorldMatrix(true, false);
+        // Chỉ phần lá cửa còn nằm trong ô cửa là vật cản bổ sung.
+        if (door.axis === 'x') door.rect.minX = door.x - door.width / 2 + offset;
+        else door.rect.minZ = door.z - door.width / 2 + offset;
+        aimDirty = true;
+      }
+      if (progress !== goal) animating = true;
+    }
+    return animating;
+  };
+
+  const showAim = (id: string | null, outOfReach: boolean) => {
+    if (hint && hinted !== outOfReach) {
+      hint.hidden = !outOfReach;
+      hint.textContent = outOfReach ? 'Get closer' : '';
+    }
+    hinted = outOfReach;
+    if (id !== hovered) {
+      hovered = id;
+      environment.onHover?.(id);
+    }
+  };
+
+  const inspect = (point: { x: number; y: number } | undefined, select = false) => {
+    const rect = canvas.getBoundingClientRect();
+    const id = pick(point?.x ?? rect.left + rect.width / 2, point?.y ?? rect.top + rect.height / 2);
+    const object = id && getObject(id);
+    if (!object || !id) { showAim(null, false); return; }
+    const tooFar = Math.hypot(position.x - object.position[0], position.z - object.position[2]) > reach;
+    showAim(tooFar ? null : id, tooFar);
+    if (select && !tooFar) onSelect(id);
+  };
+
+  const release = (gesture: Gesture | undefined) => {
+    if (!gesture) return;
+    try {
+      if (gesture.element.hasPointerCapture?.(gesture.id) !== false) gesture.element.releasePointerCapture?.(gesture.id);
+    } catch { /* Con trỏ đã bị trình duyệt hủy. */ }
+  };
+  const resetJoystick = () => {
+    const gesture = joystickDrag;
+    joystickDrag = undefined;
+    joystickX = joystickY = 0;
+    if (knob) knob.style.transform = '';
+    release(gesture);
+  };
+  const resetInput = () => {
+    keys.clear();
+    resetJoystick();
+    const gesture = lookDrag;
+    lookDrag = undefined;
+    release(gesture);
+    aim = undefined;
+    aimDirty = true;
+    showAim(null, false);
+  };
+
+  const listen = (target: EventTarget | null | undefined, type: string, handler: (event: never) => void) => {
+    target?.addEventListener(type, handler as EventListener);
+    cleanups.push(() => target?.removeEventListener(type, handler as EventListener));
+  };
+  const startGesture = (event: PointerEvent, element: HTMLElement): Gesture => {
+    try { element.setPointerCapture?.(event.pointerId); } catch { /* Con trỏ có thể đã được nhả. */ }
+    event.preventDefault();
+    return { id: event.pointerId, element, x: event.clientX, y: event.clientY, startX: event.clientX, startY: event.clientY, startedAt: event.timeStamp, dragged: false };
+  };
+  const steer = (event: PointerEvent) => {
+    if (!joystickDrag || event.pointerId !== joystickDrag.id) return;
+    joystickX = (event.clientX - joystickDrag.startX) / joystickRadius;
+    joystickY = (event.clientY - joystickDrag.startY) / joystickRadius;
+    const length = Math.max(1, Math.hypot(joystickX, joystickY));
+    joystickX /= length;
+    joystickY /= length;
+    if (knob) knob.style.transform = `translate(${joystickX * joystickRadius}px, ${joystickY * joystickRadius}px)`;
+    wake();
+  };
+
+  const attachLook = (element: HTMLElement) => {
+    listen(element, 'pointerdown', (event: PointerEvent) => {
+      if (!acceptsInput() || lookDrag || event.pointerId === joystickDrag?.id || event.button !== 0) return;
+      lookDrag = startGesture(event, element);
+      aim = { x: event.clientX, y: event.clientY };
+      aimDirty = true;
+      wake();
+    });
+    listen(element, 'pointermove', (event: PointerEvent) => {
+      if (!acceptsInput()) return;
+      const gesture = lookDrag;
+      if (gesture && (gesture.id !== event.pointerId || gesture.element !== element)) return;
+      if (gesture) {
+        const dragged = Math.hypot(event.clientX - gesture.startX, event.clientY - gesture.startY) > 5;
+        if (dragged || gesture.dragged) {
+          position.yaw -= (event.clientX - gesture.x) * lookSensitivity;
+          pitch = MathUtils.clamp(pitch - (event.clientY - gesture.y) * lookSensitivity, -pitchLimit, pitchLimit);
+          gesture.dragged = true;
+          gesture.x = event.clientX;
+          gesture.y = event.clientY;
+        }
+      }
+      aim = gesture?.dragged ? undefined : { x: event.clientX, y: event.clientY };
+      aimDirty = true;
+      wake();
+    });
+    const end = (event: PointerEvent) => {
+      const gesture = lookDrag;
+      if (!gesture || gesture.id !== event.pointerId || gesture.element !== element) return;
+      lookDrag = undefined;
+      release(gesture);
+      if (event.type === 'pointerup' && !gesture.dragged && !joystickDrag && acceptsInput()
+        && event.timeStamp - gesture.startedAt <= 250
+        && Math.hypot(event.clientX - gesture.startX, event.clientY - gesture.startY) <= 5) {
+        inspect({ x: event.clientX, y: event.clientY }, true);
+      }
+      aimDirty = true;
+      wake();
+    };
+    for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) listen(element, type, end);
+  };
+
+  const bindInput = () => {
+    const keyCode = (event: KeyboardEvent) => event.code || keyAliases[event.key.toLowerCase()] || event.key;
+    listen(doc, 'keydown', (event: KeyboardEvent) => {
+      if (event.defaultPrevented || blocked()) return;
+      const element = event.target as Element | null;
+      if (element?.closest?.('input, textarea, select, [contenteditable]')) return;
+      const code = keyCode(event);
+      if (code === 'Escape') {
+        event.preventDefault();
+        onExit();
+      } else if (acceptsInput() && walkKeys.has(code) && !event.ctrlKey && !event.altKey && !event.metaKey) {
+        event.preventDefault();
+        keys.add(code);
+        wake();
+      } else if (code === 'Enter' && acceptsInput() && !event.repeat && !element?.closest?.('button, a[href]')) {
+        event.preventDefault();
+        inspect(undefined, true);
+        wake();
+      }
+    });
+    listen(doc, 'keyup', (event: KeyboardEvent) => { if (keys.delete(keyCode(event))) wake(); });
+    listen(win, 'blur', () => { resetInput(); wake(); });
+    listen(win, 'resize', () => { resetInput(); wake(); });
+    listen(doc, 'visibilitychange', () => { if (doc.hidden) resetInput(); });
+    attachLook(canvas);
+    if (look) attachLook(look);
+    listen(canvas, 'pointerleave', () => {
+      if (!lookDrag) { aim = undefined; aimDirty = true; wake(); }
+    });
+    if (joystick) {
+      listen(joystick, 'pointerdown', (event: PointerEvent) => {
+        if (!acceptsInput() || joystickDrag || event.pointerType === 'mouse' || event.pointerId === lookDrag?.id) return;
+        joystickDrag = startGesture(event, joystick);
+        const rect = joystick.getBoundingClientRect();
+        joystickDrag.startX = rect.left + rect.width / 2;
+        joystickDrag.startY = rect.top + rect.height / 2;
+        joystickRadius = Math.max(1, Math.min(rect.width, rect.height) / 2);
+        steer(event);
+      });
+      listen(joystick, 'pointermove', steer);
+      for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) {
+        listen(joystick, type, (event: PointerEvent) => {
+          if (event.pointerId === joystickDrag?.id) { resetJoystick(); wake(); }
+        });
+      }
+    }
+  };
+
+  const settleFlight = () => {
+    const stopped = flight;
+    flight = undefined;
+    stopped?.resolve();
+  };
+  const relocate = (point: WalkPoint) => {
+    Object.assign(position, point);
+    pitch = distance = 0;
+    aimDirty = true;
+    updateView();
+    updateDoors(0);
+  };
+  const move = (x: number, z: number) => {
+    const next = moveWithCollision(position, { x, z }, radius, obstacles);
+    const travel = Math.hypot(next.x - position.x, next.z - position.z);
+    position.x = next.x;
+    position.z = next.z;
+    return travel;
+  };
+
+  return {
+    enter(from) {
+      if (disposed) return;
+      if (!active) {
+        active = true;
+        bindInput();
+        canvas.style.touchAction = 'none';
+        camera.fov = 70;
+        camera.zoom = 1;
+        camera.updateProjectionMatrix();
+      }
+      settleFlight();
+      resetInput();
+      relocate(from);
+      wake();
+    },
+    update(dt) {
+      if (!active || disposed) return false;
+      const elapsed = MathUtils.clamp(dt, 0, 1_000);
+      const seconds = elapsed / 1000;
+      let doorsMoving = updateDoors(elapsed);
+      let moving = false;
+      let continuing = false;
+      if (flight) {
+        const { from, to, yawDelta } = flight;
+        flight.elapsed += elapsed;
+        const finished = isReduced() || flight.elapsed >= teleportDuration;
+        if (finished && isReduced()) relocate(to);
+        else {
+          const t = ease(flight.elapsed / teleportDuration);
+          move(MathUtils.lerp(from.x, to.x, t) - position.x, MathUtils.lerp(from.z, to.z, t) - position.z);
+          position.yaw = finished ? to.yaw : from.yaw + yawDelta * t;
+        }
+        aimDirty = true;
+        if (finished) settleFlight();
+        else continuing = true;
+        doorsMoving = updateDoors(0) || doorsMoving;
+      } else if (acceptsInput()) {
+        const right = Number(keys.has('KeyD') || keys.has('ArrowRight')) - Number(keys.has('KeyA') || keys.has('ArrowLeft')) + joystickX;
+        const forward = Number(keys.has('KeyW') || keys.has('ArrowUp')) - Number(keys.has('KeyS') || keys.has('ArrowDown')) - joystickY;
+        const turn = Number(keys.has('KeyQ')) - Number(keys.has('KeyE'));
+        const stride = stepSpeed * seconds / Math.max(1, Math.hypot(right, forward));
+        if (turn) position.yaw += turn * turnSpeed * seconds;
+        if (right || forward) {
+          const sin = Math.sin(position.yaw);
+          const cos = Math.cos(position.yaw);
+          const travel = move((right * cos - forward * sin) * stride, (-right * sin - forward * cos) * stride);
+          moving = travel > 0;
+          distance += travel;
+          if (moving) doorsMoving = updateDoors(0) || doorsMoving;
+        }
+        if (moving || turn) aimDirty = true;
+        continuing = moving || Boolean(turn) || (!elapsed && Boolean(right || forward));
+      }
+      updateView(moving);
+      if (aimDirty && acceptsInput()) {
+        inspect(aim);
+        aimDirty = false;
+      }
+      return continuing || doorsMoving;
+    },
+    teleport(point, animate) {
+      if (!active || disposed) return Promise.resolve();
+      settleFlight();
+      resetInput();
+      if (!animate || isReduced()) {
+        relocate(point);
+        wake();
+        return Promise.resolve();
+      }
+      const from = { ...position };
+      const to = { ...point };
+      const yawDelta = Math.atan2(Math.sin(to.yaw - from.yaw), Math.cos(to.yaw - from.yaw));
+      return new Promise<void>((resolve) => {
+        flight = { from, to, yawDelta, elapsed: 0, resolve };
+        wake();
+      });
+    },
+    setInputEnabled(enabled) {
+      if (enabled === inputEnabled) return;
+      inputEnabled = enabled;
+      if (!enabled) resetInput();
+      else aimDirty = true;
+      wake();
+    },
+    position: () => ({ ...position }),
+    dispose() {
+      if (disposed) return;
+      disposed = true;
+      settleFlight();
+      for (const cleanup of cleanups.splice(0)) cleanup();
+      resetInput();
+      for (const { mesh } of doors) {
+        mesh.removeFromParent();
+        mesh.geometry.dispose();
+      }
+      ownMaterial?.dispose();
+      if (active) {
+        canvas.style.touchAction = originalTouchAction;
+        camera.fov = originalFov;
+        camera.zoom = originalZoom;
+        camera.updateProjectionMatrix();
+      }
+      active = false;
+    },
+  };
+}

@@ -66,6 +66,112 @@
 
 #room-stage[hidden] + #room-chips { display: none; }
 
+#room-view-controls {
+  position: absolute;
+  z-index: 2;
+  inset: 0.75rem 0.75rem auto auto;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 0.375rem;
+}
+
+#room-walk-status, #room-walk-hint {
+  margin: 0;
+  padding: 0.375rem 0.625rem;
+  border: 1px solid var(--stroke-strong);
+  border-radius: 0.5rem;
+  color: var(--text);
+  background: var(--bg);
+}
+
+#room-walk-hint {
+  position: absolute;
+  inset: auto auto 27% 50%;
+  transform: translateX(-50%);
+  pointer-events: none;
+}
+
+#room-walk-joystick, #room-walk-look { display: none; }
+
+html:has(body.room-walk-open), body.room-walk-open {
+  overflow: hidden;
+  overscroll-behavior: none;
+}
+
+body.room-walk-open .site-header,
+body.room-walk-open #chatbot-fab,
+body.room-walk-open #chatbot-fab-tooltip { display: none; }
+
+.room--walk > h1, .room--walk > #room-loading { visibility: hidden; }
+
+.room--walk #room-stage {
+  position: fixed;
+  z-index: 25;
+  inset: 0;
+  height: 100svh;
+  border: 0;
+  border-radius: 0;
+}
+
+.room--walk #room-chips {
+  position: fixed;
+  z-index: 27;
+  inset: auto 0.75rem calc(0.75rem + env(safe-area-inset-bottom));
+  pointer-events: none;
+}
+
+.room--walk #room-chips button { pointer-events: auto; }
+
+.room--walk #room-list:focus-within {
+  position: fixed;
+  z-index: 29;
+  inset: auto 0.75rem 7rem;
+  max-height: 48svh;
+  padding: 0.75rem;
+  overflow: auto;
+  background: var(--bg);
+}
+
+@media (any-pointer: coarse) {
+  .room--walk #room-walk-joystick, .room--walk #room-walk-look {
+    position: absolute;
+    z-index: 1;
+    display: grid;
+    place-items: center;
+    touch-action: none;
+    user-select: none;
+  }
+
+  .room--walk #room-walk-joystick {
+    inset: auto auto calc(8rem + env(safe-area-inset-bottom)) 1.25rem;
+    width: clamp(4.5rem, 24vw, 7rem);
+    aspect-ratio: 1;
+    border: 1px solid var(--stroke-strong);
+    border-radius: 50%;
+    background: var(--bg-soft);
+  }
+
+  .room--walk #room-walk-look { inset: 18% 0 8rem 50%; }
+  .room--walk #room-walk-look span {
+    align-self: end;
+    justify-self: end;
+    margin: 0.75rem;
+    padding: 0.25rem 0.5rem;
+    border-radius: 0.5rem;
+    background: var(--bg-soft);
+  }
+
+  [data-joystick-knob] {
+    position: absolute;
+    width: 35%;
+    aspect-ratio: 1;
+    border: 1px solid var(--accent);
+    border-radius: 50%;
+    pointer-events: none;
+  }
+}
+
 #room-list {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 19rem), 1fr));
@@ -98,7 +204,7 @@
   border-radius: 0.75rem;
 }
 
-#room-list button, #room-chips button, #room-panel-close, #room-panel-actions button {
+#room-list button, #room-chips button, #room-view-controls button, #room-panel-close, #room-panel-actions button {
   min-height: 2.75rem;
   padding: 0.375rem 0.625rem;
   color: var(--text);

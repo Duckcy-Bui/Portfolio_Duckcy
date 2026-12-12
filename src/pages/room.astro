@@ -21,6 +21,14 @@ const roomJson = serializeRoomData(content);
     <div id="room-stage" hidden>
       <canvas id="room-canvas" aria-hidden="true"></canvas>
       <div id="room-hover-label" aria-hidden="true" hidden></div>
+      <div id="room-view-controls" role="group" aria-label="View mode">
+        <button type="button" data-room-mode="walk">Walk</button>
+        <button type="button" data-room-mode="overview" hidden>Overview</button>
+        <p id="room-walk-status" role="status" hidden></p>
+      </div>
+      <p id="room-walk-hint" role="status" hidden></p>
+      <div id="room-walk-joystick" role="group" aria-label="Move"><span>Move</span><span data-joystick-knob aria-hidden="true"></span></div>
+      <div id="room-walk-look" role="group" aria-label="Look"><span>Look</span></div>
     </div>
     <nav id="room-chips" aria-label="Rooms">
       <button type="button" data-room="hall">Hall</button>

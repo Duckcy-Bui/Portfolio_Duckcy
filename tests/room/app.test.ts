@@ -9,12 +9,13 @@ import { buildRoomContent } from '../../src/room/content';
 import * as duckAnimation from '../../src/room/duck';
 import * as roomLoader from '../../src/room/loader';
 import type { ParseModel } from '../../src/room/loader';
-import { HOUSE } from '../../src/room/house';
+import { doorPoint, HOUSE } from '../../src/room/house';
 import { MODEL_URLS } from '../../src/room/models';
 import { idFromObject } from '../../src/room/picking';
 import { getObject, ROOM_OBJECTS } from '../../src/room/registry';
 import * as roomScene from '../../src/room/scene';
 import { themeScene } from '../../src/room/theme-scene';
+import * as walkModule from '../../src/room/walk';
 import { roomGlb } from '../e2e/fixtures/room-glb';
 import { animatedDuckGlb } from './duck-glb';
 
@@ -115,6 +116,16 @@ describe('mountRoom', () => {
     return root.querySelector<HTMLElement>('#room-chips')!;
   }
 
+  function addWalkControls() {
+    const source = readFileSync('src/pages/room.astro', 'utf8');
+    const markup = source.match(/(<div id="room-view-controls"[\s\S]*?)<\/div>\s*<nav id="room-chips"/)?.[1];
+    expect(markup, 'room.astro Walk controls').toBeDefined();
+    root.querySelector('#room-stage')!.insertAdjacentHTML('beforeend', markup!);
+    const enter = root.querySelector<HTMLButtonElement>('[data-room-mode="walk"]')!;
+    const exit = root.querySelector<HTMLButtonElement>('[data-room-mode="overview"]')!;
+    return { enter, exit, status: root.querySelector<HTMLElement>('#room-walk-status')! };
+  }
+
   function sendPointer(type: string, { x, y }: { x: number; y: number }, pointerType = 'mouse') {
     const event = Object.assign(new MouseEvent(type, { clientX: x, clientY: y, button: 0, cancelable: true }), {
       pointerId: 1, pointerType, isPrimary: true,
@@ -203,6 +214,7 @@ describe('mountRoom', () => {
     vi.spyOn(window, 'devicePixelRatio', 'get').mockReturnValue(3);
     history.replaceState(null, '', '/room/');
     localStorage.setItem(introKey, '1');
+    localStorage.removeItem('room-mode');
   });
 
   afterEach(() => {
@@ -233,6 +245,164 @@ describe('mountRoom', () => {
     expect(window.__room!.cameraPose()).toEqual(changed);
     document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', cancelable: true }));
     expectPose(window.__room!.cameraPose(), overview);
+  });
+
+  it('loads Walk on demand, descends to the focused room and ascends after restoring the page', async () => {
+    const { advance } = fakeFrames();
+    history.replaceState(null, '', '/room/?room-test');
+    sizeCanvas(1200, 720);
+    const nav = addRoomChips();
+    const { enter, exit } = addWalkControls();
+    const load = vi.fn(async () => walkModule);
+    const scroll = vi.spyOn(window, 'scrollTo');
+    vi.spyOn(window, 'scrollY', 'get').mockReturnValue(320);
+    const rig = vi.spyOn(roomCamera, 'createCameraRig');
+    const scene = vi.spyOn(roomScene, 'createScene');
+    cleanups.push((await mountRoom(root, {}, undefined, true, load)).dispose);
+    expect(load).not.toHaveBeenCalled();
+    expect(exit.hidden).toBe(true);
+    expect(canvas.style.touchAction).toBe('pan-y');
+    nav.querySelector<HTMLButtonElement>('[data-room="skills"]')!.click();
+    advance(620);
+    const hook = window.__room!;
+    const overview = roomCamera.overviewPose('skills');
+    expectPose(hook.cameraPose(), overview);
+    enter.click();
+    await vi.waitFor(() => expect(root.classList.contains('room--walk')).toBe(true));
+    expect(load).toHaveBeenCalledOnce();
+    expect(document.body.classList.contains('room-walk-open')).toBe(true);
+    expect(document.activeElement).toBe(exit);
+    expect(rig.mock.results[0].value!.controls.enabled).toBe(false);
+    expect(scene.mock.results[0].value!.walls.every(({ mesh }) => mesh.visible)).toBe(true);
+    expect(hook.cameraPose().position[1]).toBeCloseTo(overview.position[1]);
+    advance(460);
+    expect(hook.cameraPose().position[1]).toBeGreaterThan(1.55);
+    expect(hook.cameraPose().position[1]).toBeLessThan(overview.position[1]);
+    advance(460);
+    const atDoor = doorPoint('skills');
+    expect(hook.cameraPose().position).toEqual([atDoor.x, 1.55, atDoor.z]);
+    const camera = scene.mock.results[0].value!.camera;
+    expect(camera.fov).toBe(70);
+    expect(canvas.style.touchAction).toBe('none');
+    expect(localStorage.getItem('room-mode')).toBe('walk');
+
+    exit.click();
+    expect(root.classList.contains('room--walk')).toBe(false);
+    expect(document.body.classList.contains('room-walk-open')).toBe(false);
+    expect(scroll).toHaveBeenLastCalledWith({ left: 0, top: 320, behavior: 'instant' });
+    expect(document.activeElement).toBe(enter);
+    expect(canvas.style.touchAction).toBe('pan-y');
+    expect(hook.cameraPose().position[1]).toBeCloseTo(1.55);
+    advance(920);
+    expectPose(hook.cameraPose(), overview);
+    expect(rig.mock.results[0].value!.controls.enabled).toBe(true);
+    expect(camera.fov).toBe(52);
+    expect(localStorage.getItem('room-mode')).toBe('overview');
+  });
+
+  it('teleports from a Walk chip, closes game then panel then Walk, and disposes a later Walk visit', async () => {
+    fakeFrames();
+    history.replaceState(null, '', '/room/?room-test');
+    document.documentElement.dataset.motionPreference = 'paused';
+    const nav = addRoomChips();
+    const { enter } = addWalkControls();
+    const { panel, button } = addIntroPickerUi();
+    const load = vi.fn(async () => walkModule);
+    const mounted = await mountRoom(root, buildRoomContent(), undefined, true, load);
+    cleanups.push(mounted.dispose);
+    enter.click();
+    await vi.waitFor(() => expect(root.classList.contains('room--walk')).toBe(true));
+    nav.querySelector<HTMLButtonElement>('[data-room="projects"]')!.click();
+    const hook = window.__room!;
+    const projects = doorPoint('projects');
+    expect(hook.cameraPose().position).toEqual([projects.x, 1.55, projects.z]);
+    expect(nav.querySelector('[aria-current="true"]')?.textContent).toBe('Projects');
+    button.click();
+    expect(panel.hidden).toBe(false);
+    const escape = () => document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    document.body.classList.add('cr-game-open');
+    const closeGame = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        document.body.classList.remove('cr-game-open');
+      }
+    };
+    document.addEventListener('keydown', closeGame, { capture: true, once: true });
+    escape();
+    expect(document.body.classList.contains('cr-game-open')).toBe(false);
+    expect(panel.hidden).toBe(false);
+    expect(root.classList.contains('room--walk')).toBe(true);
+    escape();
+    expect(panel.hidden).toBe(true);
+    expect(root.classList.contains('room--walk')).toBe(true);
+    escape();
+    expect(root.classList.contains('room--walk')).toBe(false);
+    expectPose(hook.cameraPose(), roomCamera.overviewPose('projects'));
+
+    enter.click();
+    await vi.waitFor(() => expect(root.classList.contains('room--walk')).toBe(true));
+    mounted.dispose();
+    expect(document.body.classList.contains('room-walk-open')).toBe(false);
+    expect(root.classList.contains('room--walk')).toBe(false);
+    expect(window).not.toHaveProperty('__room');
+    expect(load).toHaveBeenCalledOnce();
+  });
+
+  it('keeps Overview interactive if the lazy Walk chunk fails', async () => {
+    history.replaceState(null, '', '/room/?room-test');
+    document.documentElement.dataset.motionPreference = 'paused';
+    const nav = addRoomChips();
+    const { enter, status } = addWalkControls();
+    const { button, panel } = addIntroPickerUi();
+    const load = vi.fn(async () => { throw new Error('blocked chunk'); });
+    cleanups.push((await mountRoom(root, buildRoomContent(), undefined, true, load)).dispose);
+    enter.click();
+    await vi.waitFor(() => expect(status.textContent).toBe('Walk mode could not load.'));
+    expect(status.getAttribute('role')).toBe('status');
+    expect(enter.disabled).toBe(false);
+    expect(root.classList.contains('room--walk')).toBe(false);
+    nav.querySelector<HTMLButtonElement>('[data-room="experience"]')!.click();
+    expectPose(window.__room!.cameraPose(), roomCamera.overviewPose('experience'));
+    button.click();
+    expect(panel.hidden).toBe(false);
+  });
+
+  it('ignores a Walk import that finishes after the room is disposed', async () => {
+    fakeFrames();
+    const { enter } = addWalkControls();
+    const next = Promise.withResolvers<typeof walkModule>();
+    const load = vi.fn(() => next.promise);
+    const mounted = await mountRoom(root, {}, undefined, true, load);
+    cleanups.push(mounted.dispose);
+    enter.click();
+    expect(load).toHaveBeenCalledOnce();
+    mounted.dispose();
+    next.resolve(walkModule);
+    await next.promise;
+    expect(enter.disabled).toBe(false);
+    expect(root.classList.contains('room--walk')).toBe(false);
+    expect(document.body.classList.contains('room-walk-open')).toBe(false);
+    expect(localStorage.getItem('room-mode')).toBeNull();
+  });
+
+  it.each([false, true])('restores a saved Walk preference only on desktop (coarse=%s)', async (coarse) => {
+    fakeFrames();
+    document.documentElement.dataset.motionPreference = 'paused';
+    localStorage.setItem('room-mode', 'walk');
+    vi.spyOn(window, 'matchMedia').mockImplementation((query) => ({
+      matches: coarse && query === '(pointer: coarse)', media: query,
+      addEventListener: vi.fn(), removeEventListener: vi.fn(),
+    } as unknown as MediaQueryList));
+    addWalkControls();
+    const load = vi.fn(async () => walkModule);
+    cleanups.push((await mountRoom(root, {}, undefined, true, load)).dispose);
+    if (coarse) {
+      expect(load).not.toHaveBeenCalled();
+      expect(root.classList.contains('room--walk')).toBe(false);
+    } else {
+      await vi.waitFor(() => expect(root.classList.contains('room--walk')).toBe(true));
+      expect(load).toHaveBeenCalledOnce();
+    }
   });
 
   it('flies to a room from the real chip markup, tracks aria-current and resets on Escape', async () => {

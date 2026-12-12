@@ -1,12 +1,13 @@
-import { Vector3, WebGLRenderer } from 'three';
+import { Euler, Group, Matrix4, Quaternion, Vector3, WebGLRenderer } from 'three';
 import { bindRoomUi } from './a11y';
-import { createCameraRig, overviewPose, wallsToHide } from './camera';
+import { createCameraRig, ease, overviewPose, wallsToHide } from './camera';
 import { createDuckController, type DuckEvent, type DuckState } from './duck';
 import { renderPolicy } from './gate';
-import { objectRoom, type RoomId } from './house';
+import { doorPoint, HOUSE, objectRoom, roomOf, type RoomId } from './house';
 import { startRoomIntro } from './intro';
 import { loadModels, type LoadReport } from './loader';
 import { MODEL_URLS } from './models';
+import { createModeMachine, type RoomMode } from './mode';
 import { motionReduced, onMotionChange } from './motion';
 import { createPicker, createRoomHitTest } from './picking';
 import { getObject, ROOM_OBJECTS } from './registry';
@@ -16,6 +17,9 @@ import { themeScene } from './theme-scene';
 import type { PanelContent } from './types';
 
 const cutawayWalls = new Set<string>();
+const walkModeKey = 'room-mode';
+const modeFlightDuration = 900;
+type WalkModule = typeof import('./walk');
 
 interface RoomTestHook {
   screenPoint(id: string): { x: number; y: number } | null;
@@ -37,6 +41,7 @@ export async function mountRoom(
   content: Record<string, PanelContent>,
   sharedUi?: ReturnType<typeof bindRoomUi>,
   softwareRenderer = false,
+  loadWalk: () => Promise<WalkModule> = () => import('./walk'),
 ): Promise<{ dispose(): void }> {
   const doc = root.ownerDocument;
   const win = doc.defaultView;
@@ -109,12 +114,17 @@ export async function mountRoom(
     let reduced = motionReduced(doc, win);
     const rig = createCameraRig(camera, canvas, reduced);
     cleanups.push(() => rig.dispose());
+    // Ở Toàn cảnh vẫn cho phép cuộn trang bằng cử chỉ dọc trên canvas.
+    canvas.style.touchAction = 'pan-y';
+    let walk: ReturnType<WalkModule['createWalk']> | undefined;
+    let modeFlight: { update(dt: number): void; finish(): void } | undefined;
 
     let currentRoom: RoomId | null = null;
     let lastCutawayRoom: RoomId | null | undefined;
     const lastCutawayPosition = new Vector3(Infinity, Infinity, Infinity);
     const lastCutawayTarget = new Vector3();
     const syncCutaway = () => {
+      if (walk || modeFlight) return;
       const target = rig.controls.target;
       if (lastCutawayRoom === currentRoom && lastCutawayPosition.equals(camera.position) && lastCutawayTarget.equals(target)) return;
       lastCutawayRoom = currentRoom;
@@ -161,7 +171,10 @@ export async function mountRoom(
     cleanups.push(onMotionChange((value) => {
       if (reduced === value) return;
       reduced = value;
-      if (reduced) stopIntro();
+      if (reduced) {
+        stopIntro();
+        modeFlight?.finish();
+      }
       if (!reduced && frozenDuckSwap) {
         frozenDuckSwap = false;
         restoreDuckRoot();
@@ -297,11 +310,21 @@ export async function mountRoom(
       ui.setRoom(room);
     };
     const flyToRoom = (room: RoomId | null) => {
+      if (walk) {
+        if (room === null) return;
+        modeFlight?.finish();
+        void walk.teleport(doorPoint(room), false);
+        setCurrentRoom(room);
+        return;
+      }
+      if (modeFlight) return;
       setCurrentRoom(room);
       moveCamera(() => rig.flyToRoom(room));
     };
     let roomAfterClose: RoomId | null = null;
+    let closingForMode = false;
     const selectRoom = (room: RoomId) => {
+      if (paused() || (modeFlight && !walk)) return;
       if (!ui.isOpen()) {
         flyToRoom(room);
         return;
@@ -312,11 +335,20 @@ export async function mountRoom(
     cleanups.push(ui.onRoom(selectRoom));
     cleanups.push(ui.connect({
       onActivate: (id) => {
+        if (walk) {
+          if (ui.isOpen()) walk.setInputEnabled(false);
+          return;
+        }
+        if (modeFlight) return;
         if (parts.objects.has(id)) setCurrentRoom(objectRoom(id));
         if (id === duckId) sendDuck({ type: 'click' });
         moveCamera(() => rig.flyTo(id));
       },
-      onClose: () => flyToRoom(roomAfterClose),
+      onClose: () => {
+        if (closingForMode) return;
+        if (walk && !modeFlight) walk.setInputEnabled(!paused());
+        flyToRoom(roomAfterClose);
+      },
       onFocus: (id) => { focused = id; updateHighlight(); requestFrame(); },
       onBlur: () => { focused = null; updateHighlight(); requestFrame(); },
     }));
@@ -327,8 +359,9 @@ export async function mountRoom(
         if (parts.rooms.has(id as RoomId)) selectRoom(id as RoomId);
         else ui.open(id);
       },
-      canPick: (event) => !intro && !introPointerDowns.has(event),
+      canPick: (event) => !walk && !modeFlight && !intro && !introPointerDowns.has(event),
       onHover: (id) => {
+        if (walk || modeFlight) return;
         hovered = id && parts.objects.has(id) ? id : null;
         if (!reduced && hovered === duckId) sendDuck({ type: 'click' });
         updateHighlight();
@@ -361,7 +394,7 @@ export async function mountRoom(
       syncDpr();
       render.setSize(width, height, false);
       camera.aspect = width / height;
-      camera.zoom = Math.min(1.6, camera.aspect / 0.5);
+      camera.zoom = walk && !modeFlight ? 1 : Math.min(1.6, camera.aspect / 0.5);
       camera.updateProjectionMatrix();
       requestFrame();
     };
@@ -371,6 +404,159 @@ export async function mountRoom(
       target.addEventListener(type, callback, capture);
       cleanups.push(() => target.removeEventListener(type, callback, capture));
     };
+    const enterWalkButton = stage.querySelector<HTMLButtonElement>('[data-room-mode="walk"]');
+    const overviewButton = stage.querySelector<HTMLButtonElement>('[data-room-mode="overview"]');
+    const walkStatus = stage.querySelector<HTMLElement>('#room-walk-status');
+    let walkModule: WalkModule | undefined;
+    let importingWalk = false;
+    let walkDoors: Group | undefined;
+    let savedScroll: { left: number; top: number } | undefined;
+    const saveMode = (mode: RoomMode) => {
+      try { win.localStorage.setItem(walkModeKey, mode); } catch { /* Storage có thể bị chặn. */ }
+    };
+    const closeForMode = () => {
+      closingForMode = true;
+      try { ui.close(); } finally { closingForMode = false; }
+    };
+    const animateMode = (position: Vector3, rotation: Quaternion, complete: () => void) => {
+      const fromPosition = camera.position.clone();
+      const fromRotation = camera.quaternion.clone();
+      const safeHeight = HOUSE.height + 0.6;
+      const ascending = fromPosition.y < safeHeight && position.y > safeHeight;
+      const descending = position.y < safeHeight && fromPosition.y > safeHeight;
+      const clearanceTime = (safeHeight - fromPosition.y) / (position.y - fromPosition.y);
+      let elapsed = 0;
+      const finish = () => {
+        modeFlight = undefined;
+        camera.position.copy(position);
+        camera.quaternion.copy(rotation);
+        camera.updateMatrixWorld(true);
+        complete();
+      };
+      if (reduced) finish();
+      else modeFlight = {
+        finish,
+        update(dt) {
+          elapsed += dt;
+          if (elapsed >= modeFlightDuration) { finish(); return; }
+          const t = ease(elapsed / modeFlightDuration);
+          // Chỉ dịch ngang ở phía trên tường, rồi hạ thẳng xuống điểm vào phòng.
+          let horizontal = t;
+          if (ascending) horizontal = Math.max(0, (t - clearanceTime) / (1 - clearanceTime));
+          else if (descending) horizontal = Math.min(1, t / clearanceTime);
+          camera.position.lerpVectors(fromPosition, position, horizontal);
+          camera.position.y = fromPosition.y + (position.y - fromPosition.y) * t;
+          camera.quaternion.slerpQuaternions(fromRotation, rotation, t);
+          camera.updateMatrixWorld(true);
+        },
+      };
+      requestFrame();
+    };
+    const exitWalk = () => {
+      if (paused() || disposed || !walk) return;
+      const point = walk.position();
+      const room = modeFlight ? currentRoom : roomOf(point.x, point.z);
+      closeForMode();
+      modes.request('overview', { room: room === 'hall' && currentRoom === null ? null : room ?? currentRoom });
+    };
+    const modes = createModeMachine({
+      onEnter(mode, _from, { room }) {
+        saveMode(mode);
+        if (mode === 'overview') {
+          setCurrentRoom(room);
+          const pose = overviewPose(room);
+          const position = new Vector3(...pose.position);
+          const target = new Vector3(...pose.target);
+          const rotation = new Quaternion().setFromRotationMatrix(new Matrix4().lookAt(position, target, camera.up));
+          animateMode(position, rotation, () => {
+            rig.controls.target.copy(target);
+            rig.setEnabled(true);
+          });
+          return;
+        }
+
+        savedScroll = { left: win.scrollX, top: win.scrollY };
+        root.classList.add('room--walk');
+        doc.body.classList.add('room-walk-open');
+        if (enterWalkButton) enterWalkButton.hidden = true;
+        if (overviewButton) { overviewButton.hidden = false; overviewButton.focus({ preventScroll: true }); }
+        clearHighlight();
+        hovered = focused = null;
+        cutawayWalls.clear();
+        setWallCutaway(parts, cutawayWalls);
+        lastCutawayRoom = undefined;
+        walkDoors = new Group();
+        scene.add(walkDoors);
+        pickingRoots.push(walkDoors);
+        const controller = walkModule!.createWalk({
+          stage, canvas, camera, reduced, quality, onExit: exitWalk, onSelect: ui.open,
+          pick: (x, y) => hitTest(canvas.getBoundingClientRect(), x, y), reach: 3.5,
+        }, {
+          doors: walkDoors, doorMaterial: parts.wall, wake: requestFrame, isReduced: () => reduced,
+          onHover: (id) => { hovered = id; updateHighlight(); },
+        });
+        walk = controller;
+        const point = room === null ? HOUSE.spawn : doorPoint(room);
+        const rotation = new Quaternion().setFromEuler(new Euler(0, point.yaw, 0, 'YXZ'));
+        animateMode(new Vector3(point.x, walkModule!.eyeHeight, point.z), rotation, () => {
+          controller.enter(point);
+          controller.setInputEnabled(!paused() && !ui.isOpen());
+        });
+      },
+      onExit(mode) {
+        modeFlight = undefined;
+        if (mode === 'overview') {
+          if (!disposed) {
+            stopIntro(false);
+            rig.setEnabled(false);
+          }
+          return;
+        }
+        walk?.dispose();
+        walk = undefined;
+        if (walkDoors) {
+          pickingRoots.splice(pickingRoots.indexOf(walkDoors), 1);
+          scene.remove(walkDoors);
+          walkDoors = undefined;
+        }
+        root.classList.remove('room--walk');
+        doc.body.classList.remove('room-walk-open');
+        if (overviewButton) overviewButton.hidden = true;
+        if (enterWalkButton) {
+          enterWalkButton.hidden = false;
+          if (!disposed) enterWalkButton.focus({ preventScroll: true });
+        }
+        if (!disposed) resize();
+        if (savedScroll) {
+          win.scrollTo({ ...savedScroll, behavior: 'instant' });
+          savedScroll = undefined;
+        }
+      },
+    });
+    cleanups.push(modes.dispose);
+
+    const requestWalk = async () => {
+      if (disposed || walk || importingWalk || paused()) return;
+      importingWalk = true;
+      if (enterWalkButton) enterWalkButton.disabled = true;
+      if (walkStatus) { walkStatus.hidden = true; walkStatus.textContent = ''; }
+      try {
+        walkModule ??= await loadWalk();
+        if (disposed || paused()) return;
+        closeForMode();
+        modes.request('walk', { room: currentRoom });
+      } catch {
+        if (!disposed) {
+          if (modes.mode() === 'walk') exitWalk();
+          if (walkStatus) { walkStatus.textContent = 'Walk mode could not load.'; walkStatus.hidden = false; }
+        }
+      } finally {
+        importingWalk = false;
+        if (enterWalkButton) enterWalkButton.disabled = false;
+      }
+    };
+    if (enterWalkButton) listen(enterWalkButton, 'click', () => { void requestWalk(); });
+    if (overviewButton) listen(overviewButton, 'click', exitWalk);
     listen(win, 'resize', resize);
     if (typeof ResizeObserver !== 'undefined') {
       const observer = new ResizeObserver(resize);
@@ -403,8 +589,10 @@ export async function mountRoom(
       )) return;
       const dialogs = doc.querySelectorAll('dialog[open], [role="dialog"]:not(dialog)');
       if ([...dialogs].some((dialog) => !dialog.closest('[hidden], [aria-hidden="true"], [inert]'))) return;
+      if (walk && !modeFlight) return;
       event.preventDefault();
-      if (intro) stopIntro();
+      if (walk) exitWalk();
+      else if (intro) stopIntro();
       else flyToRoom(null);
     });
 
@@ -432,13 +620,18 @@ export async function mountRoom(
         }
       }
       if (duck?.update(dt / 1000)) hitTest.invalidatePose();
-      rig.controls.update();
-      syncCutaway();
+      modeFlight?.update(dt);
+      const walkAnimating = !modeFlight && walk?.update(dt);
+      if (!walk && !modeFlight) {
+        rig.controls.update();
+        syncCutaway();
+      }
       render.render(scene, camera);
       if (++frames === 1) {
         root.dataset.roomReady = 'true';
         if (shouldLoadModels) void loadRoomModels(urlsById);
       }
+      return walkAnimating;
     };
     function onFrame(now?: number) {
       if (disposed) return;
@@ -447,9 +640,9 @@ export async function mountRoom(
         return;
       }
       try {
-        draw(now);
+        const walkAnimating = draw(now);
         if (quality.onDemand) {
-          if (intro || rig.isFlying() || duck?.isAnimating()) requestFrame();
+          if (intro || rig.isFlying() || duck?.isAnimating() || modeFlight || walkAnimating) requestFrame();
           // Thời gian đứng yên giữa hai lượt vẽ không thuộc đồng hồ hoạt hình.
           if (requestedFrame === undefined) lastFrameTime = undefined;
         }
@@ -460,6 +653,7 @@ export async function mountRoom(
     }
     const syncLoop = () => {
       const next = !disposed && !paused();
+      if (!modeFlight) walk?.setInputEnabled(next && !ui.isOpen());
       if (next === running) return;
       if (!next) {
         lastFrameTime = undefined;
@@ -497,6 +691,10 @@ export async function mountRoom(
     cleanups.push(quality.onDemand ? cancelFrame : () => render.setAnimationLoop(null));
     if (!paused()) draw();
     syncLoop();
+    if (enterWalkButton && !win.matchMedia?.('(pointer: coarse)').matches && !win.matchMedia?.('(max-width: 720px)').matches) {
+      try { if (win.localStorage.getItem(walkModeKey) === 'walk') void requestWalk(); }
+      catch { /* Không cần storage để vào Đi bộ. */ }
+    }
     return { dispose };
   } catch (error) {
     dispose();
