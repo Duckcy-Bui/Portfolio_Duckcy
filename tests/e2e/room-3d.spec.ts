@@ -2,6 +2,7 @@ import AxeBuilder from '@axe-core/playwright';
 import { expect, test, type Locator, type Page } from '@playwright/test';
 import { buildRoomContent } from '../../src/room/content';
 import { ROOM_OBJECTS } from '../../src/room/registry';
+import { panelGeometryIssues } from './room-panel-geometry';
 
 test.use({
   launchOptions: {
@@ -93,6 +94,46 @@ test('picks all 17 objects with reduced motion and returns to overview on Escape
     await expect(panel).toBeHidden();
     expectPose(await page.evaluate(() => window.__room!.cameraPose()), overview);
   }
+});
+
+test('Escape closes Duckcy after focus moves to a header navigation link', async ({ page }) => {
+  await openTestRoom(page);
+  const overview = await page.evaluate(() => window.__room!.cameraPose());
+  await pickObject(page, 'duck');
+  const panel = page.locator('#room-panel');
+  await expect(panel.getByRole('heading', { name: 'Duckcy' })).toBeFocused();
+
+  const menu = page.getByRole('button', { name: 'Toggle menu' });
+  const mobileMenu = await menu.isVisible();
+  if (mobileMenu) await menu.click();
+  const home = page.getByRole('navigation', { name: 'Main navigation' }).getByRole('link', { name: 'Home', exact: true });
+  await home.focus();
+  await expect(home).toBeFocused();
+
+  if (mobileMenu) {
+    await page.keyboard.press('Escape');
+    await expect(menu).toBeFocused();
+    await expect(panel).toBeVisible();
+  }
+  await page.keyboard.press('Escape');
+  await expect(panel).toBeHidden();
+  await expect(page.locator('#room-list button[data-room-id="duck"]')).toBeFocused();
+  expectPose(await page.evaluate(() => window.__room!.cameraPose()), overview);
+});
+
+test('docks the panel clear of the chatbot FAB on desktop and mobile', async ({ page }) => {
+  await openTestRoom(page);
+  await pickObject(page, 'duck');
+  const panel = page.locator('#room-panel');
+  const fab = page.locator('#chatbot-fab');
+  await expect(panel).toBeVisible();
+  await expect(fab).toBeVisible();
+  const viewport = page.viewportSize();
+  const [panelBounds, fabBounds] = await Promise.all([panel.boundingBox(), fab.boundingBox()]);
+  expect(viewport).not.toBeNull();
+  expect(panelBounds).not.toBeNull();
+  expect(fabBounds).not.toBeNull();
+  expect(panelGeometryIssues(viewport!, panelBounds!, fabBounds!)).toEqual([]);
 });
 
 test('supports Tab and Enter and keeps the room still while typing in chat', async ({ page }) => {

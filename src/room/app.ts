@@ -114,7 +114,7 @@ export async function mountRoom(
       onFocus: (id) => { focused = id; updateHighlight(); },
       onBlur: () => { focused = null; updateHighlight(); },
     }));
-    const pickingRoots = [...parts.objects.values()];
+    const pickingRoots = [...parts.objects.values(), ...parts.occluders];
     cleanups.push(createPicker({
       canvas, camera, roots: pickingRoots, onSelect: ui.open,
       onHover: (id) => { hovered = id; updateHighlight(); },

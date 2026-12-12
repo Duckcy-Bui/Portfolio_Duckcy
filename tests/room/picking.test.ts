@@ -31,14 +31,14 @@ describe('room picking', () => {
     const picker = createPicker({
       canvas, camera: new PerspectiveCamera(), roots: [object], raycast, onSelect, onHover, onMiss,
     });
-    const pointer = (type: string, x: number, time: number, pointerType = 'mouse') => {
-      const event = new MouseEvent(type, { clientX: x, clientY: 20, button: 0 });
+    const pointer = (type: string, x: number, time: number, pointerType = 'mouse', { id = 1, primary = true, button = 0 } = {}) => {
+      const event = new MouseEvent(type, { clientX: x, clientY: 20, button });
       Object.defineProperties(event, {
-        pointerId: { value: 1 }, pointerType: { value: pointerType }, timeStamp: { value: time },
+        pointerId: { value: id }, isPrimary: { value: primary }, pointerType: { value: pointerType }, timeStamp: { value: time },
       });
       canvas.dispatchEvent(event);
     };
-    return { picker, pointer, onSelect, onHover, onMiss, raycast };
+    return { canvas, picker, pointer, onSelect, onHover, onMiss, raycast };
   }
 
   it('selects on a short mouse click and a touch tap, even at the inclusive limits', () => {
@@ -67,6 +67,60 @@ describe('room picking', () => {
 
     expect(onSelect).not.toHaveBeenCalled();
     expect(onMiss).not.toHaveBeenCalled();
+    picker.dispose();
+  });
+
+  it.each([
+    { moved: true, secondFirst: true },
+    { moved: true, secondFirst: false },
+    { moved: false, secondFirst: true },
+    { moved: false, secondFirst: false },
+  ])('rejects a two-finger gesture (moved: $moved, second lifted first: $secondFirst)', ({ moved, secondFirst }) => {
+    const { picker, pointer, onSelect, onMiss } = setup();
+    const second = { id: 2, primary: false };
+    pointer('pointerdown', 20, 0, 'touch');
+    pointer('pointerdown', 40, 10, 'touch', second);
+    const secondX = moved ? 90 : 40;
+    if (moved) pointer('pointermove', secondX, 20, 'touch', second);
+    if (secondFirst) {
+      pointer('pointerup', secondX, 30, 'touch', second);
+      pointer('pointerup', 20, 40, 'touch');
+    } else {
+      pointer('pointerup', 20, 30, 'touch');
+      pointer('pointerup', secondX, 40, 'touch', second);
+    }
+    expect(onSelect).not.toHaveBeenCalled();
+    expect(onMiss).not.toHaveBeenCalled();
+
+    pointer('pointerdown', 20, 50, 'touch');
+    pointer('pointerup', 20, 60, 'touch');
+    expect(onSelect).toHaveBeenCalledExactlyOnceWith('duck');
+    picker.dispose();
+  });
+
+  it.each([1, 2])('ignores mouse button %i and a standalone non-primary touch', (button) => {
+    const { picker, pointer, onSelect, onMiss } = setup();
+    pointer('pointerdown', 20, 0, 'mouse', { button });
+    pointer('pointerup', 20, 10, 'mouse', { button });
+    pointer('pointerdown', 20, 20, 'touch', { id: 2, primary: false });
+    pointer('pointerup', 20, 30, 'touch', { id: 2, primary: false });
+    expect(onSelect).not.toHaveBeenCalled();
+    expect(onMiss).not.toHaveBeenCalled();
+    picker.dispose();
+  });
+
+  it.each(['pointercancel', 'lostpointercapture', 'webglcontextlost'])('clears the tap candidate on %s', (event) => {
+    const { canvas, picker, pointer, onSelect, onMiss } = setup();
+    pointer('pointerdown', 20, 0, 'touch');
+    if (event === 'webglcontextlost') canvas.dispatchEvent(new Event(event));
+    else pointer(event, 20, 10, 'touch');
+    pointer('pointerup', 20, 20, 'touch');
+    expect(onSelect).not.toHaveBeenCalled();
+    expect(onMiss).not.toHaveBeenCalled();
+
+    pointer('pointerdown', 20, 30, 'touch');
+    pointer('pointerup', 20, 40, 'touch');
+    expect(onSelect).toHaveBeenCalledExactlyOnceWith('duck');
     picker.dispose();
   });
 

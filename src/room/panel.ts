@@ -53,6 +53,16 @@ interface PanelController {
   dispose(): void;
 }
 
+const nonTextInputTypes = new Set(['button', 'checkbox', 'file', 'hidden', 'image', 'radio', 'range', 'reset', 'submit', 'color']);
+
+function ownsEscape(target: EventTarget | null): boolean {
+  if (!(target instanceof Element)) return false;
+  if (target.closest('#chatbot-window[open], textarea:not([readonly]), select')) return true;
+  if (target instanceof HTMLInputElement && !target.readOnly && !nonTextInputTypes.has(target.type)) return true;
+  const editable = target.closest('[contenteditable]');
+  return editable?.matches('[contenteditable=""], [contenteditable="true" i], [contenteditable="plaintext-only" i]') ?? false;
+}
+
 export function createPanel(root: HTMLElement, content: Record<string, PanelContent>, hooks: { onClose(): void }): PanelController {
   const doc = root.ownerDocument;
   const panel = root.querySelector<HTMLElement>('#room-panel');
@@ -94,6 +104,7 @@ export function createPanel(root: HTMLElement, content: Record<string, PanelCont
     return button;
   };
   const hide = () => {
+    doc.removeEventListener('keydown', onKeyDown);
     panel.hidden = true;
     gameSlot.hidden = true;
     clearActions();
@@ -108,13 +119,12 @@ export function createPanel(root: HTMLElement, content: Record<string, PanelCont
     hooks.onClose();
   };
   const onKeyDown = (event: KeyboardEvent) => {
-    if (event.key === 'Escape' && !event.defaultPrevented) {
-      event.preventDefault();
-      close();
-    }
+    if (event.key !== 'Escape' || event.defaultPrevented || panel.hidden) return;
+    if (doc.body.classList.contains('cr-game-open') || ownsEscape(event.target)) return;
+    event.preventDefault();
+    close();
   };
   closeButton.addEventListener('click', close);
-  panel.addEventListener('keydown', onKeyDown);
 
   return {
     open(id: string, opener?: HTMLElement) {
@@ -143,6 +153,7 @@ export function createPanel(root: HTMLElement, content: Record<string, PanelCont
         doc.addEventListener('portfolio:themechange', onThemeChange);
         syncTheme();
       }
+      if (panel.hidden) doc.addEventListener('keydown', onKeyDown);
       panel.hidden = false;
       panel.scrollTop = 0;
       title.focus();
@@ -153,7 +164,6 @@ export function createPanel(root: HTMLElement, content: Record<string, PanelCont
       hide();
       trigger = undefined;
       closeButton.removeEventListener('click', close);
-      panel.removeEventListener('keydown', onKeyDown);
     },
   };
 }

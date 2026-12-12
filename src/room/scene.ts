@@ -14,6 +14,7 @@ interface SceneParts {
   camera: PerspectiveCamera;
   rendererConfig: { shadows: boolean; shadowType: typeof PCFShadowMap };
   objects: Map<string, Group>;
+  occluders: Mesh[];
   sky: Color;
   fog: Fog;
   ambient: AmbientLight;
@@ -44,11 +45,13 @@ export function createScene({ quality, theme }: { quality: Quality; theme: Theme
     const floor = new MeshStandardMaterial({ roughness: 0.9 });
     const wall = new MeshStandardMaterial({ roughness: 0.88 });
     const rug = new MeshStandardMaterial({ roughness: 1 });
+    const occluders: Mesh[] = [];
     const addBox = (width: number, height: number, depth: number, x: number, y: number, z: number, material: MeshStandardMaterial) => {
       const mesh = new Mesh(new BoxGeometry(width, height, depth), material);
       mesh.position.set(x, y, z);
       mesh.receiveShadow = true;
       scene.add(mesh);
+      occluders.push(mesh);
     };
     // Mặt trên của sàn ở y = 0. Cạnh trước để mở cho góc nhìn toàn phòng.
     addBox(6, 0.16, 6, 0, -0.08, 0, floor);
@@ -72,7 +75,7 @@ export function createScene({ quality, theme }: { quality: Quality; theme: Theme
     const parts = {
       scene, camera: new PerspectiveCamera(52, 1, 0.08, 30),
       rendererConfig: { shadows: quality.shadows, shadowType: PCFShadowMap },
-      objects, sky, fog, ambient, key, floor, rug, wall, pane: windowPane.material,
+      objects, occluders, sky, fog, ambient, key, floor, rug, wall, pane: windowPane.material,
     } satisfies SceneParts;
     applyThemeScene(parts, theme);
     return parts;

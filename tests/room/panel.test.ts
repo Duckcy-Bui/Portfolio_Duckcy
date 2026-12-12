@@ -24,6 +24,10 @@ const content = buildRoomContent();
 beforeEach(() => {
   document.body.innerHTML = `
     <button type="button" id="chatbot-fab">Open chat</button>
+    <button type="button" id="outside">Header control</button>
+    <input id="outside-input" />
+    <div contenteditable="true"><span id="editable-child">Edit</span></div>
+    <dialog id="chatbot-window"><input id="chatbot-input" /><button type="button" id="chatbot-close">Close chat</button></dialog>
     <div id="room-root">
       <button type="button" id="opener">Object</button>
       <aside id="room-panel" role="region" aria-labelledby="room-panel-title" hidden>
@@ -39,6 +43,8 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanups.splice(0).reverse().forEach((cleanup) => cleanup());
+  document.body.classList.remove('cr-game-open');
+  vi.restoreAllMocks();
   vi.clearAllMocks();
 });
 
@@ -47,6 +53,12 @@ function panelFixture() {
   const panel = createPanel(element('room-root'), content, { onClose });
   cleanups.push(panel.dispose);
   return { panel, onClose };
+}
+
+function escape(target: EventTarget, prevented = false) {
+  const event = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
+  if (prevented) event.preventDefault();
+  target.dispatchEvent(event);
 }
 
 describe('room panel', () => {
@@ -86,6 +98,55 @@ describe('room panel', () => {
     expect(panel.isOpen()).toBe(false);
     expect(document.activeElement).toBe(opener);
     expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('closes from an outside button on Escape, restores the opener, and handles a double Escape only once', () => {
+    const { panel, onClose } = panelFixture();
+    const opener = element('opener');
+    const outside = element('outside');
+    panel.open('duck', opener);
+    outside.focus();
+    escape(outside);
+    escape(document.activeElement!);
+
+    expect(panel.isOpen()).toBe(false);
+    expect(document.activeElement).toBe(opener);
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['outside-input', 'editable-child', 'chatbot-input', 'chatbot-close'])('leaves Escape from %s to its owner', (id) => {
+    const { panel, onClose } = panelFixture();
+    panel.open('duck');
+    element<HTMLDialogElement>('chatbot-window').open = id.startsWith('chatbot-');
+    escape(element(id));
+
+    expect(panel.isOpen()).toBe(true);
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it.each(['game-open', 'default-prevented'])('leaves room panel open on %s Escape', (state) => {
+    const { panel, onClose } = panelFixture();
+    panel.open('duck');
+    if (state === 'game-open') document.body.classList.add('cr-game-open');
+    escape(element('outside'), state === 'default-prevented');
+
+    expect(panel.isOpen()).toBe(true);
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it.each(['close', 'dispose'] as const)('removes the one document Escape listener on %s', (action) => {
+    const add = vi.spyOn(document, 'addEventListener');
+    const remove = vi.spyOn(document, 'removeEventListener');
+    const { panel } = panelFixture();
+    panel.open('duck');
+    panel.open('arcade');
+
+    const registrations = add.mock.calls.filter(([type]) => type === 'keydown');
+    expect(registrations).toHaveLength(1);
+    const [, listener] = registrations[0];
+    panel[action]();
+    expect(remove).toHaveBeenCalledWith('keydown', listener);
+    expect(panel.isOpen()).toBe(false);
   });
 
   it('opens chat from Duckcy and only shows the static game slot for the arcade', () => {
