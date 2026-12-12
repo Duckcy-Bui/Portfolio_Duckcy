@@ -1,4 +1,6 @@
-import { Raycaster, Vector2, type Camera, type Object3D } from 'three';
+import { Raycaster, Vector2, Vector3, type Object3D, type OrthographicCamera, type PerspectiveCamera } from 'three';
+
+export type PickingCamera = PerspectiveCamera | OrthographicCamera;
 
 export function idFromObject(object: Object3D): string | null {
   for (let current: Object3D | null = object; current; current = current.parent) {
@@ -7,23 +9,28 @@ export function idFromObject(object: Object3D): string | null {
   return null;
 }
 
-export function createRoomHitTest(camera: Camera, roots: Object3D[]) {
+export function createRoomHitTest(camera: PickingCamera, roots: Object3D[]) {
   const ray = new Raycaster();
   const point = new Vector2();
+  const viewPoint = new Vector3();
   return (rect: DOMRectReadOnly, x: number, y: number): string | null => {
     if (!rect.width || !rect.height || !Number.isFinite(x) || !Number.isFinite(y)) return null;
     point.set(((x - rect.left) / rect.width) * 2 - 1, 1 - ((y - rect.top) / rect.height) * 2);
     if (Math.abs(point.x) > 1 || Math.abs(point.y) > 1) return null;
     camera.updateWorldMatrix(true, false);
     ray.setFromCamera(point, camera);
-    const hit = ray.intersectObjects(roots, true)[0]?.object;
-    return hit ? idFromObject(hit) : null;
+    const hit = ray.intersectObjects(roots, true).find(({ point: hitPoint }) => {
+      // Mặt cắt dùng độ sâu theo trục nhìn của camera, khác khoảng cách dọc tia.
+      const depth = -viewPoint.copy(hitPoint).applyMatrix4(camera.matrixWorldInverse).z;
+      return depth >= camera.near && depth <= camera.far;
+    });
+    return hit ? idFromObject(hit.object) : null;
   };
 }
 
 interface PickerOptions {
   canvas: HTMLCanvasElement;
-  camera: Camera;
+  camera: PickingCamera;
   roots: Object3D[];
   onHover(id: string | null): void;
   onSelect(id: string): void;

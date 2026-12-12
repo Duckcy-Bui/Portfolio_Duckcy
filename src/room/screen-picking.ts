@@ -1,5 +1,5 @@
 import { Box3, Vector3, type Camera, type Object3D } from 'three';
-import { createRoomHitTest } from './picking';
+import { createRoomHitTest, type PickingCamera } from './picking';
 
 interface ScreenPoint { x: number; y: number }
 
@@ -35,7 +35,7 @@ export function projectedGrid(bounds: Box3, camera: Camera, rect: DOMRectReadOnl
   }));
 }
 
-export function createScreenPicker(canvas: HTMLCanvasElement, camera: Camera, objects: ReadonlyMap<string, Object3D>, roots: Object3D[]) {
+export function createScreenPicker(canvas: HTMLCanvasElement, camera: PickingCamera, objects: ReadonlyMap<string, Object3D>, roots: Object3D[]) {
   const firstHit = createRoomHitTest(camera, roots);
   return {
     firstHitAt: (x: number, y: number) => firstHit(canvas.getBoundingClientRect(), x, y),

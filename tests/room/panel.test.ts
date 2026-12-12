@@ -45,6 +45,7 @@ afterEach(() => {
   cleanups.splice(0).reverse().forEach((cleanup) => cleanup());
   document.body.classList.remove('cr-game-open');
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
   vi.clearAllMocks();
 });
 
@@ -109,6 +110,37 @@ describe('room panel', () => {
     escape(outside);
     escape(document.activeElement!);
 
+    expect(panel.isOpen()).toBe(false);
+    expect(document.activeElement).toBe(opener);
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['panel first', 'site first'])('closes the mobile menu before the panel on Escape (%s)', (order) => {
+    vi.stubGlobal('innerWidth', 412);
+    document.body.insertAdjacentHTML('afterbegin', `
+      <button type="button" id="nav-toggle" data-nav-toggle aria-expanded="false">Toggle menu</button>
+      <nav data-nav><a id="home" href="/">Home</a></nav>`);
+    if (order === 'site first') cleanups.push(initSite());
+    const { panel, onClose } = panelFixture();
+    const opener = element('opener');
+    panel.open('duck', opener);
+    if (order === 'panel first') cleanups.push(initSite());
+
+    const toggle = element('nav-toggle');
+    const home = element('home');
+    toggle.click();
+    expect(toggle.getAttribute('aria-expanded')).toBe('true');
+    expect(document.body.classList.contains('nav-open')).toBe(true);
+    expect(document.activeElement).toBe(home);
+
+    escape(home);
+    expect.soft(toggle.getAttribute('aria-expanded')).toBe('false');
+    expect.soft(document.body.classList.contains('nav-open')).toBe(false);
+    expect.soft(document.activeElement).toBe(toggle);
+    expect.soft(panel.isOpen()).toBe(true);
+    expect.soft(onClose).not.toHaveBeenCalled();
+
+    escape(toggle);
     expect(panel.isOpen()).toBe(false);
     expect(document.activeElement).toBe(opener);
     expect(onClose).toHaveBeenCalledTimes(1);

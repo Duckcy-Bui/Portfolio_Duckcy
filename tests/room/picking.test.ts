@@ -1,7 +1,7 @@
-import { Box3, Group, Mesh, MeshStandardMaterial, Object3D, PerspectiveCamera, Vector3 } from 'three';
+import { Box3, BoxGeometry, Group, Mesh, MeshStandardMaterial, Object3D, PerspectiveCamera, Vector3 } from 'three';
 import { describe, expect, it, vi } from 'vitest';
 import { createCameraRig } from '../../src/room/camera';
-import { createPicker, idFromObject } from '../../src/room/picking';
+import { createPicker, createRoomHitTest, idFromObject } from '../../src/room/picking';
 import { createScene, disposeScene, highlightRoomObject } from '../../src/room/scene';
 import { themeScene } from '../../src/room/theme-scene';
 
@@ -18,6 +18,31 @@ describe('room picking', () => {
     group.userData.roomId = 'arcade';
     expect(idFromObject(object)).toBe('arcade');
     expect(idFromObject(new Object3D())).toBeNull();
+  });
+
+  it.each([
+    { depths: [0.075, 0.98], expected: 'prop-2' },
+    { depths: [0.09, 0.98], expected: 'prop-1' },
+    { depths: [0.075, 1.05], expected: null },
+  ])('only hits props inside the camera depth range at depths $depths', ({ depths, expected }) => {
+    const camera = new PerspectiveCamera(70, 1, 0.08, 1);
+    const geometry = new BoxGeometry(0.01, 0.01, 0.004);
+    const material = new MeshStandardMaterial();
+    const roots = depths.map((depth, index) => {
+      const mesh = new Mesh(geometry, material);
+      mesh.position.set(depth / 2, 0, -depth);
+      mesh.userData.roomId = `prop-${index + 1}`;
+      mesh.updateMatrixWorld();
+      return mesh;
+    });
+    const rect = new DOMRect(0, 0, 400, 400);
+    const projected = roots[0].position.clone().project(camera);
+    try {
+      expect(createRoomHitTest(camera, roots)(rect, (projected.x + 1) * rect.width / 2, rect.height / 2)).toBe(expected);
+    } finally {
+      geometry.dispose();
+      material.dispose();
+    }
   });
 
   function setup() {

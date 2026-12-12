@@ -120,6 +120,8 @@ export function createPanel(root: HTMLElement, content: Record<string, PanelCont
   };
   const onKeyDown = (event: KeyboardEvent) => {
     if (event.key !== 'Escape' || event.defaultPrevented || panel.hidden) return;
+    // Menu mobile giữ quyền xử lý Escape dù listener của panel được gắn trước.
+    if (doc.body.classList.contains('nav-open')) return;
     if (doc.body.classList.contains('cr-game-open') || ownsEscape(event.target)) return;
     event.preventDefault();
     close();

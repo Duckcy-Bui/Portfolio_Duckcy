@@ -1,4 +1,4 @@
-import { Box3, BufferGeometry, Color, Material, Mesh, MeshStandardMaterial, Raycaster, Texture, Vector2, Vector3, type Camera, type Scene } from 'three';
+import { Box3, BufferGeometry, Color, Material, Mesh, MeshStandardMaterial, Raycaster, Texture, Vector2, Vector3, type PerspectiveCamera, type Scene } from 'three';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mountRoom } from '../../src/room/app';
 import * as roomCamera from '../../src/room/camera';
@@ -10,7 +10,7 @@ const renderer = vi.hoisted(() => ({
   construct: vi.fn(),
   dispose: vi.fn(),
   forceContextLoss: vi.fn(),
-  render: vi.fn<(scene: Scene, camera: Camera) => void>(),
+  render: vi.fn<(scene: Scene, camera: PerspectiveCamera) => void>(),
   setAnimationLoop: vi.fn<(loop: (() => void) | null) => void>(),
   setPixelRatio: vi.fn(),
   setSize: vi.fn(),
@@ -227,6 +227,9 @@ describe('mountRoom', () => {
     const wallHit = trace(blocked.x, blocked.y);
     expect(wallHit.point.x).toBeCloseTo(3.12);
     expect(idFromObject(wallHit.object)).toBeNull();
+    const wallDepth = -wallHit.point.clone().applyMatrix4(camera.matrixWorldInverse).z;
+    expect(wallDepth).toBeGreaterThan(camera.near);
+    expect(wallDepth).toBeLessThan(camera.far);
     expect.soft(hook.firstHitAt(blocked.x, blocked.y)).toBeNull();
     const point = hook.screenPoint('exp-utc');
     if (point) expect.soft(idFromObject(trace(point.x, point.y).object)).toBe('exp-utc');
@@ -246,6 +249,62 @@ describe('mountRoom', () => {
     viewFromTheSide();
     clickWall();
     expect(panel.hidden).toBe(true);
+  });
+
+  it.each([
+    { pose: 'reviewer pose', position: [3.14, 0.9, 0], target: [2.19, 0.8, 0], offAxis: false },
+    { pose: 'higher and forward', position: [3.14, 1.05, 0.22], target: [2.19, 0.8, 0], offAxis: false },
+    { pose: 'lower and back', position: [3.17, 0.84, -0.27], target: [2.22, 0.65, -0.32], offAxis: false },
+    { pose: 'near-plane edge off axis', position: [3.194, 0.9, -0.45], target: [2.23, 0.8, -0.48], offAxis: true },
+  ])('picks UTC through a near-clipped wall at the $pose', async ({ position, target, offAxis }) => {
+    history.replaceState(null, '', '/room/?room-test');
+    document.documentElement.dataset.motionPreference = 'paused';
+    const rect = sizeCanvas(1200, 720);
+    canvas.setPointerCapture = () => {};
+    canvas.releasePointerCapture = () => {};
+    root.insertAdjacentHTML('beforeend', `
+      <aside id="room-panel" hidden><h2 id="room-panel-title" tabindex="-1"></h2>
+        <button id="room-panel-close" type="button">Close</button><div id="room-panel-body"></div>
+        <div id="room-panel-links"></div><div id="room-game-slot" hidden></div>
+      </aside>`);
+    const createRig = vi.spyOn(roomCamera, 'createCameraRig');
+    const content = buildRoomContent();
+    cleanups.push((await mountRoom(root, content)).dispose);
+    const { controls } = createRig.mock.results[0].value as roomCamera.CameraRig;
+    const [scene, camera] = renderer.render.mock.lastCall!;
+    camera.position.fromArray(position);
+    controls.target.fromArray(target);
+    controls.update();
+    camera.updateMatrixWorld(true);
+    scene.updateMatrixWorld(true);
+    const hook = window.__room!;
+    hook.cameraPose().position.forEach((value, index) => expect(value).toBeCloseTo(position[index], 6));
+
+    const centre = new Box3().setFromObject(scene.getObjectByName('exp-utc')!).getCenter(new Vector3()).project(camera);
+    const x = Math.round((centre.x + 1) * rect.width / 2);
+    const y = Math.round((1 - centre.y) * rect.height / 2);
+    const ray = new Raycaster();
+    ray.setFromCamera(new Vector2(x / rect.width * 2 - 1, 1 - y / rect.height * 2), camera);
+    const [wallHit, propHit] = ray.intersectObjects(scene.children, true);
+    expect(wallHit.point.x).toBeCloseTo(3.12);
+    expect(idFromObject(wallHit.object)).toBeNull();
+    expect(-wallHit.point.clone().applyMatrix4(camera.matrixWorldInverse).z).toBeLessThan(camera.near);
+    if (offAxis) expect(wallHit.distance).toBeGreaterThan(camera.near);
+    expect(idFromObject(propHit.object)).toBe('exp-utc');
+    expect(-propHit.point.clone().applyMatrix4(camera.matrixWorldInverse).z).toBeGreaterThan(camera.near);
+
+    expect.soft(hook.firstHitAt(x, y)).toBe('exp-utc');
+    const point = hook.screenPoint('exp-utc');
+    expect.soft(point).not.toBeNull();
+    if (point) expect.soft(hook.firstHitAt(point.x, point.y)).toBe('exp-utc');
+
+    for (const type of ['pointerdown', 'pointerup']) {
+      const event = new MouseEvent(type, { clientX: x, clientY: y, button: 0 });
+      Object.defineProperty(event, 'pointerId', { value: 1 });
+      canvas.dispatchEvent(event);
+    }
+    expect.soft(root.querySelector<HTMLElement>('#room-panel')!.hidden).toBe(false);
+    expect(root.querySelector('#room-panel-title')?.textContent).toBe(content['exp-utc'].title);
   });
 
   it('disposes the renderer and its resources before rejecting a failed first render', async () => {

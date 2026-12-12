@@ -96,23 +96,28 @@ test('picks all 17 objects with reduced motion and returns to overview on Escape
   }
 });
 
-test('Escape closes Duckcy after focus moves to a header navigation link', async ({ page }) => {
+test('Escape closes Duckcy from the header after any open mobile menu', async ({ page, isMobile }) => {
   await openTestRoom(page);
   const overview = await page.evaluate(() => window.__room!.cameraPose());
   await pickObject(page, 'duck');
   const panel = page.locator('#room-panel');
   await expect(panel.getByRole('heading', { name: 'Duckcy' })).toBeFocused();
 
-  const menu = page.getByRole('button', { name: 'Toggle menu' });
-  const mobileMenu = await menu.isVisible();
-  if (mobileMenu) await menu.click();
+  const toggle = page.getByRole('button', { name: 'Toggle menu' });
+  if (isMobile) {
+    await toggle.click();
+    await expect(toggle).toHaveAttribute('aria-expanded', 'true');
+    await expect(page.locator('body')).toHaveClass(/\bnav-open\b/);
+  }
   const home = page.getByRole('navigation', { name: 'Main navigation' }).getByRole('link', { name: 'Home', exact: true });
   await home.focus();
   await expect(home).toBeFocused();
 
-  if (mobileMenu) {
+  if (isMobile) {
     await page.keyboard.press('Escape');
-    await expect(menu).toBeFocused();
+    await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    await expect(page.locator('body')).not.toHaveClass(/\bnav-open\b/);
+    await expect(toggle).toBeFocused();
     await expect(panel).toBeVisible();
   }
   await page.keyboard.press('Escape');
