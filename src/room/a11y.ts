@@ -77,7 +77,10 @@ export function bindRoomUi(root: HTMLElement, content: Record<string, PanelConte
       return () => { roomHandlers.delete(handler); };
     },
     setRoom(room: RoomId | null): void {
-      roomButtons?.forEach((button) => button.setAttribute('aria-pressed', String(button.dataset.room === room)));
+      roomButtons?.forEach((button) => {
+        if (button.dataset.room === room) button.setAttribute('aria-current', 'true');
+        else button.removeAttribute('aria-current');
+      });
     },
     connect(hooks: ListHooks & { onClose(): void }) {
       scene = hooks;

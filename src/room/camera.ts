@@ -1,6 +1,6 @@
 import { Box3, MathUtils, Matrix4, Quaternion, Ray, type PerspectiveCamera, Vector3 } from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
-import { HOUSE, type RoomId } from './house';
+import { HOUSE, roomOf, type Rect, type RoomId } from './house';
 import { getObject } from './registry';
 import type { RoomObjectDef } from './types';
 
@@ -14,6 +14,12 @@ const minHeight = HOUSE.height + 0.6;
 const targetMargin = 1;
 const { minX, maxX, minZ, maxZ } = HOUSE.bounds;
 const houseDiagonal = Math.hypot(maxX - minX, maxZ - minZ);
+export const OVERVIEW_MAX_DISTANCE = 2.6 * houseDiagonal;
+export const OVERVIEW_FOG_NEAR = OVERVIEW_MAX_DISTANCE + Math.hypot(maxX - minX + targetMargin, HOUSE.height, maxZ - minZ + targetMargin);
+export const OVERVIEW_CAMERA_FAR = Math.max(4 * houseDiagonal, OVERVIEW_FOG_NEAR + HOUSE.height);
+// Giữ hướng nhìn có độ nghiêng khi orbit quanh tâm hoặc tiến sát đường chân trời.
+const minOverviewPolarAngle = Math.atan2(HOUSE.wallThickness, houseDiagonal);
+const maxOverviewPolarAngle = Math.atan2(houseDiagonal, minHeight - HOUSE.height);
 const overviewAngle = Math.atan(1 / 3);
 const overviewRise = Math.cos(overviewAngle);
 const overviewRun = Math.sin(overviewAngle);
@@ -24,17 +30,19 @@ const wallBoxes = HOUSE.walls.map(({ id, rect, height }) => ({
   id,
   box: new Box3(new Vector3(rect.minX, 0, rect.minZ), new Vector3(rect.maxX, height, rect.maxZ)),
 }));
+const cutawayRay = new Ray();
+const wallHit = new Vector3();
 export const MIN_CAMERA_DISTANCE = minHeight - HOUSE.height / 2;
 
 export function overviewPose(focus: RoomId | null): CameraPose {
-  const { minX, maxX, minZ, maxZ } = HOUSE.rooms.find(({ id }) => id === focus)?.bounds ?? HOUSE.bounds;
-  const target: CameraPose['target'] = [(minX + maxX) / 2, HOUSE.height / 2, (minZ + maxZ) / 2];
-  const halfDepth = (maxZ - minZ) / 2;
+  const bounds = HOUSE.rooms.find(({ id }) => id === focus)?.bounds ?? HOUSE.bounds;
+  const target: CameraPose['target'] = [(bounds.minX + bounds.maxX) / 2, HOUSE.height / 2, (bounds.minZ + bounds.maxZ) / 2];
+  const halfDepth = (bounds.maxZ - bounds.minZ) / 2;
   const halfHeight = HOUSE.height / 2;
   // Bù chiều sâu của góc gần nhất và chừa lề ở khung nhìn dọc.
   const depth = halfDepth * overviewRun + halfHeight * overviewRise;
   const verticalExtent = halfDepth * overviewRise + halfHeight * overviewRun;
-  const horizontalExtent = (maxX - minX) / 2 / narrowAspect;
+  const horizontalExtent = (bounds.maxX - bounds.minX) / 2 / narrowAspect;
   const distance = depth + 1.08 * Math.max(verticalExtent, horizontalExtent) / Math.tan(halfVerticalFov);
   return {
     position: [target[0], target[1] + distance * overviewRise, target[2] + distance * overviewRun],
@@ -52,15 +60,58 @@ export function clampOverviewCamera(position: Vector3, target: Vector3): void {
   target.set(x, y, z);
 }
 
-export function wallsToHide(camera: Vector3, focus: Vector3): Set<string> {
-  const hidden = new Set<string>();
-  const direction = new Vector3().subVectors(focus, camera);
-  const length = direction.length();
-  if (length === 0) return hidden;
-  const ray = new Ray(camera, direction.divideScalar(length));
-  const hit = new Vector3();
-  for (const { id, box } of wallBoxes) {
-    if (box.containsPoint(camera) || (ray.intersectBox(box, hit) && camera.distanceToSquared(hit) <= length * length)) hidden.add(id);
+function cutawaySamples(bounds: Rect): Vector3[] {
+  const points: Vector3[] = [];
+  const inset = HOUSE.wallThickness / 2 + 0.001;
+  const left = bounds.minX + inset;
+  const right = bounds.maxX - inset;
+  const front = bounds.minZ + inset;
+  const back = bounds.maxZ - inset;
+  for (const x of [left, right]) {
+    for (const z of [front, back]) {
+      points.push(new Vector3(x, 0.1, z), new Vector3(x, 1.3, z));
+    }
+  }
+  const x = (bounds.minX + bounds.maxX) / 2;
+  const z = (bounds.minZ + bounds.maxZ) / 2;
+  points.push(new Vector3(x, 0.1, z), new Vector3(x, HOUSE.height, z));
+  // Mẫu dọc mép sàn bắt phần che hẹp từ tường của cánh nhà bên cạnh.
+  for (const fraction of [0.25, 0.5, 0.75]) {
+    const edgeX = MathUtils.lerp(left, right, fraction);
+    const edgeZ = MathUtils.lerp(front, back, fraction);
+    points.push(new Vector3(left, 0.1, edgeZ), new Vector3(right, 0.1, edgeZ),
+      new Vector3(edgeX, 0.1, front), new Vector3(edgeX, 0.1, back));
+  }
+  return points;
+}
+
+const cutawaySamplesByRoom = new Map(HOUSE.rooms.map(({ id, bounds }) => [id, cutawaySamples(bounds)]));
+const wholeHouseCutawaySamples = [cutawaySamples(HOUSE.bounds), ...cutawaySamplesByRoom.values()].flat();
+
+export function wallsToHide(camera: Vector3, focus: Vector3): Set<string>;
+export function wallsToHide(camera: Vector3, focus: Vector3, room: RoomId | null, hidden: Set<string>): Set<string>;
+export function wallsToHide(
+  camera: Vector3,
+  focus: Vector3,
+  room = roomOf(focus.x, focus.z),
+  hidden = new Set<string>(),
+): Set<string> {
+  hidden.clear();
+  if (camera.equals(focus)) return hidden;
+  const samples = (room && cutawaySamplesByRoom.get(room)) || wholeHouseCutawaySamples;
+  cutawayRay.origin.copy(camera);
+  for (const point of samples) {
+    const length = cutawayRay.direction.subVectors(point, camera).length();
+    if (length === 0) continue;
+    cutawayRay.direction.divideScalar(length);
+    const lengthSquared = length * length;
+    for (const { id, box } of wallBoxes) {
+      // Một góc nằm trong tường không phải là lý do để ẩn tường đó.
+      if (hidden.has(id) || box.containsPoint(point)) continue;
+      if (box.containsPoint(camera) || (cutawayRay.intersectBox(box, wallHit) && camera.distanceToSquared(wallHit) < lengthSquared)) {
+        hidden.add(id);
+      }
+    }
   }
   return hidden;
 }
@@ -100,9 +151,9 @@ export function createCameraRig(camera: PerspectiveCamera, domElement: HTMLEleme
   controls.enableDamping = !reduced;
   controls.zoomToCursor = true;
   controls.minDistance = MIN_CAMERA_DISTANCE;
-  controls.maxDistance = 2.6 * houseDiagonal;
-  controls.minPolarAngle = Math.atan2(HOUSE.wallThickness, houseDiagonal);
-  controls.maxPolarAngle = Math.atan2(houseDiagonal, minHeight - HOUSE.height);
+  controls.maxDistance = OVERVIEW_MAX_DISTANCE;
+  controls.minPolarAngle = minOverviewPolarAngle;
+  controls.maxPolarAngle = maxOverviewPolarAngle;
   controls.listenToKeyEvents(domElement);
 
   let enabled = true;

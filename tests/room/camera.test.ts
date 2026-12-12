@@ -1,4 +1,5 @@
-import { Box3, PerspectiveCamera, Vector3 } from 'three';
+import { Box3, Matrix4, PerspectiveCamera, Quaternion, Ray, Vector3 } from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { clampOverviewCamera, createCameraRig, ease, flightTarget, overviewPose, wallsToHide } from '../../src/room/camera';
 import { HOUSE } from '../../src/room/house';
@@ -58,6 +59,8 @@ describe('Overview geometry', () => {
           expect(wholeHouse.containsPoint(position)).toBe(false);
           expect(target.x).toBeGreaterThanOrEqual(minX - 1);
           expect(target.x).toBeLessThanOrEqual(maxX + 1);
+          expect(target.y).toBeGreaterThanOrEqual(0);
+          expect(target.y).toBeLessThanOrEqual(HOUSE.height);
           expect(target.z).toBeGreaterThanOrEqual(minZ - 1);
           expect(target.z).toBeLessThanOrEqual(maxZ + 1);
         }
@@ -76,6 +79,8 @@ describe('Overview geometry', () => {
 
   it.each([1.78, 0.5])('projects the whole house into the viewport at aspect %s', (aspect) => {
     const camera = new PerspectiveCamera(52, aspect, 0.08, 100);
+    camera.zoom = Math.min(1.6, aspect / 0.5);
+    camera.updateProjectionMatrix();
     const { position, target } = overviewPose(null);
     expect(position[1]).toBeGreaterThan(minHeight);
     camera.position.fromArray(position);
@@ -109,15 +114,64 @@ describe('Overview geometry', () => {
     }
   });
 
-  it('cuts only wall boxes crossed by the finite 3D segment to the focus', () => {
+  it('keeps the far wall when cutting the near wall and leaves a clear high sightline alone', () => {
     const focus = new Vector3(4, 1.5, 0);
-    expect(wallsToHide(new Vector3(12, 1.5, 0), focus)).toEqual(new Set(['skills-east']));
-    expect(wallsToHide(new Vector3(12, 6, 0), focus)).toEqual(new Set());
-    expect(wallsToHide(new Vector3(12, 1.5, 0), new Vector3(-4, 1.5, 0))).toEqual(new Set([
-      'skills-east', 'hall-east', 'hall-west',
-    ]));
-    expect(wallsToHide(new Vector3(12, 1.5, -4), new Vector3(4, 1.5, -4))).toEqual(new Set());
-    expect(wallsToHide(focus, focus)).toEqual(new Set());
+    const hidden = wallsToHide(new Vector3(12, 3.2, 0), focus);
+    expect(hidden).toContain('skills-east');
+    expect(hidden).not.toContain('hall-east');
+    expect(wallsToHide(new Vector3(5, 30, 0), focus)).toEqual(new Set());
+    expect(hidden).toContain('skills-east');
+  });
+
+  it.each([null, ...HOUSE.rooms.map(({ id }) => id)])('exposes all sampled floor and objects for %s over 16 azimuths and 20°–75°', (roomId) => {
+    const pose = overviewPose(roomId);
+    const target = new Vector3(...pose.target);
+    const distance = new Vector3(...pose.position).distanceTo(target);
+    const rooms = HOUSE.rooms.filter(({ id }) => roomId === null || id === roomId);
+    const floor = rooms.flatMap(({ bounds }) => {
+      const points: Vector3[] = [];
+      for (let x = bounds.minX + 0.4; x < bounds.maxX - 0.3; x += 0.5) {
+        for (let z = bounds.minZ + 0.4; z < bounds.maxZ - 0.3; z += 0.5) points.push(new Vector3(x, 0.05, z));
+      }
+      return points;
+    });
+    const objects = ROOM_OBJECTS.filter(({ id }) => rooms.some(({ objectIds }) => objectIds.includes(id)))
+      .map(({ position: [x, y, z], size: [, h] }) => new Vector3(x, y + h / 2, z));
+    const wallBoxes = HOUSE.walls.map(({ id, rect, height }) => ({
+      id, box: new Box3(new Vector3(rect.minX, 0, rect.minZ), new Vector3(rect.maxX, height, rect.maxZ)),
+    }));
+    const ray = new Ray();
+    const hit = new Vector3();
+    const hidden = new Set<string>();
+    const failures: string[] = [];
+    for (const elevation of [20, 25, 30, 35, 40, 45, 60, 75]) {
+      const pitch = elevation * Math.PI / 180;
+      for (let step = 0; step < 16; step++) {
+        const yaw = step * Math.PI / 8;
+        const eye = new Vector3(Math.sin(yaw) * Math.cos(pitch), Math.sin(pitch), Math.cos(yaw) * Math.cos(pitch))
+          .multiplyScalar(distance).add(target);
+        const result = wallsToHide(eye, target, roomId, hidden);
+        const visible = wallBoxes.filter(({ id }) => !result.has(id));
+        const blocked = (point: Vector3) => {
+          ray.origin.copy(eye);
+          ray.direction.subVectors(point, eye).normalize();
+          const limit = eye.distanceTo(point) - 1e-6;
+          return visible.some(({ box }) => ray.intersectBox(box, hit) && eye.distanceTo(hit) < limit);
+        };
+        const blockedFloor = floor.filter(blocked).length;
+        const blockedObjects = objects.filter(blocked).length;
+        if (blockedFloor || blockedObjects) failures.push(`${elevation}°/${step}: ${blockedFloor} floor, ${blockedObjects} objects`);
+      }
+    }
+    expect(failures).toEqual([]);
+  });
+
+  it('keeps a wall whose only intersections are samples inside its own thickness', () => {
+    const target = new Vector3(...overviewPose('skills').target);
+    const eye = new Vector3(5, 3.2, 0);
+    const set = new Set<string>(['stale']);
+    expect(wallsToHide(eye, target, 'skills', set)).toBe(set);
+    expect(set).toEqual(new Set());
   });
 });
 
@@ -138,6 +192,71 @@ describe('Overview rig', () => {
   afterEach(() => {
     rig.dispose();
     vi.restoreAllMocks();
+  });
+
+  it.each([false, true])('enables cursor zoom and sets initial damping for reduced=%s', (reduced) => {
+    const created = createCameraRig(new PerspectiveCamera(), document.createElement('canvas'), reduced);
+    try {
+      expect(created.controls.zoomToCursor).toBe(true);
+      expect(created.controls.enableDamping).toBe(!reduced);
+    } finally {
+      created.dispose();
+    }
+  });
+
+  it('pans with arrow keys on the canvas and ignores keys on a sibling', () => {
+    const sibling = document.createElement('input');
+    canvas.tabIndex = 0;
+    document.body.append(canvas, sibling);
+    const start = camera.position.clone();
+    const arrow = () => new KeyboardEvent('keydown', { code: 'ArrowLeft', bubbles: true });
+    sibling.dispatchEvent(arrow());
+    expect(camera.position.distanceTo(start)).toBeCloseTo(0, 10);
+    canvas.dispatchEvent(arrow());
+    expect(camera.position.distanceTo(start)).toBeGreaterThan(0.0001);
+  });
+
+  it('snaps without a window and restores damping', async () => {
+    const detached = document.implementation.createHTMLDocument();
+    const camera = new PerspectiveCamera();
+    const { request } = fakeFlightFrames();
+    const detachedRig = createCameraRig(camera, detached.createElement('canvas'), false);
+    try {
+      await detachedRig.flyTo('duck');
+      expect(detachedRig.controls.target.toArray()).toEqual(flightTarget(ROOM_OBJECTS[0]).target);
+      expect(camera.position.y).toBeCloseTo(flightTarget(ROOM_OBJECTS[0]).position[1]);
+      expect(detachedRig.controls.enabled).toBe(true);
+      expect(detachedRig.controls.enableDamping).toBe(true);
+      expect(request).not.toHaveBeenCalled();
+    } finally {
+      detachedRig.dispose();
+    }
+  });
+
+  it('ignores object, room and whole-house flights while disabled', async () => {
+    const { advance, request } = fakeFlightFrames();
+    rig.setEnabled(false);
+    camera.position.set(1, 1.55, 0);
+    const orientation = camera.quaternion.clone();
+    const target = rig.controls.target.clone();
+    const flights = [rig.flyTo('duck'), rig.flyToRoom('skills'), rig.flyToRoom(null)];
+    advance(600);
+    await Promise.all(flights);
+    expect(request).not.toHaveBeenCalled();
+    expect(camera.position.toArray()).toEqual([1, 1.55, 0]);
+    expect(camera.quaternion.toArray()).toEqual(orientation.toArray());
+    expect(rig.controls.target.toArray()).toEqual(target.toArray());
+    expect(rig.controls.enabled).toBe(false);
+    expect(rig.isFlying()).toBe(false);
+  });
+
+  it('removes its change listener on disposal', () => {
+    const add = vi.spyOn(OrbitControls.prototype, 'addEventListener');
+    const created = createCameraRig(new PerspectiveCamera(), document.createElement('canvas'), false);
+    const listener = add.mock.calls.find(([type]) => type === 'change')![1];
+    expect(created.controls.hasEventListener('change', listener)).toBe(true);
+    created.dispose();
+    expect(created.controls.hasEventListener('change', listener)).toBe(false);
   });
 
   it('eases monotonically with a smooth start and finish', () => {
@@ -194,8 +313,11 @@ describe('Overview rig', () => {
     const duck = ROOM_OBJECTS.find(({ id }) => id === 'duck')!;
     const [x, , z] = duck.position;
     camera.position.set(x - 0.01, 8, z - 3);
-    rig.controls.target.set(x - 0.02, 4, z);
+    rig.controls.target.set(x - 0.02, 2.5, z);
     camera.lookAt(rig.controls.target);
+    const from = camera.quaternion.clone();
+    const end = flightTarget(duck, Math.atan2(camera.position.x - x, camera.position.z - z));
+    const to = new Quaternion().setFromRotationMatrix(new Matrix4().lookAt(new Vector3(...end.position), new Vector3(...end.target), camera.up));
     const yaw = () => {
       const direction = camera.getWorldDirection(new Vector3());
       return Math.atan2(-direction.x, -direction.z);
@@ -205,6 +327,8 @@ describe('Overview rig', () => {
     for (let step = 1; step < 20; step++) {
       advance(30);
       expect(Math.abs(yaw())).toBeGreaterThan(3);
+      const expected = from.clone().slerp(to, ease(step / 20));
+      expect(Math.abs(camera.quaternion.dot(expected))).toBeCloseTo(1, 12);
     }
     advance(30);
     await flight;

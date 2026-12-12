@@ -106,7 +106,7 @@ Layout (Claude's proposal from the spec, section 4.1; adjust only within the spe
 
 **Interfaces:**
 - Consumes: `overviewPose(null)`; the duck group's world position from `parts.objects`.
-- Produces: `startRoomIntro({ stage, duck, camera, target, reduced, onSkip, endPose })` where `endPose: CameraPose` replaces the hard-coded old overview; the box and lid are placed at the duck's current position; the camera path starts above the house (never lower than `HOUSE.height + 0.6`) and ends at `endPose`. `shouldLoadIntro`, `markIntroSeen`, `?room-intro`, "Skip intro" behave as before.
+- Produces: `startRoomIntro({ stage, duck, camera, target, reduced, onSkip, endPose })` where `endPose: CameraPose` replaces the hard-coded old overview; the box and lid are placed at the duck's current position; the camera path starts above the house (never lower than `HOUSE.height + 0.6`) and ends at `endPose`. `shouldPlayIntro`, `markIntroSeen`, `?room-intro`, "Skip intro" behave as before.
 
 - [ ] **Step 1: Failing tests:** `the intro box is centred on the duck's position, not the origin`; `the camera path never goes below HOUSE.height + 0.6 and ends at endPose`; `skip and reduced motion still end at endPose`.
 - [ ] **Step 2: Run** `npx vitest run tests/room/intro.test.ts`. Expected: FAIL.

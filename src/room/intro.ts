@@ -5,6 +5,7 @@ import { disposeObject } from './resources';
 
 const seenKey = 'room-intro-seen';
 const duration = 1_800;
+const minCameraHeight = HOUSE.height + 0.6;
 
 export function shouldPlayIntro(storage: Storage, reduced: boolean): boolean {
   if (reduced) return false;
@@ -48,15 +49,16 @@ export function startRoomIntro({ stage, duck, camera, target, reduced, onSkip, e
   onSkip(): void;
   endPose: CameraPose;
 }) {
-  const overview = new Vector3(...endPose.position);
-  const overviewTarget = new Vector3(...endPose.target);
+  const [x, y, z] = endPose.position;
+  const landing = new Vector3(x, Math.max(y, minCameraHeight), z);
+  const landingTarget = new Vector3(...endPose.target);
   const aimCamera = () => {
     camera.lookAt(target);
     camera.updateMatrixWorld(true);
   };
   const land = () => {
-    camera.position.copy(overview);
-    target.copy(overviewTarget);
+    camera.position.copy(landing);
+    target.copy(landingTarget);
     aimCamera();
   };
   if (reduced) {
@@ -75,12 +77,12 @@ export function startRoomIntro({ stage, duck, camera, target, reduced, onSkip, e
   } catch { return; }
 
   const anchor = duck.getWorldPosition(new Vector3());
-  const high = overview.clone().add(new Vector3(0, HOUSE.height, 0));
+  const high = landing.clone().add(new Vector3(0, HOUSE.height, 0));
   const highTarget = anchor.clone().add(new Vector3(0, 0.55, 0));
   const { box, lid } = makeBox();
-  box.position.copy(parent.worldToLocal(anchor.clone()));
-  // Đổi độ lún theo trục đứng thế giới sang hệ cha và giữ nguyên tư thế gốc của vịt.
-  const liftStart = parent.worldToLocal(anchor.clone().add(new Vector3(0, -0.43, 0))).sub(box.position);
+  box.position.copy(duck.position);
+  const liftStart = parent.worldToLocal(anchor.clone().add(new Vector3(0, -0.43, 0))).sub(duck.position);
+  // Nhấc cả nhóm theo trục đứng thế giới để không đổi tư thế gốc của vịt.
   const lift = new Group();
   lift.add(duck);
   parent.add(lift, box);
@@ -106,8 +108,8 @@ export function startRoomIntro({ stage, duck, camera, target, reduced, onSkip, e
     if (progress >= 1) land();
     else {
       const cameraProgress = ease(progress);
-      camera.position.lerpVectors(high, overview, cameraProgress);
-      target.lerpVectors(highTarget, overviewTarget, cameraProgress);
+      camera.position.lerpVectors(high, landing, cameraProgress);
+      target.lerpVectors(highTarget, landingTarget, cameraProgress);
       aimCamera();
     }
     lid.rotation.x = (-Math.PI / 2) * ease(progress / 0.42);
@@ -118,8 +120,8 @@ export function startRoomIntro({ stage, duck, camera, target, reduced, onSkip, e
   update(0);
   return {
     update,
-    finish(restoreOverview: boolean, restoreFocus: boolean) {
-      if (restoreOverview) land();
+    finish(landCamera: boolean, restoreFocus: boolean) {
+      if (landCamera) land();
       parent.add(duck);
       duck.updateWorldMatrix(true, true);
       parent.remove(lift, box);

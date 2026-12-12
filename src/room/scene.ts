@@ -3,6 +3,7 @@ import {
   Mesh, MeshBasicMaterial, MeshStandardMaterial, PCFShadowMap, PerspectiveCamera, Scene, Vector3,
 } from 'three';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+import { OVERVIEW_CAMERA_FAR, OVERVIEW_FOG_NEAR } from './camera';
 import type { Quality } from './gate';
 import { doorPieces, HOUSE, HOUSE_DOOR_HEIGHT, type HouseDoor, type HouseWall, type Rect, type RoomId } from './house';
 import { makePlaceholder } from './placeholders';
@@ -74,7 +75,7 @@ export function createScene({ quality, theme }: { quality: Quality; theme: Theme
   const scene = new Scene();
   try {
     const sky = new Color();
-    const fog = new Fog(0, houseDiagonal, 3 * houseDiagonal);
+    const fog = new Fog(0, OVERVIEW_FOG_NEAR, OVERVIEW_CAMERA_FAR);
     scene.background = sky;
     scene.fog = fog;
 
@@ -142,7 +143,7 @@ export function createScene({ quality, theme }: { quality: Quality; theme: Theme
     northWall.mesh.add(pane);
 
     const parts = {
-      scene, camera: new PerspectiveCamera(52, 1, 0.08, 4 * houseDiagonal),
+      scene, camera: new PerspectiveCamera(52, 1, 0.08, OVERVIEW_CAMERA_FAR),
       rendererConfig: { shadows: quality.shadows, shadowType: PCFShadowMap },
       objects, rooms, walls, occluders, sky, fog, ambient, key, floor, rug, wall, pane,
     } satisfies SceneParts;

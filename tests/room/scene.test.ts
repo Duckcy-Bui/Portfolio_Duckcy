@@ -1,6 +1,7 @@
 import { Box3, BufferGeometry, Color, Material, Mesh, Raycaster, Scene, Vector3, type Object3D } from 'three';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as house from '../../src/room/house';
+import { OVERVIEW_CAMERA_FAR, OVERVIEW_FOG_NEAR } from '../../src/room/camera';
 import * as placeholders from '../../src/room/placeholders';
 import { applyThemeScene, createScene, disposeScene, ROOM_WALL_HEIGHT, setWallCutaway, WINDOW_PANE_NAME } from '../../src/room/scene';
 import { themeScene } from '../../src/room/theme-scene';
@@ -139,12 +140,14 @@ describe('house scene', () => {
     }
   });
 
-  it('fog and camera far plane cover the house diagonal', () => {
+  it('uses the Overview fog and far plane from the first scene frame', () => {
     const { minX, maxX, minZ, maxZ } = HOUSE.bounds;
     const diagonal = Math.hypot(maxX - minX, maxZ - minZ);
     expect(parts.fog.near).toBeGreaterThanOrEqual(diagonal);
+    expect(parts.fog.near).toBe(OVERVIEW_FOG_NEAR);
     expect(parts.fog.far).toBeGreaterThan(parts.fog.near);
-    expect(parts.camera.far).toBeGreaterThanOrEqual(parts.fog.far);
+    expect(parts.fog.far).toBe(OVERVIEW_CAMERA_FAR);
+    expect(parts.camera.far).toBe(parts.fog.far);
   });
 });
 
