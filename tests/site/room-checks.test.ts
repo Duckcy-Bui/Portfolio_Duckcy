@@ -6,8 +6,9 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { gzipSync } from 'node:zlib';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { findPrivate, glbBudget, gzipBytes, jsReach, LIGHTHOUSE_PAGES, LIGHTHOUSE_RUNS, normalizeForScan, roomOnlyFiles } from '../../scripts/room-checks.mjs';
+import { digitStreams, findPrivate, glbBudget, gzipBytes, jsReach, LIGHTHOUSE_PAGES, LIGHTHOUSE_RUNS, normalizeForScan, redactDiagnostic, roomOnlyFiles } from '../../scripts/room-checks.mjs';
 import { artifactManifest, REQUIRED_ROUTES, SITE_ORIGIN, verifySite } from '../../scripts/verify-site.mjs';
+import { findPrivate as frozenFindPrivate, redactDiagnostic as frozenRedactDiagnostic } from './room-checks-403c979.fixture.mjs';
 
 const profile = vi.hoisted(() => ({
   phone: '+999 (701) 486-203',
@@ -41,6 +42,10 @@ function mixedPercent(value: string) {
     if (/[A-F]/.test(escape)) lower = !lower;
     return lower ? escape.toLowerCase() : escape;
   });
+}
+
+function dashTelephone() {
+  return profile.telephone.replace(/^(\d{3})(\d{4})(\d+)$/, '$1\u2011$2\u2011$3');
 }
 
 function containsPrivateOutput(text: string, forms: string[]) {
@@ -126,15 +131,128 @@ describe('room check helpers', () => {
     expect(gzipBytes(bytes)).toBe(gzipSync(bytes).byteLength);
   });
 
-  it('decodes valid escapes next to malformed ones and keeps case rules local to the match', () => {
+  it('decodes valid escapes next to malformed ones and normalizes text case', () => {
     const views = normalizeForScan('%GG|%FF%2541|&amp;|\\u{65}|Ａ\u200B\u00A0');
     expect(views.some((view) => view.includes('%GG') && view.includes('A'))).toBe(true);
     expect(views.some((view) => view.endsWith('|&|e|A'))).toBe(true);
-    expect(findPrivate(['<p>CASE SENSITIVE</p><a href="/x%20y">x</a>'], ['Case Sensitive'])).toEqual([]);
+    expect(findPrivate(['<p>CASE SENSITIVE</p><a href="/x%20y">x</a>'], ['Case Sensitive'])).toEqual(['0']);
     expect(findPrivate(['/case%20sensitive'], ['Case Sensitive'])).toEqual(['0']);
     expect(findPrivate(['CONTACT@EXAMPLE.INVALID'], ['contact@example.invalid'])).toEqual(['0']);
     expect(findPrivate(['12-34-5'], ['12345'])).toEqual([]);
   });
+
+  it('maps decimal scripts and keeps Unicode runs separate at commas, semicolons and letters', () => {
+    const normalized = digitStreams('a１２\u2011٣٤\u2028५६b,12;34,56');
+    expect(normalized).toEqual(['123456']);
+    const values = { dateOfBirth: '12/34/56' };
+    expect(findPrivate(['12\u202934\u203f56'], values)).toEqual(['dateOfBirth']);
+    expect(findPrivate(['[12,34,56]', '12;34;56', '12a34b56'], values)).toEqual([]);
+    expect(redactDiagnostic('before 12\u201134\u221256 after', values)).toBe('before<redacted:dateOfBirth>after');
+    expect(redactDiagnostic('/absent/12\u201134\u221256-detail/next', values)).toBe('/absent/<redacted:dateOfBirth>/next');
+    expect(redactDiagnostic('asset-12\u201134\u221256.js', values)).toBe('<redacted:dateOfBirth>');
+  });
+
+  it('normalizes text space and format characters, dashes and case before scanning and redacting', () => {
+    const values = { location: 'Qambra-Test Field' };
+    const href = '/absent/' + mixedPercent('QAMBRA\u2014TEST\u200b\u200d\u2002FIELD') + '/next';
+    expect(findPrivate([href], values)).toEqual(['location']);
+    expect(redactDiagnostic(href, values)).toBe('/absent/<redacted:location>/next');
+  });
+});
+
+const fuzzSeed = 0x09a3c979;
+const fuzzCases = 20_000;
+
+function syntheticPrivacyCorpus() {
+  const separatorCategory = /[\p{Pd}\p{Zs}\p{Cf}]/u;
+  const separators: string[] = [];
+  for (let point = 0; point <= 0x10ffff; point++) {
+    const char = String.fromCodePoint(point);
+    if (separatorCategory.test(char)) separators.push(char);
+  }
+  let state = fuzzSeed;
+  const random = (max: number) => {
+    state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+    return Math.floor(state / 2 ** 32 * max);
+  };
+  const percent = (text: string) => Buffer.from(text).toString('hex').replace(/../g, (hex) => '%' + hex.toUpperCase());
+  const encoders = [
+    (text: string) => text,
+    percent,
+    (text: string) => percent(text).toLowerCase(),
+    (text: string) => percent(text).replace(/%../g, (escape) => random(2) ? escape.toLowerCase() : escape),
+    (text: string) => encodeURIComponent(percent(text)),
+    (text: string) => Array.from(text, (char) => `&#${char.codePointAt(0)};`).join(''),
+    (text: string) => Array.from(text, (char) => `&#x${char.codePointAt(0)!.toString(16)};`).join(''),
+    (text: string) => text.replace(/[\s\S]/g, (char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, '0')}`),
+  ];
+  const placements = [
+    (text: string) => `plain ${text} proof`,
+    (text: string) => `<a href="/fixtures/${text}/next">Fixture</a>`,
+    (text: string) => `export-${text}.js`,
+    (text: string) => `artifacts/evidence/payload-${text}/manifest.json`,
+  ];
+  const used = new Set<string>();
+  function* generate() {
+    for (let index = 0; index < fuzzCases; index++) {
+      const digits = Array.from({ length: 9 + random(5) }, () => random(10)).join('');
+      const breaks = new Set<number>();
+      const count = 2 + random(3);
+      while (breaks.size < count) breaks.add(1 + random(digits.length - 1));
+      let rendered = '';
+      for (const [position, digit] of Array.from(digits).entries()) {
+        if (breaks.has(position)) {
+          const length = 1 + random(3);
+          for (let part = 0; part < length; part++) {
+            const separator = separators[random(separators.length)];
+            used.add(separator);
+            rendered += separator;
+          }
+        }
+        rendered += digit;
+      }
+      const text = placements[random(placements.length)](encoders[random(encoders.length)](rendered));
+      yield { text, digits, values: { phone: digits } };
+    }
+  }
+  return { generate, separators, used };
+}
+
+it('ratchets 20,000 seeded privacy compositions against the frozen 403c979 matcher', () => {
+  const start = performance.now();
+  const { generate, separators, used } = syntheticPrivacyCorpus();
+  // Oracle độc lập cho các chữ số ASCII tổng hợp trong fixture.
+  const leaked = (text: string, digits: string) => normalizeForScan(text).some((view: string) =>
+    (view.match(/[\d\p{Pd}\p{Zs}\p{Zl}\p{Zp}\p{Cf}\p{Pc}()+./·•−]+/gu) ?? [])
+      .some((run) => run.replace(/\D/g, '').includes(digits)));
+  let frozenDetectionMisses = 0;
+  let frozenMaskingMisses = 0;
+  let newDetectionMisses = 0;
+  let newMaskingMisses = 0;
+  let detectionRegressions = 0;
+  let maskingRegressions = 0;
+  for (const { text, digits, values } of generate()) {
+    const frozenDetected = frozenFindPrivate([text], values).includes('phone');
+    const detected = findPrivate([text], values).includes('phone');
+    const frozenOutput = frozenRedactDiagnostic(text, values);
+    const output = redactDiagnostic(text, values);
+    const frozenMasked = frozenOutput !== text && !leaked(frozenOutput, digits);
+    const masked = output !== text && !leaked(output, digits);
+    frozenDetectionMisses += Number(!frozenDetected);
+    frozenMaskingMisses += Number(!frozenMasked);
+    newDetectionMisses += Number(!detected);
+    newMaskingMisses += Number(!masked);
+    detectionRegressions += Number(frozenDetected && !detected);
+    maskingRegressions += Number(frozenMasked && !masked);
+  }
+  const elapsedMs = Math.round(performance.now() - start);
+  console.info('Room privacy corpus', { seed: fuzzSeed, cases: fuzzCases, elapsedMs, separatorCount: separators.length, frozenDetectionMisses, frozenMaskingMisses });
+  expect(used.size).toBe(separators.length);
+  expect(frozenDetectionMisses).toBeGreaterThan(0);
+  expect(frozenMaskingMisses).toBeGreaterThan(0);
+  expect({ newDetectionMisses, newMaskingMisses, detectionRegressions, maskingRegressions })
+    .toEqual({ newDetectionMisses: 0, newMaskingMisses: 0, detectionRegressions: 0, maskingRegressions: 0 });
+  expect(elapsedMs).toBeLessThan(10_000);
 });
 
 describe('room verification gate', () => {
@@ -189,6 +307,22 @@ describe('room verification gate', () => {
     for (const output of outputs) {
       expect(containsPrivateOutput(output, [profile.location, encoded, ordinary])).toBe(false);
     }
+  });
+
+  it('detects Unicode dashes in an encoded telephone and masks every verify output', async () => {
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const encoded = mixedPercent(dashTelephone());
+    const options = await fixture({
+      'room/index.html': html(roomRoute, `<a href="/absent/${encoded}/tail">Synthetic link</a>`),
+      [`_astro/${encoded}.js`]: 'export {};',
+    });
+    const report = await verifySite(options);
+    const stderr = error.mock.calls.map((args) => args.join(' ')).join('\n');
+    expect.soft(report.failures.some(({ message }) => message === 'Private profile field: telephone')).toBe(true);
+    expect.soft(stderr.includes('/absent/<redacted:telephone>/tail')).toBe(true);
+    const outputs = [stderr, JSON.stringify(log.mock.calls), JSON.stringify(report), await readFile(options.output, 'utf8')];
+    expect(outputs.some((output) => containsPrivateOutput(output, [dashTelephone(), encoded]))).toBe(false);
   });
 
   it.each([
@@ -247,6 +381,17 @@ describe('room verification gate', () => {
     };
     const options = await fixture(entries);
     expect(jsReach(options.directory, '/', readFileSync)).toEqual(new Set(['_astro/shared.js']));
+    expect((await verifySite(options)).passed).toBe(true);
+  });
+
+  it('applies the same script type filter to external and inline JavaScript', async () => {
+    const options = await fixture({
+      'index.html': html('/', '<script type="application/ld+json" src="/_astro/app.js"></script>'
+        + '<script type="application/json" src="/_astro/not-a-script.js"></script>'
+        + '<script type="text/javascript; charset=utf-8" src="/_astro/home.js"></script>'),
+      '_astro/not-a-script.js': 'import "/_astro/app.js";',
+    });
+    expect(jsReach(options.directory, '/', readFileSync)).toEqual(new Set(['_astro/home.js', '_astro/shared.js']));
     expect((await verifySite(options)).passed).toBe(true);
   });
 
@@ -382,17 +527,20 @@ describe('QA report Lighthouse coverage', () => {
   it('redacts encoded manifest paths and copied evidence strings in the QA JSON and process output', async () => {
     const { run, write, workspace, pages } = await qaFixture();
     const encoded = mixedPercent(profile.location);
+    const encodedTelephone = mixedPercent(dashTelephone());
     await write(`dist/_astro/${encoded}.js`, 'synthetic');
+    await write(`dist/_astro/${encodedTelephone}.js`, 'synthetic');
     const manifest = await artifactManifest(join(workspace, 'dist'));
     await write('artifacts/site-verification.json', {
-      passed: true, artifact: manifest, failures: [{ page: `/copy/${encoded}/`, message: encoded }],
+      passed: true, artifact: manifest, failures: [{ page: `/copy/${encoded}/`, message: encodedTelephone }],
     });
     await write('artifacts/browser-build.json', { artifactDigest: manifest.digest, filteredRun: false });
     const { status, json, stdout, stderr } = await run(pages, manifest.digest);
     expect.soft(status).toBe(0);
     expect.soft(json.includes('<redacted:location>')).toBe(true);
+    expect.soft(json.includes('<redacted:telephone>')).toBe(true);
     for (const output of [stdout, stderr, json]) {
-      expect(containsPrivateOutput(output, [profile.location, encoded])).toBe(false);
+      expect(containsPrivateOutput(output, [profile.location, encoded, dashTelephone(), encodedTelephone])).toBe(false);
     }
   });
 });

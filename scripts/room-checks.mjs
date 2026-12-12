@@ -43,12 +43,13 @@ function importedScripts(path, source) {
   return imports;
 }
 
+function isJavaScript(script) {
+  const type = (script.getAttribute('type') ?? '').split(';')[0].trim().toLowerCase();
+  return /^(?:|module|(?:application|text)\/(?:x-)?(?:java|ecma)script|text\/(?:javascript1\.[0-5]|jscript|livescript))$/.test(type);
+}
+
 export function inlineScripts(document) {
-  return Array.from(document.querySelectorAll('script:not([src])')).flatMap((script) => {
-    const type = (script.getAttribute('type') ?? '').split(';')[0].trim().toLowerCase();
-    const javascript = /^(?:|module|(?:application|text)\/(?:x-)?(?:java|ecma)script|text\/(?:javascript1\.[0-5]|jscript|livescript))$/;
-    return javascript.test(type) ? [script.textContent] : [];
-  });
+  return Array.from(document.querySelectorAll('script:not([src])')).filter(isJavaScript).map((script) => script.textContent);
 }
 
 export function jsReach(distDir, htmlRoute, readFile, document) {
@@ -58,6 +59,7 @@ export function jsReach(distDir, htmlRoute, readFile, document) {
   const htmlPath = url.pathname.endsWith('/') ? `${path ? `${path}/` : ''}index.html` : path;
   const html = document ?? JSDOM.fragment(String(readFile(resolve(distDir, htmlPath))));
   const pending = [...html.querySelectorAll('script[src], link[rel~="modulepreload"][href]')]
+    .filter((element) => element.tagName !== 'SCRIPT' || isJavaScript(element))
     .map((element) => localScript(element.getAttribute(element.tagName === 'SCRIPT' ? 'src' : 'href'), url))
     .filter(Boolean);
   const seen = new Set();
@@ -91,6 +93,13 @@ export function roomOnlyFiles(reachByRoute) {
 
 function decodeEntities(text, cache) {
   return text.replace(/&(?:#[0-9]+;?|#[xX][0-9a-fA-F]+;?|[a-zA-Z][a-zA-Z0-9]*;?)/g, (entity) => {
+    if (entity.startsWith('&#')) {
+      const hex = entity[2].toLowerCase() === 'x';
+      const point = Number.parseInt(entity.slice(hex ? 3 : 2), hex ? 16 : 10);
+      if (point === 0 || point > 0x10ffff || (point >= 0xd800 && point <= 0xdfff)) return '\ufffd';
+      // Giữ ánh xạ HTML đặc biệt của các mã điều khiển C1.
+      if (point < 0x80 || point > 0x9f) return String.fromCodePoint(point);
+    }
     if (!cache.has(entity)) cache.set(entity, JSDOM.fragment(entity).textContent);
     return cache.get(entity);
   });
@@ -114,9 +123,11 @@ const unicodeViews = (text) => [
   text.replace(invisible, '').replaceAll('\u00a0', '').normalize('NFKC'),
 ];
 
-function scanViews(text, onEncodedToken, limits = [2, 3, 1], entityCache = new Map()) {
+function scanViews(text) {
   const views = new Set();
   const visited = new Map();
+  const entityCache = new Map();
+  const decoders = [(value) => decodeEntities(value, entityCache), decodePercent, decodeJavaScript];
   const visit = (current, remaining) => {
     const key = remaining.join(',');
     if (!visited.has(key)) visited.set(key, new Set());
@@ -128,18 +139,6 @@ function scanViews(text, onEncodedToken, limits = [2, 3, 1], entityCache = new M
       if (view !== current) visit(view, remaining);
     }
 
-    const decoders = [
-      (value) => decodeEntities(value, entityCache),
-      (value) => {
-        if (onEncodedToken && /%[\da-f]{2}/i.test(value)) {
-          for (const token of value.match(/[^\s"'<>\x60]+/g) ?? []) {
-            if (/%[\da-f]{2}/i.test(token)) onEncodedToken(token, remaining);
-          }
-        }
-        return decodePercent(value);
-      },
-      decodeJavaScript,
-    ];
     for (const [index, decode] of decoders.entries()) {
       if (remaining[index] === 0) continue;
       const next = decode(current);
@@ -149,7 +148,7 @@ function scanViews(text, onEncodedToken, limits = [2, 3, 1], entityCache = new M
       visit(next, rest);
     }
   };
-  visit(text, limits);
+  visit(text, [2, 3, 1]);
   return views;
 }
 
@@ -157,42 +156,56 @@ export function normalizeForScan(text) {
   return [...scanViews(text)];
 }
 
-const phoneDigits = (value) => value.replace(/[ .()+\t-]/g, '');
+const digitLikeRun = /[\p{Nd}\p{Pd}\p{Zs}\p{Zl}\p{Zp}\p{Cf}\p{Pc}()+./·•−‐‑‒–—―﹣－]+/gu;
+const decimalDigit = /\p{Nd}/u;
+const asciiDigits = new Map();
+
+function asciiDigit(digit) {
+  if (digit >= '0' && digit <= '9') return digit;
+  if (!asciiDigits.has(digit)) {
+    const point = digit.codePointAt(0);
+    let zero = point;
+    // Các khối Nd xếp chữ số theo thứ tự 0–9, kể cả những khối liền nhau.
+    while (decimalDigit.test(String.fromCodePoint(zero - 1))) zero--;
+    asciiDigits.set(digit, String((point - zero) % 10));
+  }
+  return asciiDigits.get(digit);
+}
+
+export function digitStreams(view) {
+  return (view.normalize('NFKC').match(digitLikeRun) ?? []).flatMap((run) => {
+    const digits = run.match(/\p{Nd}/gu);
+    return digits?.length >= 6 ? [digits.map(asciiDigit).join('')] : [];
+  });
+}
+
+function comparableText(text) {
+  return text.replace(/[\p{Zs}\p{Cf}]+/gu, ' ').replace(/\p{Pd}/gu, '-').toLowerCase();
+}
 
 function prepareFields(values) {
   return Object.entries(values).flatMap(([field, value]) => {
     if (typeof value !== 'string' || !value) return [];
-    const digits = phoneDigits(value.replace(invisible, '').normalize('NFKC'));
-    const phone = field === 'phone' || field === 'telephone' || Array.isArray(values);
+    const normalized = value.normalize('NFKC');
+    const runs = normalized.match(digitLikeRun);
     return [{
-      field, variants: new Set(unicodeViews(value)), email: /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value),
-      digits: phone && /^\d{8,}$/.test(digits) ? digits : null,
+      field,
+      variants: new Set(unicodeViews(value).map(comparableText).filter(Boolean)),
+      digits: runs?.[0] === normalized ? digitStreams(normalized)[0] : undefined,
     }];
   });
 }
 
+function matchingDigitFields(streams, fields) {
+  return fields.filter(({ digits }) => digits && streams.some((stream) => stream.includes(digits)));
+}
+
 function matchingFields(text, fields) {
-  const entityCache = new Map();
-  const encoded = new Set();
-  const views = [...scanViews(text, (token, limits) => {
-    for (const view of scanViews(token, undefined, limits, entityCache)) encoded.add(view);
-  }, undefined, entityCache)];
-  const phoneMatches = new Set();
-  if (fields.some(({ digits }) => digits)) {
-    for (const view of views) {
-      for (const phone of view.match(/\d[\d .()+\t-]{7,}/g) ?? []) phoneMatches.add(phoneDigits(phone));
-    }
-  }
-  const urls = [...encoded].map((view) => view.toLowerCase());
-  return fields.filter(({ variants, email, digits }) => {
-    if (digits && [...phoneMatches].some((phone) => phone.includes(digits))) return true;
-    for (const value of variants) {
-      if (!value) continue;
-      if (views.some((view) => email ? view.toLowerCase().includes(value.toLowerCase()) : view.includes(value))) return true;
-      if (urls.some((url) => url.includes(value.toLowerCase()))) return true;
-    }
-    return false;
-  }).map(({ field }) => field);
+  const views = [...scanViews(text)];
+  const digits = fields.some(({ digits }) => digits) ? matchingDigitFields(views.flatMap(digitStreams), fields) : [];
+  const comparable = [...new Set(views.map(comparableText))];
+  return fields.filter((field) => digits.includes(field)
+    || [...field.variants].some((value) => comparable.some((view) => view.includes(value)))).map(({ field }) => field);
 }
 
 export function findPrivate(texts, values) {
@@ -209,10 +222,15 @@ export function redactDiagnostic(text, values) {
   const matched = matchingFields(text, fields);
   if (!matched.length) return text;
   const marker = (names) => names.map((name) => '<redacted:' + name + '>').join('');
-  const safe = text.split('/').map((part) => {
-    const names = matchingFields(part, fields);
-    return names.length ? marker(names) : part;
-  }).join('/');
+  const safe = (text.includes('/') || /\.[a-z][a-z0-9]*$/i.test(text))
+    ? text.split('/').map((part) => {
+      const names = matchingFields(part, fields);
+      return names.length ? marker(names) : part;
+    }).join('/')
+    : text.replace(digitLikeRun, (run) => {
+      const names = matchingDigitFields(digitStreams(run), fields).map(({ field }) => field);
+      return names.length ? marker(names) : run;
+    });
   if (!matchingFields(safe, fields).length) return safe;
   // Khi giá trị bắc qua dấu gạch chéo, thay cả đích thay vì giữ một phần đã giải mã.
   const prefix = text.slice(0, text.indexOf(': ') + 2);
