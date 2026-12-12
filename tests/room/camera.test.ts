@@ -45,10 +45,11 @@ function fakeFlightFrames() {
     return ++frameId;
   });
   const cancel = vi.spyOn(window, 'cancelAnimationFrame').mockImplementation(() => { callback = undefined; });
-  const advance = (ms: number) => {
+  const advance = (ms: number, draw?: () => void) => {
     time += ms;
     const next = callback;
     callback = undefined;
+    draw?.();
     next?.(time);
   };
   return {
@@ -75,6 +76,7 @@ function fakeFlightFrames() {
 
 const dragCases = ['skill-practices', 'skill-devops', 'cv', 'project-classes369', 'theme-lamp', 'certificate']
   .flatMap((id) => [-320, -80, 80, 320].flatMap((pixels) => [false, true].map((reduced) => ({ id, pixels, reduced }))));
+const animatedDragCases = dragCases.filter(({ reduced }) => !reduced);
 
 describe('room camera', () => {
   it('eases monotonically between both endpoints', () => {
@@ -306,23 +308,53 @@ describe('room camera', () => {
     }
   });
 
+  it.each(animatedDragCases)('keeps the first three drawn frames smooth for $id after a $pixels px drag', async ({ id, pixels }) => {
+    const frames = fakeFlightFrames();
+    const canvas = dragCanvas();
+    const camera = new PerspectiveCamera(52, 1, 0.1, 30);
+    const rig = createCameraRig(camera, canvas, false);
+    try {
+      dragCamera(canvas, pixels);
+      const previousPosition = camera.position.clone();
+      const previousView = camera.getWorldDirection(new Vector3());
+      const view = new Vector3();
+      const flight = rig.flyTo(id);
+      const deltas: Array<{ metres: number; degrees: number }> = [];
+      for (let frame = 0; frame < 3; frame++) {
+        frames.advance(1000 / 60, () => {
+          rig.controls.update();
+          camera.getWorldDirection(view);
+          deltas.push({
+            metres: camera.position.distanceTo(previousPosition),
+            degrees: view.angleTo(previousView) * 180 / Math.PI,
+          });
+          previousPosition.copy(camera.position);
+          previousView.copy(view);
+        });
+      }
+
+      deltas.forEach(({ metres, degrees }, index) => {
+        expect.soft(metres, `frame ${index + 1} position delta in metres`).toBeLessThanOrEqual(0.25);
+        expect.soft(degrees, `frame ${index + 1} view delta in degrees`).toBeLessThanOrEqual(6);
+      });
+      rig.dispose();
+      await flight;
+    } finally {
+      rig.dispose();
+      frames.restore();
+    }
+  });
+
   it.each(dragCases)('keeps the stop for $id stable after a $pixels px drag (reduced: $reduced)', async ({ id, pixels, reduced }) => {
     const frames = fakeFlightFrames();
     const { scene, camera, objects } = createScene({ quality: { pixelRatioMax: 1.5, shadows: false }, theme: themeScene('dark') });
     const canvas = dragCanvas();
     const rig = createCameraRig(camera, canvas, false);
-    const referenceCamera = camera.clone();
-    const referenceCanvas = dragCanvas();
-    const reference = createCameraRig(referenceCamera, referenceCanvas, false);
     try {
       const object = ROOM_OBJECTS.find((item) => item.id === id)!;
       const [x, , z] = object.position;
-      dragCamera(referenceCanvas, pixels);
-      reference.controls.enableDamping = false;
-      reference.controls.update();
-      const { position: expected } = flightTarget(object, Math.atan2(referenceCamera.position.x - x, referenceCamera.position.z - z));
-
       dragCamera(canvas, pixels);
+      const { position: expected } = flightTarget(object, Math.atan2(camera.position.x - x, camera.position.z - z));
       if (reduced) rig.setReduced(true);
       const fly = async () => {
         const motion = rig.flyTo(id);
@@ -349,7 +381,7 @@ describe('room camera', () => {
       const firstHit = ray.intersectObjects([...objects.values()], true)[0]?.object.userData.roomId;
 
       expect.soft(maxDeviation, 'camera drifts during 120 extra control updates').toBeLessThan(1e-6);
-      expect.soft(end.distanceTo(new Vector3(...expected)), 'stop differs from the pose planned after settling').toBeLessThan(1e-6);
+      expect.soft(end.distanceTo(new Vector3(...expected)), 'stop differs from the pose planned at release').toBeLessThan(1e-6);
       expect.soft(Math.max(Math.abs(settled.x), Math.abs(settled.z))).toBeLessThanOrEqual(2.8 + 1e-9);
       expect.soft(collisions).toEqual([]);
       expect.soft(firstHit).toBe(id);
@@ -359,7 +391,6 @@ describe('room camera', () => {
       expect.soft(camera.position.distanceTo(settled), 'a repeated flight changes the settled stop').toBeLessThan(0.01);
       if (reduced) expect(frames.request).not.toHaveBeenCalled();
     } finally {
-      reference.dispose();
       rig.dispose();
       disposeScene(scene);
       frames.restore();

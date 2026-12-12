@@ -155,13 +155,26 @@ export function createCameraRig(camera: PerspectiveCamera, domElement: HTMLEleme
         controls.enableDamping = !reduced;
       };
 
-      // Xả quán tính còn lại trước khi chọn điểm dừng và giữ damping tắt đến hết chuyến bay.
+      const fromPosition = camera.position.clone();
+      const fromQuaternion = camera.quaternion.clone();
+      const fromUp = camera.up.clone();
+      const fromZoom = camera.zoom;
+      const fromTarget = controls.target.clone();
+      // Xả quán tính rồi khôi phục tư thế vừa hiển thị trước khi chọn điểm dừng.
+      controls.enabled = false;
       controls.enableDamping = false;
       let pose: CameraPose;
       try {
         controls.update();
+        camera.position.copy(fromPosition);
+        camera.quaternion.copy(fromQuaternion);
+        camera.up.copy(fromUp);
+        camera.zoom = fromZoom;
+        controls.target.copy(fromTarget);
+        camera.updateProjectionMatrix();
+        camera.updateMatrixWorld();
         pose = object
-          ? flightTarget(object, Math.atan2(camera.position.x - object.position[0], camera.position.z - object.position[2]))
+          ? flightTarget(object, Math.atan2(fromPosition.x - object.position[0], fromPosition.z - object.position[2]))
           : overview;
         if (reduced || !win) {
           snap(pose);
@@ -173,11 +186,8 @@ export function createCameraRig(camera: PerspectiveCamera, domElement: HTMLEleme
         throw error;
       }
 
-      const fromPosition = camera.position.clone();
-      const fromTarget = controls.target.clone();
       const toPosition = new Vector3(...pose.position);
       const toTarget = new Vector3(...pose.target);
-      controls.enabled = false;
 
       await new Promise<void>((resolve, reject) => {
         let frame = 0;
