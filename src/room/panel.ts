@@ -87,9 +87,14 @@ function renderLinks(links: HTMLElement, panel: PanelContent, objectLabel: strin
   }));
 }
 
+export type PanelCloseReason = 'dismiss' | 'replace' | 'navigate';
+
 interface PanelController {
   open(id: string, opener?: HTMLElement): void;
-  close(): void;
+  prepare(id: string, opener?: HTMLElement): void;
+  present(id: string): void;
+  selected(): string | undefined;
+  close(reason?: PanelCloseReason): void;
   isOpen(): boolean;
   dispose(): void;
 }
@@ -104,7 +109,7 @@ function ownsEscape(target: EventTarget | null): boolean {
   return editable?.matches('[contenteditable=""], [contenteditable="true" i], [contenteditable="plaintext-only" i]') ?? false;
 }
 
-export function createPanel(root: HTMLElement, content: Record<string, PanelContent>, hooks: { onClose(): void }): PanelController {
+export function createPanel(root: HTMLElement, content: Record<string, PanelContent>, hooks: { onClose(reason: PanelCloseReason): void }): PanelController {
   const doc = root.ownerDocument;
   const panel = root.querySelector<HTMLElement>('#room-panel');
   const title = panel?.querySelector<HTMLElement>('#room-panel-title');
@@ -114,10 +119,15 @@ export function createPanel(root: HTMLElement, content: Record<string, PanelCont
   const closeButton = panel?.querySelector<HTMLButtonElement>('#room-panel-close');
   const gameSlot = panel?.querySelector<HTMLElement>('#room-game-slot');
   if (!panel || !title || !body || !links || !closeButton || !gameSlot) {
-    return { open: () => {}, close: () => {}, isOpen: () => false, dispose: () => {} };
+    return {
+      open: () => {}, prepare: () => {}, present: () => {}, selected: () => undefined,
+      close: () => {}, isOpen: () => false, dispose: () => {},
+    };
   }
 
   let trigger: HTMLElement | undefined;
+  let selected: string | undefined;
+  let presented = false;
   const setExpanded = (expanded: boolean) => {
     if (trigger?.hasAttribute('data-room-id')) trigger.setAttribute('aria-expanded', String(expanded));
   };
@@ -145,69 +155,92 @@ export function createPanel(root: HTMLElement, content: Record<string, PanelCont
     return button;
   };
   const hide = () => {
+    doc.removeEventListener('keydown', rememberGameEscape, true);
     doc.removeEventListener('keydown', onKeyDown);
     panel.hidden = true;
     gameSlot.hidden = true;
     clearActions();
     setExpanded(false);
+    selected = trigger = undefined;
+    presented = false;
   };
-  const close = () => {
-    if (panel.hidden) return;
-    hide();
+  const close = (reason: PanelCloseReason = 'dismiss') => {
+    if (selected === undefined) return;
     const opener = trigger;
-    trigger = undefined;
-    opener?.focus();
-    hooks.onClose();
+    hide();
+    if (reason === 'dismiss') opener?.focus();
+    hooks.onClose(reason);
+  };
+  const gameEscapes = new WeakSet<Event>();
+  const rememberGameEscape = (event: KeyboardEvent) => {
+    // Game có thể tự đóng và bỏ class trước khi Escape nổi bọt tới bảng.
+    if (event.key === 'Escape' && doc.body.classList.contains('cr-game-open')) gameEscapes.add(event);
   };
   const onKeyDown = (event: KeyboardEvent) => {
-    if (event.key !== 'Escape' || event.defaultPrevented || panel.hidden) return;
+    if (event.key !== 'Escape' || event.defaultPrevented || selected === undefined || gameEscapes.has(event)) return;
     // Menu mobile giữ quyền xử lý Escape dù listener của panel được gắn trước.
     if (doc.body.classList.contains('nav-open')) return;
     if (doc.body.classList.contains('cr-game-open') || ownsEscape(event.target)) return;
     event.preventDefault();
     close();
   };
-  closeButton.addEventListener('click', close);
-
-  return {
-    open(id: string, opener?: HTMLElement) {
-      if (!Object.hasOwn(content, id)) return;
-      const data = content[id];
-      const kind = getObject(id)?.kind;
-      clearActions();
-      setExpanded(false);
-      const active = doc.activeElement;
-      trigger = opener ?? (active instanceof HTMLElement && !panel.contains(active) ? active : trigger);
-      setExpanded(true);
-      title.textContent = data.title;
-      renderBody(body, data);
-      renderLinks(links, data, getObject(id)?.label ?? data.title);
-      gameSlot.hidden = kind !== 'game';
-      if (actions && kind === 'duck') makeAction('Chat', () => doc.getElementById('chatbot-fab')?.click());
-      if (actions && kind === 'theme') {
-        themeButtons = THEME_KEYS.map(([key, label]) => {
-          const button = makeAction(label, () => {
-            if (isThemeReady(doc)) setTheme(key);
-            else syncTheme();
-          });
-          button.lang = 'vi';
-          button.dataset.roomTheme = key;
-          return button;
+  const dismiss = () => close();
+  closeButton.addEventListener('click', dismiss);
+  const prepare = (id: string, opener?: HTMLElement) => {
+    if (!Object.hasOwn(content, id)) return;
+    if (selected === undefined) {
+      doc.addEventListener('keydown', rememberGameEscape, true);
+      doc.addEventListener('keydown', onKeyDown);
+    }
+    selected = id;
+    presented = false;
+    setExpanded(false);
+    const active = doc.activeElement;
+    trigger = opener ?? (active instanceof HTMLElement && !panel.contains(active) ? active : trigger);
+    setExpanded(true);
+  };
+  const present = (id: string) => {
+    if (selected !== id || presented) return;
+    presented = true;
+    const data = content[id];
+    const object = getObject(id);
+    const kind = object?.kind;
+    clearActions();
+    title.textContent = data.title;
+    renderBody(body, data);
+    renderLinks(links, data, object?.label ?? data.title);
+    gameSlot.hidden = kind !== 'game';
+    if (actions && kind === 'duck') makeAction('Chat', () => doc.getElementById('chatbot-fab')?.click());
+    if (actions && kind === 'theme') {
+      themeButtons = THEME_KEYS.map(([key, label]) => {
+        const button = makeAction(label, () => {
+          if (isThemeReady(doc)) setTheme(key);
+          else syncTheme();
         });
-        doc.addEventListener('portfolio:themechange', onThemeChange);
-        syncTheme();
-      }
-      if (panel.hidden) doc.addEventListener('keydown', onKeyDown);
-      panel.hidden = false;
-      panel.scrollTop = 0;
-      title.focus();
+        button.lang = 'vi';
+        button.dataset.roomTheme = key;
+        return button;
+      });
+      doc.addEventListener('portfolio:themechange', onThemeChange);
+      syncTheme();
+    }
+    panel.hidden = false;
+    panel.scrollTop = 0;
+    title.focus();
+  };
+  return {
+    open(id, opener) {
+      prepare(id, opener);
+      present(id);
     },
+    prepare,
+    present,
+    selected: () => selected,
     close,
     isOpen: () => !panel.hidden,
     dispose() {
       hide();
-      trigger = undefined;
-      closeButton.removeEventListener('click', close);
+      closeButton.removeEventListener('click', dismiss);
     },
   };
 }

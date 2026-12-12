@@ -7,9 +7,10 @@ import { mountRoom } from '../../src/room/app';
 import * as roomCamera from '../../src/room/camera';
 import { buildRoomContent } from '../../src/room/content';
 import * as duckAnimation from '../../src/room/duck';
+import * as roomEffects from '../../src/room/effects';
 import * as roomLoader from '../../src/room/loader';
 import type { ParseModel } from '../../src/room/loader';
-import { doorPoint, HOUSE } from '../../src/room/house';
+import { doorPoint, HOUSE, obstacleRects, viewPoint } from '../../src/room/house';
 import { MODEL_URLS } from '../../src/room/models';
 import { idFromObject } from '../../src/room/picking';
 import * as roomPicking from '../../src/room/picking';
@@ -21,6 +22,7 @@ import { roomGlb } from '../e2e/fixtures/room-glb';
 import { animatedDuckGlb } from './duck-glb';
 
 const introKey = 'room-intro-seen';
+const blockedEffects = async () => { throw new Error('blocked effects chunk'); };
 vi.mock('../../src/room/models', () => ({ MODEL_URLS: {} }));
 
 const renderer = vi.hoisted(() => ({
@@ -155,6 +157,22 @@ describe('mountRoom', () => {
         <div id="room-panel-links"></div><div id="room-game-slot" hidden></div>
       </aside>`);
     return { panel: root.querySelector<HTMLElement>('#room-panel')!, button: addDuckButton() };
+  }
+
+  function addSelectionUi(...ids: string[]) {
+    const { panel } = addIntroPickerUi();
+    const list = root.querySelector('#room-list')!;
+    for (const id of ids) {
+      const button = document.createElement('button');
+      button.dataset.roomId = id;
+      button.setAttribute('aria-expanded', 'false');
+      list.append(button);
+    }
+    return {
+      panel,
+      button: (id: string) => list.querySelector<HTMLButtonElement>(`[data-room-id="${id}"]`)!,
+      close: panel.querySelector<HTMLButtonElement>('#room-panel-close')!,
+    };
   }
 
   function enableIntro() {
@@ -482,13 +500,13 @@ describe('mountRoom', () => {
     overlay.dispatchEvent(gameEscape);
     expect(document.body.classList.contains('cr-game-open')).toBe(false);
     expect(root.classList.contains('room--walk')).toBe(true);
-    button.click();
+    expect(panel.hidden).toBe(false);
     escape();
     expect(panel.hidden).toBe(true);
     expect(root.classList.contains('room--walk')).toBe(true);
     escape();
     expect(root.classList.contains('room--walk')).toBe(false);
-    expectPose(hook.cameraPose(), roomCamera.overviewPose('projects'));
+    expectPose(hook.cameraPose(), roomCamera.overviewPose('duckcy'));
 
     enter.click();
     await vi.waitFor(() => expect(root.classList.contains('room--walk')).toBe(true));
@@ -674,20 +692,320 @@ describe('mountRoom', () => {
     history.replaceState(null, '', '/room/?room-test');
     const { panel, button } = addIntroPickerUi();
     const nav = addRoomChips();
-    cleanups.push((await mountRoom(root, buildRoomContent())).dispose);
+    const createEffects = vi.spyOn(roomEffects, 'createEffects');
+    cleanups.push((await mountRoom(root, buildRoomContent(), undefined, false, undefined, async () => roomEffects)).dispose);
     const hook = window.__room!;
     const from = hook.cameraPose();
     const duck = getObject('duck')!;
     const destination = roomCamera.flightTarget(duck, Math.atan2(from.position[0] - duck.position[0], from.position[2] - duck.position[2]));
     button.click();
-    expect(panel.hidden).toBe(false);
+    expect(panel.hidden).toBe(true);
     expect(nav.querySelector('[aria-current="true"]')?.textContent).toBe("Duckcy's room");
     expectPose(hook.cameraPose(), from);
+    await vi.waitFor(() => expect(createEffects.mock.results[0]?.value?.active()).toBe('duck'));
     advance(150);
     expect(hook.cameraPose().position[1]).toBeCloseTo(from.position[1] + (destination.position[1] - from.position[1]) * 0.15625);
     advance(450);
     expectPose(hook.cameraPose(), destination);
+    expect(panel.hidden).toBe(true);
+    advance(220);
+    await vi.waitFor(() => expect(panel.hidden).toBe(false));
   });
+
+  it('lazily plays the lift alongside the camera flight and restores the exact pose and focus on close', async () => {
+    const { advance } = fakeFrames();
+    const cupId = 'project-sblt-cup';
+    const { panel, button, close } = addSelectionUi(cupId);
+    const nav = addRoomChips();
+    const createEffects = vi.spyOn(roomEffects, 'createEffects');
+    const load = vi.fn(async () => roomEffects);
+    history.replaceState(null, '', '/room/?room-test');
+    cleanups.push((await mountRoom(root, buildRoomContent(), undefined, true, undefined, load)).dispose);
+    const scene = renderer.render.mock.lastCall![0];
+    const cup = scene.getObjectByName(cupId)!;
+    const rest = cup.position.clone();
+    const orientation = cup.quaternion.clone();
+    const start = window.__room!.cameraPose();
+    expect(load).not.toHaveBeenCalled();
+
+    button(cupId).focus();
+    button(cupId).click();
+    expect(button(cupId).getAttribute('aria-expanded')).toBe('true');
+    expect(panel.hidden).toBe(true);
+    await vi.waitFor(() => expect(createEffects.mock.results[0]?.value?.active()).toBe(cupId));
+    expect(load).toHaveBeenCalledOnce();
+    advance(400);
+    expect(cup.position.y).toBeGreaterThan(rest.y);
+    expect(window.__room!.cameraPose()).not.toEqual(start);
+    expect(panel.hidden).toBe(true);
+    advance(400);
+    await vi.waitFor(() => expect(panel.hidden).toBe(false));
+    // Focus bảng đánh thức một khung để cập nhật highlight của danh sách.
+    advance(20);
+    const frames = window.__room!.frames();
+    advance(400);
+    expect(window.__room!.frames()).toBe(frames);
+    close.click();
+    expect(document.activeElement).toBe(button(cupId));
+    advance(640);
+    expect(cup.position.toArray()).toEqual(rest.toArray());
+    expect(cup.quaternion.toArray()).toEqual(orientation.toArray());
+    expectPose(window.__room!.cameraPose(), roomCamera.overviewPose('projects'));
+    expect(nav.querySelector('[aria-current="true"]')?.textContent).toBe('Projects');
+  });
+
+  it('restores the previous object before the next presentation and discards rapid stale choices', async () => {
+    const { advance } = fakeFrames();
+    const cupId = 'project-sblt-cup';
+    const lampId = 'theme-lamp';
+    const { panel, button } = addSelectionUi(cupId, lampId, 'bookshelf');
+    const content = buildRoomContent();
+    const createEffects = vi.fn(roomEffects.createEffects);
+    const load = vi.fn(async () => ({ ...roomEffects, createEffects }));
+    cleanups.push((await mountRoom(root, content, undefined, true, undefined, load)).dispose);
+    const scene = renderer.render.mock.lastCall![0];
+    const cup = scene.getObjectByName(cupId)!;
+    const base = cup.position.clone();
+    button(cupId).click();
+    await vi.waitFor(() => expect(createEffects.mock.results[0].value?.active()).toBe(cupId));
+    advance(820);
+    await vi.waitFor(() => expect(panel.hidden).toBe(false));
+    const controller = createEffects.mock.results[0].value!;
+
+    button('bookshelf').click();
+    button(lampId).click();
+    expect(cup.position.toArray()).toEqual(base.toArray());
+    expect(panel.hidden).toBe(true);
+    await vi.waitFor(() => expect(controller.active()).toBe(lampId));
+    expect(scene.getObjectByName('room-effect-bookshelf')).toBeUndefined();
+    advance(820);
+    await vi.waitFor(() => expect(panel.hidden).toBe(false));
+    expect(panel.querySelector('h2')?.textContent).toBe(content[lampId].title);
+    expect(button(cupId).getAttribute('aria-expanded')).toBe('false');
+    expect(load).toHaveBeenCalledOnce();
+  });
+
+  it('presents the active object when the lazy effects chunk fails', async () => {
+    const { panel, button } = addSelectionUi('arcade');
+    const play = vi.fn();
+    panel.querySelector('#room-game-slot')!.innerHTML = '<button type="button">Play Game</button>';
+    panel.querySelector('#room-game-slot button')!.addEventListener('click', play);
+    const { status } = addWalkControls();
+    const load = vi.fn(blockedEffects);
+    cleanups.push((await mountRoom(root, buildRoomContent(), undefined, true, undefined, load)).dispose);
+    expect(load).not.toHaveBeenCalled();
+    button('arcade').click();
+    await vi.waitFor(() => expect(panel.hidden).toBe(false));
+    expect(load).toHaveBeenCalledOnce();
+    expect(status.textContent).toBe('Object effect could not load.');
+    expect(play).not.toHaveBeenCalled();
+    panel.querySelector<HTMLButtonElement>('#room-game-slot button')!.click();
+    expect(play).toHaveBeenCalledOnce();
+  });
+
+  it('teleports from the Walk list to the clear view point and presents immediately in reduced motion', async () => {
+    document.documentElement.dataset.motionPreference = 'paused';
+    history.replaceState(null, '', '/room/?room-test');
+    const { enter, exit } = addWalkControls();
+    const id = 'bookshelf';
+    const { panel, button, close } = addSelectionUi(id);
+    const createEffects = vi.spyOn(roomEffects, 'createEffects');
+    const load = vi.fn(async () => roomEffects);
+    cleanups.push((await mountRoom(root, buildRoomContent(), undefined, true, async () => walkModule, load)).dispose);
+    enter.click();
+    await vi.waitFor(() => expect(exit.hidden).toBe(false));
+    button(id).click();
+    expect(panel.hidden).toBe(false);
+    const { x, z } = viewPoint(id);
+    expect(obstacleRects().some((rect) => x >= rect.minX && x <= rect.maxX && z >= rect.minZ && z <= rect.maxZ)).toBe(false);
+    const hook = window.__room!;
+    expect(hook.cameraPose().position).toEqual([x, 1.55, z]);
+    expect(load).toHaveBeenCalledOnce();
+    expect(createEffects).not.toHaveBeenCalled();
+    expect(renderer.render.mock.lastCall![0].getObjectByName('room-effect-bookshelf')).toBeUndefined();
+    expect(document.activeElement).toBe(panel.querySelector('h2'));
+    expect(exit.hidden).toBe(false);
+    expect(close.closest('#room-panel')).toBe(panel);
+    expect(exit.closest('#room-panel')).toBeNull();
+    close.click();
+    expect(hook.cameraPose().position).toEqual([x, 1.55, z]);
+    expect(document.activeElement).toBe(button(id));
+  });
+
+  it('animates an in-reach Walk pick before playing the effect and blocks input until close', async () => {
+    const { advance } = fakeFrames();
+    history.replaceState(null, '', '/room/?room-test');
+    const { enter, exit } = addWalkControls();
+    const id = 'theme-lamp';
+    const { panel, button, close } = addSelectionUi(id);
+    const pick = vi.fn(() => id);
+    const createWalk: typeof walkModule.createWalk = (options, environment) => walkModule.createWalk({ ...options, pick }, environment);
+    const createEffects = vi.spyOn(roomEffects, 'createEffects');
+    cleanups.push((await mountRoom(root, buildRoomContent(), undefined, true,
+      async () => ({ ...walkModule, createWalk }), async () => roomEffects)).dispose);
+    enter.click();
+    await vi.waitFor(() => expect(exit.hidden).toBe(false));
+    advance(960);
+    const hook = window.__room!;
+    const initial = hook.cameraPose().position;
+    const key = (code: string) => {
+      const event = new KeyboardEvent('keydown', { code, key: code, cancelable: true });
+      document.dispatchEvent(event);
+      return event.defaultPrevented;
+    };
+    expect(key('Enter')).toBe(true);
+    expect(button(id).getAttribute('aria-expanded')).toBe('true');
+    expect(key('KeyQ')).toBe(false);
+    expect(hook.cameraPose().position).toEqual(initial);
+    advance(220);
+    expect(hook.cameraPose().position).not.toEqual(initial);
+    expect(createEffects).not.toHaveBeenCalled();
+    expect(panel.hidden).toBe(true);
+
+    advance(460);
+    const { x, z } = viewPoint(id);
+    const end = [x, 1.55, z];
+    expect(hook.cameraPose().position).toEqual(end);
+    await vi.waitFor(() => expect(createEffects.mock.results[0]?.value?.active()).toBe(id));
+    advance(820);
+    await vi.waitFor(() => expect(panel.hidden).toBe(false));
+    expect(key('KeyQ')).toBe(false);
+    close.click();
+    expect(hook.cameraPose().position).toEqual(end);
+    expect(key('KeyQ')).toBe(true);
+  });
+
+  it('ignores the resolved effects import after disposal with the shared list still usable', async () => {
+    const { panel, button } = addSelectionUi('theme-lamp');
+    const content = buildRoomContent();
+    const shared = bindRoomUi(root, content);
+    cleanups.push(shared.dispose);
+    const module = Promise.withResolvers<typeof roomEffects>();
+    const createEffects = vi.spyOn(roomEffects, 'createEffects');
+    const mounted = await mountRoom(root, content, shared, true, undefined, () => module.promise);
+    const opener = button('theme-lamp');
+    opener.click();
+    expect(panel.hidden).toBe(true);
+    mounted.dispose();
+    module.resolve(roomEffects);
+    await module.promise;
+    await Promise.resolve();
+    expect(panel.hidden).toBe(true);
+    expect(opener.getAttribute('aria-expanded')).toBe('false');
+    expect(createEffects).not.toHaveBeenCalled();
+    opener.click();
+    expect(panel.hidden).toBe(false);
+  });
+
+  it('updates Duckcy before the active effect and caps skill tags from panel content at eight', async () => {
+    const { advance } = fakeFrames();
+    const { button } = addSelectionUi('skill-devops');
+    const content = buildRoomContent();
+    const tags = Array.from({ length: 10 }, (_, i) => 'Skill ' + i);
+    content['skill-devops'].tags = tags;
+    const createDuck = vi.spyOn(duckAnimation, 'createDuckController');
+    const createEffects = vi.spyOn(roomEffects, 'createEffects');
+    cleanups.push((await mountRoom(root, content, undefined, true, undefined, async () => roomEffects)).dispose);
+    const duck = createDuck.mock.results[0].value!;
+    const duckUpdate = vi.spyOn(duck, 'update');
+    button('duck').click();
+    await vi.waitFor(() => expect(createEffects.mock.results[0]?.value?.active()).toBe('duck'));
+    const controller = createEffects.mock.results[0].value!;
+    const effectUpdate = vi.spyOn(controller, 'update');
+    advance(20);
+    expect(duckUpdate).toHaveBeenCalled();
+    expect(effectUpdate).toHaveBeenCalled();
+    expect(duckUpdate.mock.invocationCallOrder.at(-1)!).toBeLessThan(effectUpdate.mock.invocationCallOrder.at(-1)!);
+    expect(createEffects.mock.lastCall![0].tags?.('skill-devops')).toEqual(tags.slice(0, 8));
+  });
+
+  it('returns a running effect to rest and presents when reduced motion turns on mid-selection', async () => {
+    const { advance } = fakeFrames();
+    const id = 'project-classes369';
+    const { panel, button } = addSelectionUi(id);
+    const createEffects = vi.spyOn(roomEffects, 'createEffects');
+    cleanups.push((await mountRoom(root, buildRoomContent(), undefined, true, undefined, async () => roomEffects)).dispose);
+    const scene = renderer.render.mock.lastCall![0];
+    const object = scene.getObjectByName(id)!;
+    const rest = object.position.toArray();
+    button(id).click();
+    await vi.waitFor(() => expect(createEffects.mock.results[0]?.value?.active()).toBe(id));
+    advance(240);
+    expect(object.position.y).toBeGreaterThan(rest[1]);
+    document.documentElement.dataset.motionPreference = 'paused';
+    await vi.waitFor(() => expect(panel.hidden).toBe(false));
+    expect(object.position.toArray()).toEqual(rest);
+    expect(scene.getObjectByName('room-effect-' + id)).toBeUndefined();
+  });
+
+  it('opens immediately and snaps to a static effect after the first reduced-motion import', async () => {
+    const { advance } = fakeFrames();
+    document.documentElement.dataset.motionPreference = 'paused';
+    const id = 'project-classes369';
+    const { panel, button, close } = addSelectionUi(id);
+    const module = Promise.withResolvers<typeof roomEffects>();
+    cleanups.push((await mountRoom(root, buildRoomContent(), undefined, true, undefined, () => module.promise)).dispose);
+    const scene = renderer.render.mock.lastCall![0];
+    const object = scene.getObjectByName(id)!;
+    const rest = object.position.toArray();
+    button(id).click();
+    expect(panel.hidden).toBe(false);
+    expect(scene.getObjectByName('room-effect-' + id)).toBeUndefined();
+    module.resolve(roomEffects);
+    await vi.waitFor(() => expect(object.position.y).toBeGreaterThan(rest[1]));
+    const atEnd = object.position.toArray();
+    advance(820);
+    expect(object.position.toArray()).toEqual(atEnd);
+    close.click();
+    expect(object.position.toArray()).toEqual(rest);
+    expect(scene.getObjectByName('room-effect-' + id)).toBeUndefined();
+  });
+
+  it.each(['close', 'Escape', 'Overview', 'dispose', 'context loss'] as const)(
+    'cancels the pending Walk effect and removes its helpers on %s',
+    async (action) => {
+      const { advance } = fakeFrames();
+      history.replaceState(null, '', '/room/?room-test');
+      const { enter, exit } = addWalkControls();
+      const id = 'project-classes369';
+      const { panel, button, close } = addSelectionUi(id);
+      const createEffects = vi.fn(roomEffects.createEffects);
+      const mounted = await mountRoom(root, buildRoomContent(), undefined, true, async () => walkModule,
+        async () => ({ ...roomEffects, createEffects }));
+      cleanups.push(mounted.dispose);
+      enter.click();
+      await vi.waitFor(() => expect(exit.hidden).toBe(false));
+      advance(940);
+      button(id).click();
+      const scene = renderer.render.mock.lastCall![0];
+      const object = scene.getObjectByName(id)!;
+      const rest = { position: object.position.toArray(), quaternion: object.quaternion.toArray(), scale: object.scale.toArray() };
+      await vi.waitFor(() => expect(scene.getObjectByName('room-effect-' + id)).toBeDefined());
+      const helper = scene.getObjectByName('room-effect-' + id)!.children.find((node) => node instanceof Mesh)! as Mesh;
+      const releaseGeometry = vi.spyOn(helper.geometry, 'dispose');
+      const controller = createEffects.mock.results[0].value!;
+      const presentation = controller.play(id);
+      advance(200);
+      expect(object.position.y).toBeGreaterThan(rest.position[1]);
+      expect(panel.hidden).toBe(true);
+      if (action === 'close') close.click();
+      else if (action === 'Escape') button(id).dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+      else if (action === 'Overview') exit.click();
+      else if (action === 'dispose') mounted.dispose();
+      else canvas.dispatchEvent(new Event('webglcontextlost', { cancelable: true }));
+      await presentation;
+      advance(1_400);
+      expect(scene.getObjectByName('room-effect-' + id)).toBeUndefined();
+      expect(releaseGeometry).toHaveBeenCalledOnce();
+      expect(object.position.toArray()).toEqual(rest.position);
+      expect(object.quaternion.toArray()).toEqual(rest.quaternion);
+      expect(object.scale.toArray()).toEqual(rest.scale);
+      expect(controller.active()).toBeNull();
+      expect(panel.hidden).toBe(true);
+      expect(button(id).getAttribute('aria-expanded')).toBe('false');
+      expect(root.classList.contains('room--walk')).toBe(action === 'close' || action === 'Escape');
+    },
+  );
 
   it.each(['chip', 'floor', 'Escape'])('closes the panel before the only room flight on %s', async (action) => {
     history.replaceState(null, '', '/room/?room-test');
@@ -716,7 +1034,7 @@ describe('mountRoom', () => {
       sendPointer('pointerup', point);
     } else panel.querySelector('h2')!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
     expect(panel.hidden).toBe(true);
-    expect(fly).toHaveBeenCalledExactlyOnceWith(action === 'Escape' ? null : 'skills');
+    expect(fly).toHaveBeenCalledExactlyOnceWith(action === 'Escape' ? 'duckcy' : 'skills');
   });
 
   it.each([false, true])('removes camera and chip subscriptions on disposal (shared UI=%s)', async (shared) => {
@@ -1205,7 +1523,7 @@ describe('mountRoom', () => {
     canvas.setPointerCapture = () => {};
     canvas.releasePointerCapture = () => {};
     renderer.render.mockImplementation((scene) => scene.updateMatrixWorld(true));
-    cleanups.push((await mountRoom(root, buildRoomContent())).dispose);
+    cleanups.push((await mountRoom(root, buildRoomContent(), undefined, false, undefined, blockedEffects)).dispose);
     const hook = window.__room!;
     const [scene, camera] = renderer.render.mock.lastCall!;
     const lid = scene.getObjectByName('room-intro-lid')!;
@@ -1235,7 +1553,7 @@ describe('mountRoom', () => {
     const duckPoint = hook.screenPoint('duck')!;
     expect(duckPoint).not.toBeNull();
     tap(duckPoint);
-    expect(panel.hidden).toBe(false);
+    await vi.waitFor(() => expect(panel.hidden).toBe(false));
     expect(panel.querySelector('h2')!.textContent).toBe('Duckcy');
   });
 
@@ -1244,12 +1562,12 @@ describe('mountRoom', () => {
     const flyTo = recordFlights();
     enableIntro();
     const { panel, button } = addIntroPickerUi();
-    cleanups.push((await mountRoom(root, buildRoomContent())).dispose);
+    cleanups.push((await mountRoom(root, buildRoomContent(), undefined, false, undefined, blockedEffects)).dispose);
     button.click();
     expect(root.querySelector('#room-intro-skip')).toBeNull();
-    expect(panel.hidden).toBe(false);
-    expect(panel.querySelector('h2')!.textContent).toBe('Duckcy');
     expect(flyTo).toHaveBeenCalledExactlyOnceWith('duck');
+    await vi.waitFor(() => expect(panel.hidden).toBe(false));
+    expect(panel.querySelector('h2')!.textContent).toBe('Duckcy');
   });
 
   it.each([
@@ -1620,7 +1938,7 @@ describe('mountRoom', () => {
     vi.spyOn(window.performance, 'now').mockReturnValue(0);
     history.replaceState(null, '', '/room/?room-test');
     const clickDuck = addDuckButton();
-    cleanups.push((await mountRoom(root, buildRoomContent())).dispose);
+    cleanups.push((await mountRoom(root, buildRoomContent(), undefined, false, undefined, blockedEffects)).dispose);
     const [scene] = renderer.render.mock.lastCall!;
     const duck = scene.getObjectByName('duck')!;
     const frame = renderer.setAnimationLoop.mock.lastCall![0]!;
@@ -1690,7 +2008,7 @@ describe('mountRoom', () => {
     const create = vi.spyOn(duckAnimation, 'createDuckController');
     history.replaceState(null, '', '/room/?room-test');
     const clickDuck = addDuckButton();
-    cleanups.push((await mountRoom(root, buildRoomContent())).dispose);
+    cleanups.push((await mountRoom(root, buildRoomContent(), undefined, false, undefined, blockedEffects)).dispose);
     const [scene] = renderer.render.mock.lastCall!;
     const duck = scene.getObjectByName('duck')!;
     const frame = renderer.setAnimationLoop.mock.lastCall![0]!;
@@ -2092,10 +2410,10 @@ describe('mountRoom', () => {
     root.insertAdjacentHTML('afterbegin', '<div id="room-loading"><progress aria-busy="true"></progress></div>');
     const progress = root.querySelector('progress')!;
     const { button, panel } = addIntroPickerUi();
-    cleanups.push((await mountRoom(root, buildRoomContent(), undefined, software)).dispose);
+    cleanups.push((await mountRoom(root, buildRoomContent(), undefined, software, undefined, blockedEffects)).dispose);
     expect(root.dataset.roomReady).toBe('true');
     button.click();
-    expect(panel.hidden).toBe(false);
+    await vi.waitFor(() => expect(panel.hidden).toBe(false));
     expect(root.querySelector('#room-panel-title')?.textContent).toBe('Duckcy');
     await load.mock.results[0]?.value;
 

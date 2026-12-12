@@ -34,6 +34,7 @@ interface WalkController {
   enter(from: { x: number; z: number; yaw: number }): void;
   update(dt: number): boolean;
   teleport(point: { x: number; z: number; yaw: number }, animate: boolean): Promise<void>;
+  cancelTeleport(): void;
   setInputEnabled(enabled: boolean): void;
   position(): { x: number; z: number; yaw: number };
   dispose(): void;
@@ -271,6 +272,7 @@ export function createWalk({
       if (element?.closest?.('input, textarea, select, [contenteditable]')) return;
       const code = keyCode(event);
       if (code === 'Escape') {
+        if (!inputEnabled) return;
         event.preventDefault();
         onExit();
       } else if (acceptsInput() && walkKeys.has(code)) {
@@ -418,6 +420,11 @@ export function createWalk({
         flight = { from, to, yawDelta, elapsed: 0, resolve };
         wake();
       });
+    },
+    cancelTeleport() {
+      if (!flight) return;
+      settleFlight();
+      wake();
     },
     setInputEnabled(enabled) {
       if (enabled === inputEnabled) return;

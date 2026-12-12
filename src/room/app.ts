@@ -3,13 +3,14 @@ import { bindRoomUi } from './a11y';
 import { createCameraRig, ease, overviewPose, wallsToHide } from './camera';
 import { createDuckController, type DuckEvent, type DuckState } from './duck';
 import { renderPolicy } from './gate';
-import { doorPoint, HOUSE, objectRoom, roomOf, type RoomId } from './house';
+import { doorPoint, HOUSE, objectRoom, roomOf, viewPoint, type RoomId } from './house';
 import { startRoomIntro } from './intro';
 import { loadModels, type LoadReport } from './loader';
 import { MODEL_URLS } from './models';
 import { createModeMachine, type RoomMode } from './mode';
 import { modePath } from './mode-path';
 import { motionReduced, onMotionChange } from './motion';
+import type { PanelCloseReason } from './panel';
 import { createPicker, createRoomHitTest } from './picking';
 import { getObject, ROOM_OBJECTS } from './registry';
 import { applyThemeScene, createScene, disposeScene, highlightRoomObject, replaceRoomModel, setWallCutaway } from './scene';
@@ -21,6 +22,13 @@ const cutawayWalls = new Set<string>();
 const walkModeKey = 'room-mode';
 const modeFlightDuration = 900;
 type WalkModule = typeof import('./walk');
+type EffectsModule = typeof import('./effects');
+type Effects = ReturnType<EffectsModule['createEffects']>;
+type Selection = {
+  id: string;
+  walking: ReturnType<WalkModule['createWalk']> | undefined;
+  presented: boolean;
+};
 
 interface RoomTestHook {
   screenPoint(id: string): { x: number; y: number } | null;
@@ -43,6 +51,7 @@ export async function mountRoom(
   sharedUi?: ReturnType<typeof bindRoomUi>,
   softwareRenderer = false,
   loadWalk: () => Promise<WalkModule> = () => import('./walk'),
+  loadEffects: () => Promise<EffectsModule> = () => import('./effects'),
 ): Promise<{ dispose(): void }> {
   const doc = root.ownerDocument;
   const win = doc.defaultView;
@@ -120,6 +129,9 @@ export async function mountRoom(
     canvas.style.touchAction = 'pan-y';
     let walk: ReturnType<WalkModule['createWalk']> | undefined;
     let modeFlight: { update(dt: number): void; finish(): void } | undefined;
+    let selection: Selection | undefined;
+    let effects: Effects | undefined;
+    let effectsImport: Promise<EffectsModule | undefined> | undefined;
 
     let currentRoom: RoomId | null = null;
     let lastCutawayRoom: RoomId | null | undefined;
@@ -183,6 +195,13 @@ export async function mountRoom(
         hitTest.invalidatePose();
       }
       rig.setReduced(value);
+      if (reduced) {
+        effects?.cancel();
+        if (selection) {
+          selection.walking?.update(0);
+          presentSelection(selection);
+        }
+      }
       requestFrame();
     }, doc, win));
 
@@ -212,6 +231,8 @@ export async function mountRoom(
 
     const ui = sharedUi ?? bindRoomUi(root, content);
     if (!sharedUi) cleanups.push(ui.dispose);
+    const walkStatus = stage.querySelector<HTMLElement>('#room-walk-status');
+    const effectLoadMessage = 'Object effect could not load.';
     ui.setRoom(null);
     const label = stage.querySelector<HTMLElement>('#room-hover-label');
     let hovered: string | null = null;
@@ -323,37 +344,120 @@ export async function mountRoom(
       setCurrentRoom(room);
       moveCamera(() => rig.flyToRoom(room));
     };
-    let roomAfterClose: RoomId | null = null;
-    let closingForMode = false;
+    const presentSelection = (request: Selection) => {
+      if (disposed || selection !== request || request.presented) return;
+      request.presented = true;
+      ui.present(request.id);
+    };
+    const importEffects = () => effectsImport ??= (async () => {
+      try { return await loadEffects(); } catch { return undefined; }
+    })();
+    const prepareEffects = (module: EffectsModule) => {
+      if (effects) return effects;
+      // Controller giữ pose gốc, kể cả khi import xong giữa lúc vịt đang vẫy.
+      const position = duckGroup?.position.clone();
+      const rotation = duckGroup?.quaternion.clone();
+      restoreDuckRoot();
+      try {
+        effects = module.createEffects({
+          scene, objects: parts.objects, camera, reduced: () => reduced, requestFrame, sendDuck,
+          tags: (id) => content[id]?.tags?.slice(0, 8) ?? [],
+        });
+        return effects;
+      } finally {
+        if (duckGroup && position && rotation) {
+          duckGroup.position.copy(position);
+          duckGroup.quaternion.copy(rotation);
+        }
+      }
+    };
+    const playSelection = async (request: Selection, travel: Promise<void> | undefined, snap: boolean) => {
+      const loading = importEffects();
+      try {
+        if (travel) await travel;
+        const module = await loading;
+        // Chuyến bay, import và hiệu ứng đều có thể hoàn tất sau khi đã đổi lựa chọn.
+        if (disposed || selection !== request || (request.presented && !(snap && reduced))) return;
+        if (module) {
+          const controller = prepareEffects(module);
+          if (request.id === duckId) restoreDuckRoot();
+          await controller.play(request.id);
+        } else if (walkStatus && !request.presented) {
+          walkStatus.textContent = effectLoadMessage;
+        }
+      } catch {
+        if (selection !== request || disposed) return;
+        effects?.cancel();
+        if (walkStatus && !request.presented) walkStatus.textContent = effectLoadMessage;
+      }
+      presentSelection(request);
+    };
+    const clearSelection = (reason: PanelCloseReason) => {
+      const previous = selection;
+      selection = undefined;
+      previous?.walking?.cancelTeleport();
+      const previousEffect = effects?.active();
+      if (reason === 'dismiss' && previous?.presented) void effects?.finish();
+      else effects?.cancel();
+      if (previous && previous.id === duckId && previousEffect !== duckId
+        && (reason !== 'dismiss' || !previous.presented)) {
+        sendDuck({ type: 'waveDone' });
+        restoreDuckRoot();
+      }
+      if (walkStatus?.textContent === effectLoadMessage) walkStatus.textContent = '';
+      hitTest.invalidatePose();
+      requestFrame();
+    };
+    const closeForNavigation = () => {
+      ui.close('navigate');
+      if (selection || effects?.active()) clearSelection('navigate');
+    };
     const selectRoom = (room: RoomId) => {
       if (paused() || (modeFlight && !walk)) return;
-      if (!ui.isOpen()) {
-        flyToRoom(room);
-        return;
-      }
-      roomAfterClose = room;
-      try { ui.close(); } finally { roomAfterClose = null; }
+      closeForNavigation();
+      flyToRoom(room);
     };
     cleanups.push(ui.onRoom(selectRoom));
     cleanups.push(ui.connect({
-      onActivate: (id) => {
-        if (walk) {
-          if (ui.isOpen()) walk.setInputEnabled(false);
+      onActivate: (id, source) => {
+        if (paused()) {
+          ui.close('navigate');
           return;
         }
-        if (modeFlight) return;
-        if (parts.objects.has(id)) setCurrentRoom(objectRoom(id));
+        if (selection || effects?.active()) clearSelection('replace');
+        modeFlight?.finish();
+        const request = { id, walking: walk, presented: false };
+        selection = request;
+        if (!parts.objects.has(id)) {
+          presentSelection(request);
+          return;
+        }
+        setCurrentRoom(objectRoom(id));
         if (id === duckId) sendDuck({ type: 'click' });
-        moveCamera(() => rig.flyTo(id));
+        let travel: Promise<void> | undefined;
+        if (walk) {
+          walk.setInputEnabled(false);
+          travel = walk.teleport(viewPoint(id), source === 'scene');
+        } else {
+          moveCamera(() => rig.flyTo(id));
+        }
+        // Bảng hiện ngay khi giảm chuyển động. Module đến sau chỉ đặt trạng thái tĩnh.
+        if (reduced) presentSelection(request);
+        void playSelection(request, travel, reduced);
       },
-      onClose: () => {
-        if (closingForMode) return;
+      onClose: (reason) => {
+        clearSelection(reason);
+        if (disposed) return;
         if (walk && !modeFlight) walk.setInputEnabled(!paused());
-        flyToRoom(roomAfterClose);
+        if (!walk && reason === 'dismiss') flyToRoom(currentRoom);
       },
       onFocus: (id) => { focused = id; updateHighlight(); requestFrame(); },
       onBlur: () => { focused = null; updateHighlight(); requestFrame(); },
     }));
+    cleanups.push(() => {
+      closeForNavigation();
+      effects?.dispose();
+    });
     const introPointerDowns = new WeakSet<Event>();
     cleanups.push(createPicker({
       canvas, camera, roots: pickingRoots, hitTest,
@@ -361,7 +465,7 @@ export async function mountRoom(
         if (parts.rooms.has(id as RoomId)) selectRoom(id as RoomId);
         else ui.open(id);
       },
-      canPick: (event) => !walk && !modeFlight && !intro && !introPointerDowns.has(event),
+      canPick: (event) => !paused() && !walk && !modeFlight && !intro && !introPointerDowns.has(event),
       onHover: (id) => {
         if (walk || modeFlight) return;
         hovered = id && parts.objects.has(id) ? id : null;
@@ -369,7 +473,7 @@ export async function mountRoom(
         updateHighlight();
         requestFrame();
       },
-      onMiss: () => { if (ui.isOpen()) ui.close(); else flyToRoom(null); },
+      onMiss: () => { if (ui.hasSelection()) ui.close(); else flyToRoom(null); },
     }).dispose);
 
     let pixelRatio = 0;
@@ -415,17 +519,12 @@ export async function mountRoom(
     };
     const enterWalkButton = stage.querySelector<HTMLButtonElement>('[data-room-mode="walk"]');
     const overviewButton = stage.querySelector<HTMLButtonElement>('[data-room-mode="overview"]');
-    const walkStatus = stage.querySelector<HTMLElement>('#room-walk-status');
     let walkModule: WalkModule | undefined;
     let importingWalk = false;
     let walkDoors: Group | undefined;
     let savedScroll: { left: number; top: number } | undefined;
     const saveMode = (mode: RoomMode) => {
       try { win.localStorage.setItem(walkModeKey, mode); } catch { /* Storage có thể bị chặn. */ }
-    };
-    const closeForMode = () => {
-      closingForMode = true;
-      try { ui.close(); } finally { closingForMode = false; }
     };
     const animateMode = (position: Vector3, rotation: Quaternion, mode: RoomMode, complete: () => void) => {
       const fromPosition = camera.position.clone();
@@ -469,7 +568,7 @@ export async function mountRoom(
       if (paused() || disposed || !walk) return;
       const point = walk.position();
       const room = modeFlight ? currentRoom : roomOf(point.x, point.z);
-      closeForMode();
+      closeForNavigation();
       modes.request('overview', { room: room === 'hall' && currentRoom === null ? null : room ?? currentRoom });
     };
     const modes = createModeMachine({
@@ -514,7 +613,7 @@ export async function mountRoom(
         const rotation = new Quaternion().setFromEuler(new Euler(0, point.yaw, 0, 'YXZ'));
         animateMode(new Vector3(point.x, walkModule!.eyeHeight, point.z), rotation, mode, () => {
           controller.enter(point);
-          controller.setInputEnabled(!paused() && !ui.isOpen());
+          controller.setInputEnabled(!paused() && !ui.hasSelection());
         });
       },
       onExit(mode) {
@@ -564,7 +663,7 @@ export async function mountRoom(
       try {
         walkModule ??= await loadWalk();
         if (disposed || paused()) return;
-        closeForMode();
+        closeForNavigation();
         modes.request('walk', { room: currentRoom });
       } catch {
         if (!disposed) {
@@ -607,7 +706,7 @@ export async function mountRoom(
       if ((event as KeyboardEvent).key !== 'Escape' || event.defaultPrevented || paused()) return;
       const { ctrlKey, altKey, metaKey } = event as KeyboardEvent;
       if (walk && (ctrlKey || altKey || metaKey)) return;
-      if (!intro && (!frames || ui.isOpen())) return;
+      if (!intro && (!frames || ui.hasSelection())) return;
       if (event.target instanceof win.Element && event.target.closest('input, textarea, select, [contenteditable]')) return;
       // Menu có thể xử lý Escape sau listener này, nên kiểm cả trạng thái mở.
       if (doc.body.classList.contains('nav-open') || doc.querySelector(
@@ -648,6 +747,9 @@ export async function mountRoom(
       if (duck?.update(dt / 1000)) hitTest.invalidatePose();
       modeFlight?.update(dt);
       const walkAnimating = !modeFlight && walk?.update(dt);
+      const hadEffect = effects?.active();
+      const effectAnimating = effects?.update(dt);
+      if (hadEffect) hitTest.invalidatePose();
       if (!walk && !modeFlight) {
         rig.controls.update();
         syncCutaway();
@@ -657,7 +759,7 @@ export async function mountRoom(
         root.dataset.roomReady = 'true';
         if (shouldLoadModels) void loadRoomModels(urlsById);
       }
-      return walkAnimating;
+      return walkAnimating || effectAnimating;
     };
     function onFrame(now?: number) {
       if (disposed) return;
@@ -666,9 +768,9 @@ export async function mountRoom(
         return;
       }
       try {
-        const walkAnimating = draw(now);
+        const animating = draw(now);
         if (quality.onDemand) {
-          if (intro || rig.isFlying() || duck?.isAnimating() || modeFlight || walkAnimating) requestFrame();
+          if (intro || rig.isFlying() || duck?.isAnimating() || modeFlight || animating) requestFrame();
           // Thời gian đứng yên giữa hai lượt vẽ không thuộc đồng hồ hoạt hình.
           if (requestedFrame === undefined) lastFrameTime = undefined;
         }
@@ -679,7 +781,7 @@ export async function mountRoom(
     }
     const syncLoop = () => {
       const next = !disposed && !paused();
-      if (!modeFlight) walk?.setInputEnabled(next && !ui.isOpen());
+      if (!modeFlight) walk?.setInputEnabled(next && !ui.hasSelection());
       if (next === running) return;
       if (!next) {
         lastFrameTime = undefined;

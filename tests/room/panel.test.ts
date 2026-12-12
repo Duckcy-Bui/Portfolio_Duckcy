@@ -230,7 +230,7 @@ describe('room panel', () => {
     expect(onClose).not.toHaveBeenCalled();
   });
 
-  it.each(['close', 'dispose'] as const)('removes the one document Escape listener on %s', (action) => {
+  it.each(['close', 'dispose'] as const)('removes both document Escape listeners on %s', (action) => {
     const add = vi.spyOn(document, 'addEventListener');
     const remove = vi.spyOn(document, 'removeEventListener');
     const { panel } = panelFixture();
@@ -238,10 +238,10 @@ describe('room panel', () => {
     panel.open('arcade');
 
     const registrations = add.mock.calls.filter(([type]) => type === 'keydown');
-    expect(registrations).toHaveLength(1);
-    const [, listener] = registrations[0];
+    expect(registrations).toHaveLength(2);
+    expect(registrations.map(([, , capture]) => capture)).toEqual([true, undefined]);
     panel[action]();
-    expect(remove).toHaveBeenCalledWith('keydown', listener);
+    for (const registration of registrations) expect(remove).toHaveBeenCalledWith(...registration);
     expect(panel.isOpen()).toBe(false);
   });
 
@@ -295,6 +295,10 @@ describe('room panel', () => {
     expect(hooks.onFocus).toHaveBeenCalledWith('duck');
     button.click();
     expect(hooks.onActivate).toHaveBeenCalledTimes(1);
+    expect(ui.isOpen()).toBe(false);
+    expect(button.getAttribute('aria-expanded')).toBe('true');
+    expect(document.activeElement).toBe(button);
+    ui.present('duck');
     expect(hooks.onBlur).toHaveBeenCalledTimes(1);
     expect(document.activeElement).toBe(element('room-panel-title'));
     ui.close();
