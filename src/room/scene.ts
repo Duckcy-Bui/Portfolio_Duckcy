@@ -7,6 +7,8 @@ import { makePlaceholder, WINDOW_PANE_NAME } from './placeholders';
 import { ROOM_OBJECTS } from './registry';
 import type { ThemeScene } from './theme-scene';
 
+export const ROOM_WALL_HEIGHT = 2.45;
+
 interface SceneParts {
   scene: Scene;
   camera: PerspectiveCamera;
@@ -50,8 +52,8 @@ export function createScene({ quality, theme }: { quality: Quality; theme: Theme
     };
     // Mặt trên của sàn ở y = 0. Cạnh trước để mở cho góc nhìn toàn phòng.
     addBox(6, 0.16, 6, 0, -0.08, 0, floor);
-    addBox(6.24, 2.45, 0.12, 0, 1.225, -3.06, wall);
-    for (const side of [-1, 1]) addBox(0.12, 2.45, 6, side * 3.06, 1.225, 0, wall);
+    addBox(6.24, ROOM_WALL_HEIGHT, 0.12, 0, ROOM_WALL_HEIGHT / 2, -3.06, wall);
+    for (const side of [-1, 1]) addBox(0.12, ROOM_WALL_HEIGHT, 6, side * 3.06, ROOM_WALL_HEIGHT / 2, 0, wall);
     addBox(2.75, 0.012, 2.05, 0, 0.006, 0, rug);
 
     const objects = new Map<string, Group>();

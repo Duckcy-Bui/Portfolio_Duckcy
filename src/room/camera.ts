@@ -1,6 +1,7 @@
 import { MathUtils, type PerspectiveCamera, Vector3 } from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { getObject } from './registry';
+import { ROOM_WALL_HEIGHT } from './scene';
 import type { RoomObjectDef } from './types';
 
 interface CameraPose {
@@ -10,6 +11,7 @@ interface CameraPose {
 
 const overview: CameraPose = { position: [0, 6.8, 2.8], target: [0, 0.25, 0] };
 const flightDuration = 600;
+export const MIN_CAMERA_DISTANCE = 0.85;
 
 export function ease(t: number): number {
   const progress = MathUtils.clamp(t, 0, 1);
@@ -20,9 +22,13 @@ export function flightTarget(def: RoomObjectDef): CameraPose {
   const [x, y, z] = def.position;
   const [width, height, depth] = def.size;
   const target: CameraPose['target'] = [x, y + height / 2, z];
-  const distance = Math.max(0.85, 1.6 * Math.max(width, depth));
-  const approach = new Vector3(-x, 0, -z);
-  if (approach.lengthSq() === 0) approach.z = 1;
+  const distance = Math.max(MIN_CAMERA_DISTANCE, 1.6 * Math.max(width, depth));
+  // Mặt trước mở về +Z. Với vật ở mép trước, máy ảnh tiếp cận từ bên cạnh.
+  const approach = new Vector3(-x, 0, Math.max(0, -z));
+  if (approach.lengthSq() === 0) {
+    if (z > 0) approach.x = 1;
+    else approach.z = 1;
+  }
   approach.normalize().setY(0.35).normalize().multiplyScalar(distance);
 
   return {
@@ -43,16 +49,35 @@ export function createCameraRig(camera: PerspectiveCamera, domElement: HTMLEleme
   const controls = new OrbitControls(camera, domElement);
   controls.enableDamping = !reduced;
   controls.zoomToCursor = true;
-  controls.minDistance = 0.8;
-  controls.maxDistance = 10;
+  controls.minDistance = MIN_CAMERA_DISTANCE;
+  controls.maxDistance = 8;
   controls.minPolarAngle = 0.12;
   controls.maxPolarAngle = Math.PI / 2 - 0.08;
+  controls.minAzimuthAngle = -Math.PI / 2;
+  controls.maxAzimuthAngle = Math.PI / 2;
   controls.listenToKeyEvents(domElement);
+
+  const minTarget = new Vector3(-3, 0, -3);
+  const maxTarget = new Vector3(3, ROOM_WALL_HEIGHT, 3);
+  const correction = new Vector3();
+  const clampTarget = () => {
+    if (!controls.enabled) return;
+    correction.copy(controls.target).negate();
+    controls.target.clamp(minTarget, maxTarget);
+    camera.position.add(correction.add(controls.target));
+  };
+  controls.addEventListener('change', clampTarget);
 
   const snap = (pose: CameraPose) => {
     camera.position.fromArray(pose.position);
     controls.target.fromArray(pose.target);
-    controls.update();
+    const wasEnabled = controls.enabled;
+    controls.enabled = false;
+    try {
+      controls.update();
+    } finally {
+      controls.enabled = wasEnabled;
+    }
   };
   snap(overview);
 
@@ -113,6 +138,7 @@ export function createCameraRig(camera: PerspectiveCamera, domElement: HTMLEleme
       if (disposed) return;
       disposed = true;
       stopFlight?.(false);
+      controls.removeEventListener('change', clampTarget);
       controls.dispose();
     },
   };

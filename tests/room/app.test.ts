@@ -1,6 +1,7 @@
 import { BufferGeometry, Color, Material, Mesh, MeshStandardMaterial, Texture, type Camera, type Scene } from 'three';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mountRoom } from '../../src/room/app';
+import * as roomCamera from '../../src/room/camera';
 
 const renderer = vi.hoisted(() => ({
   construct: vi.fn(),
@@ -30,6 +31,7 @@ vi.mock('three', async (original) => ({
 describe('mountRoom', () => {
   const cleanups: Array<() => void> = [];
   const loseContext = vi.fn();
+  const isContextLost = vi.fn();
   let root: HTMLElement;
   let canvas: HTMLCanvasElement;
   let hidden: boolean;
@@ -42,7 +44,8 @@ describe('mountRoom', () => {
     document.body.innerHTML = '<div id="room-root" class="room--3d"><div id="room-stage"><canvas id="room-canvas" tabindex="0"></canvas></div></div>';
     root = document.getElementById('room-root')!;
     canvas = document.querySelector('canvas')!;
-    const gl = { getExtension: () => ({ loseContext }), isContextLost: () => false };
+    isContextLost.mockReturnValue(false);
+    const gl = { getExtension: () => ({ loseContext }), isContextLost };
     vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(gl as unknown as WebGL2RenderingContext);
     hidden = false;
     vi.spyOn(document, 'hidden', 'get').mockImplementation(() => hidden);
@@ -53,7 +56,10 @@ describe('mountRoom', () => {
 
   afterEach(() => {
     cleanups.splice(0).reverse().forEach((dispose) => dispose());
+    delete document.documentElement.dataset.motionPreference;
+    delete document.documentElement.dataset.motionState;
     vi.restoreAllMocks();
+    vi.unstubAllGlobals();
   });
 
   it('uses the low-end profile, renders the first frame and reads the theme from html', async () => {
@@ -139,7 +145,60 @@ describe('mountRoom', () => {
     expect(renderer.dispose).not.toHaveBeenCalled();
   });
 
-  it('renders through the normal entry and mounts again after the app drops back to the list', async () => {
+  it('rejects an already-lost WebGL context before constructing the renderer', async () => {
+    isContextLost.mockReturnValue(true);
+
+    const result = mountRoom(root, {}).then((handle) => {
+      cleanups.push(handle.dispose);
+      return handle;
+    });
+    await expect(result).rejects.toThrow(/WebGL context is lost/);
+
+    expect(renderer.construct).not.toHaveBeenCalled();
+    expect(root.dataset.roomReady).toBeUndefined();
+    expect(root.classList.contains('room--3d')).toBe(false);
+  });
+
+  it.each([
+    ['paused', false, true],
+    ['running', true, true],
+    ['running', false, false],
+  ] as const)('initializes and updates the rig with site preference %s and system reduction %s', async (preference, matches, initialReduced) => {
+    const html = document.documentElement;
+    html.dataset.motionPreference = preference;
+    const media = Object.assign(new EventTarget(), { matches });
+    vi.stubGlobal('matchMedia', vi.fn(() => media));
+    const createRig = vi.spyOn(roomCamera, 'createCameraRig');
+    cleanups.push((await mountRoom(root, {})).dispose);
+    expect(createRig).toHaveBeenCalledExactlyOnceWith(expect.anything(), canvas, initialReduced);
+    const rig = createRig.mock.results[0].value as roomCamera.CameraRig;
+    expect(rig.controls.enableDamping).toBe(!initialReduced);
+
+    html.dataset.motionPreference = 'running';
+    media.matches = false;
+    media.dispatchEvent(new Event('change'));
+    await Promise.resolve();
+    expect(rig.controls.enableDamping).toBe(true);
+
+    html.dataset.motionPreference = 'paused';
+    await Promise.resolve();
+    expect(rig.controls.enableDamping).toBe(false);
+    html.dataset.motionState = 'paused';
+    await Promise.resolve();
+    expect(rig.controls.enableDamping).toBe(false);
+
+    html.dataset.motionPreference = 'running';
+    await Promise.resolve();
+    expect(rig.controls.enableDamping).toBe(true);
+    media.matches = true;
+    media.dispatchEvent(new Event('change'));
+    expect(rig.controls.enableDamping).toBe(false);
+    media.dispatchEvent(new Event('change'));
+    expect(rig.controls.enableDamping).toBe(false);
+    expect(root.dataset.roomReady).toBe('true');
+  });
+
+  it('renders through the normal entry and mounts on a fresh canvas after fallback', async () => {
     vi.resetModules();
     const { startRoom } = await import('../../src/room/main');
     const data = document.createElement('script');
@@ -157,6 +216,9 @@ describe('mountRoom', () => {
 
     canvas.dispatchEvent(new Event('webglcontextlost', { cancelable: true }));
     expect(root.dataset.roomReady).toBeUndefined();
+    const freshCanvas = canvas.cloneNode() as HTMLCanvasElement;
+    canvas.replaceWith(freshCanvas);
+    canvas = freshCanvas;
     await startRoom();
     expect(root.dataset.roomReady).toBe('true');
     expect(renderer.construct).toHaveBeenCalledTimes(2);

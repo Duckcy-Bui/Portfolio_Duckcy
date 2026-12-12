@@ -42,6 +42,8 @@ export async function mountRoom(root: HTMLElement, _content: Record<string, Pane
     const contextOptions = { alpha: false, antialias: quality.shadows };
     const context = canvas.getContext('webgl2', contextOptions) as WebGL2RenderingContext | null;
     if (!context) throw new Error('WebGL 2 is unavailable for the room canvas.');
+    // Canvas đã mất context; lần dựng lại cần một canvas mới.
+    if (context.isContextLost()) throw new Error('The room WebGL context is lost.');
 
     // Giữ context riêng để vẫn giải phóng được nếu hàm dựng renderer ném lỗi.
     let renderer: WebGLRenderer | undefined;
