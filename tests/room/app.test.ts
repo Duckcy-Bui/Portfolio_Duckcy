@@ -1,10 +1,12 @@
-import { Box3, BufferGeometry, Color, Material, Mesh, MeshStandardMaterial, Raycaster, Texture, Vector2, Vector3, type PerspectiveCamera, type Scene } from 'three';
+import { Box3, BoxGeometry, BufferGeometry, Color, Group, Material, Mesh, MeshStandardMaterial, Raycaster, Texture, Vector2, Vector3, type PerspectiveCamera, type Scene } from 'three';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mountRoom } from '../../src/room/app';
 import * as roomCamera from '../../src/room/camera';
 import { buildRoomContent } from '../../src/room/content';
+import type { LoaderLike } from '../../src/room/loader';
+import { MODEL_URLS } from '../../src/room/models';
 import { idFromObject } from '../../src/room/picking';
-import { ROOM_OBJECTS } from '../../src/room/registry';
+import { getObject, ROOM_OBJECTS } from '../../src/room/registry';
 
 const renderer = vi.hoisted(() => ({
   construct: vi.fn(),
@@ -31,6 +33,14 @@ vi.mock('three', async (original) => ({
   },
 }));
 
+const loadGlb = vi.hoisted(() => vi.fn<LoaderLike['load']>());
+vi.mock('three/addons/loaders/GLTFLoader.js', () => ({
+  GLTFLoader: class {
+    load = loadGlb;
+    setMeshoptDecoder() { return this; }
+  },
+}));
+
 describe('mountRoom', () => {
   const cleanups: Array<() => void> = [];
   const loseContext = vi.fn();
@@ -50,6 +60,7 @@ describe('mountRoom', () => {
   beforeEach(() => {
     renderer.construct.mockReset();
     renderer.render.mockReset();
+    loadGlb.mockReset();
     document.documentElement.dataset.theme = 'dark';
     document.body.className = '';
     document.body.innerHTML = '<div id="room-root" class="room--3d"><div id="room-stage"><canvas id="room-canvas" tabindex="0"></canvas></div></div>';
@@ -177,6 +188,176 @@ describe('mountRoom', () => {
       expect(stopPoint, id).not.toBeNull();
       expect(firstHit(stopPoint!.x, stopPoint!.y), id).toBe(id);
     }
+  });
+
+  it('keeps all 17 IDs pickable after swapping a nested, off-centre GLB into the room', async () => {
+    history.replaceState(null, '', '/room/?room-test');
+    document.documentElement.dataset.motionPreference = 'paused';
+    sizeCanvas(1200, 720);
+    canvas.setPointerCapture = () => {};
+    canvas.releasePointerCapture = () => {};
+    root.insertAdjacentHTML('afterbegin', '<div id="room-loading"><progress hidden></progress></div>');
+    canvas.insertAdjacentHTML('afterend', '<div id="room-hover-label" hidden></div>');
+    root.insertAdjacentHTML('beforeend', `
+      <aside id="room-panel" hidden><h2 id="room-panel-title" tabindex="-1"></h2>
+        <button id="room-panel-close" type="button">Close</button><div id="room-panel-body"></div>
+        <div id="room-panel-links"></div><div id="room-game-slot" hidden></div>
+      </aside>`);
+    cleanups.push((await mountRoom(root, buildRoomContent())).dispose);
+    const [scene] = renderer.render.mock.lastCall!;
+    scene.updateMatrixWorld(true);
+    const sceneRoots = [...scene.children];
+    const hook = window.__room!;
+    const placeholder = scene.getObjectByName('duck')!;
+    const oldMesh = placeholder.children[0] as Mesh<BoxGeometry, MeshStandardMaterial>;
+    const oldTexture = new Texture();
+    oldMesh.material.map = oldTexture;
+    const oldDisposals = [oldMesh.geometry, oldMesh.material, oldTexture].map((part) => vi.spyOn(part, 'dispose'));
+    const pointer = (type: string, { x, y }: { x: number; y: number }) => {
+      const event = new MouseEvent(type, { clientX: x, clientY: y, button: 0 });
+      Object.defineProperty(event, 'pointerId', { value: 1 });
+      canvas.dispatchEvent(event);
+    };
+    pointer('pointermove', hook.screenPoint('duck')!);
+    const oldHighlight = vi.spyOn(oldMesh.material, 'dispose');
+
+    const glb = new Group();
+    glb.position.set(12, -5, 7);
+    glb.scale.setScalar(3);
+    const nested = new Group();
+    nested.position.set(8, 3, -6);
+    const map = new Texture();
+    const material = new MeshStandardMaterial({ map });
+    const big = new Mesh(new BoxGeometry(0.6, 2, 1.1), material);
+    const small = new Mesh(new BoxGeometry(0.2, 0.2, 0.2), [material]);
+    small.position.y = 1;
+    glb.add(nested.add(big, new Group().add(small)));
+    const originalMaterialDispose = vi.spyOn(material, 'dispose');
+    const modelTextureDispose = vi.spyOn(map, 'dispose');
+    const done = hook.loadModels({ duck: '/nested.glb' });
+    await vi.waitFor(() => expect(loadGlb).toHaveBeenCalledTimes(1));
+    const progress = root.querySelector('progress')!;
+    const [, succeed, onProgress] = loadGlb.mock.calls[0];
+    expect(root.dataset.roomReady).toBe('true');
+    expect(progress.hidden).toBe(false);
+    onProgress(new ProgressEvent('progress', { loaded: 25, total: 100, lengthComputable: true }));
+    expect(progress.value).toBe(0.25);
+    succeed({ scene: glb, animations: [] });
+    expect(await done).toEqual({ loaded: ['duck'], failed: [] });
+    expect(progress.value).toBe(1);
+    expect(progress.hidden).toBe(true);
+
+    expect(scene.children).toEqual(sceneRoots);
+    expect(oldMesh.parent).toBeNull();
+    for (const dispose of [...oldDisposals, oldHighlight]) expect(dispose).toHaveBeenCalledTimes(1);
+    expect(originalMaterialDispose).toHaveBeenCalledTimes(1);
+    expect(modelTextureDispose).not.toHaveBeenCalled();
+    expect(big.userData.roomId).toBe('duck');
+    expect(small.userData.roomId).toBe('duck');
+    const def = getObject('duck')!;
+    const bounds = new Box3().setFromObject(placeholder, true);
+    const size = bounds.getSize(new Vector3());
+    expect(bounds.min.y).toBeCloseTo(def.position[1]);
+    expect(bounds.getCenter(new Vector3()).x).toBeCloseTo(def.position[0]);
+    expect(bounds.getCenter(new Vector3()).z).toBeCloseTo(def.position[2]);
+    expect(size.y).toBeCloseTo(def.size[1]);
+    size.toArray().forEach((value, index) => expect(value).toBeLessThanOrEqual(def.size[index] + 1e-8));
+
+    const activeMaterial = big.material;
+    const activeMaterialDispose = vi.spyOn(activeMaterial, 'dispose');
+    expect(activeMaterial.emissiveIntensity).toBeGreaterThanOrEqual(0.75);
+    pointer('pointerleave', hook.screenPoint('duck')!);
+    expect(activeMaterialDispose).toHaveBeenCalledTimes(1);
+    expect(big.material).not.toBe(activeMaterial);
+    expect(big.material).not.toBe(material);
+    expect(big.material).toBe(small.material[0]);
+    expect(big.material.map).toBe(map);
+
+    for (const { id } of ROOM_OBJECTS) {
+      const point = hook.screenPoint(id);
+      expect(point, id).not.toBeNull();
+      expect(hook.firstHitAt(point!.x, point!.y), id).toBe(id);
+    }
+    const point = hook.screenPoint('duck')!;
+    pointer('pointerdown', point);
+    pointer('pointerup', point);
+    expect(root.querySelector('#room-panel-title')?.textContent).toBe('Duckcy');
+    expect(hook.cameraPose().target).toEqual([0, def.size[1] / 2, 0]);
+    const finalDisposals = [big.geometry, small.geometry, big.material].map((part) => vi.spyOn(part, 'dispose'));
+    cleanups.pop()!();
+    for (const dispose of [...finalDisposals, modelTextureDispose]) expect(dispose).toHaveBeenCalledTimes(1);
+  });
+
+  it('loads the registered URL only after drawing the first placeholder frame', async () => {
+    const model = getObject('duck')!.model;
+    MODEL_URLS[model] = '/auto.glb';
+    cleanups.push(() => { delete MODEL_URLS[model]; });
+    hidden = true;
+    cleanups.push((await mountRoom(root, {})).dispose);
+    expect(loadGlb).not.toHaveBeenCalled();
+    expect(renderer.render).not.toHaveBeenCalled();
+    const glb = new Group().add(new Mesh(new BoxGeometry(), new MeshStandardMaterial()));
+    loadGlb.mockImplementationOnce((url, succeed) => {
+      expect(root.dataset.roomReady).toBe('true');
+      expect(url).toBe('/auto.glb');
+      succeed({ scene: glb, animations: [] });
+    });
+
+    hidden = false;
+    document.dispatchEvent(new Event('visibilitychange'));
+    renderer.setAnimationLoop.mock.lastCall![0]!();
+    const [scene] = renderer.render.mock.lastCall!;
+    await vi.waitFor(() => expect(scene.getObjectByName('duck')!.children[0].children[0]).toBe(glb));
+    expect(loadGlb).toHaveBeenCalledTimes(1);
+  });
+
+  it('preserves the placeholder on a GLB error and logs only its ID', async () => {
+    history.replaceState(null, '', '/room/?room-test');
+    sizeCanvas(1200, 720);
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    cleanups.push((await mountRoom(root, {})).dispose);
+    const [scene] = renderer.render.mock.lastCall!;
+    const placeholder = scene.getObjectByName('duck')!;
+    const children = [...placeholder.children];
+    const hook = window.__room!;
+    const done = hook.loadModels({ duck: '/secret-url.glb' });
+    await vi.waitFor(() => expect(loadGlb).toHaveBeenCalledTimes(1));
+    const fail = loadGlb.mock.calls[0][3];
+    fail(new Error('404 at /secret-url.glb'));
+    fail(new Error('duplicate failure'));
+    expect(await done).toEqual({ loaded: [], failed: [{ id: 'duck', reason: 'load-error' }] });
+    expect(warn).toHaveBeenCalledExactlyOnceWith('duck');
+    expect(root.dataset.roomReady).toBe('true');
+    expect(scene.getObjectByName('duck')).toBe(placeholder);
+    expect(placeholder.children).toEqual(children);
+    const point = hook.screenPoint('duck')!;
+    expect(hook.firstHitAt(point.x, point.y)).toBe('duck');
+  });
+
+  it('disposes a late GLB without replacing any object when the room is disposed during loading', async () => {
+    history.replaceState(null, '', '/room/?room-test');
+    root.insertAdjacentHTML('afterbegin', '<div id="room-loading"><progress hidden></progress></div>');
+    const { dispose } = await mountRoom(root, {});
+    cleanups.push(dispose);
+    const [scene] = renderer.render.mock.lastCall!;
+    const placeholder = scene.getObjectByName('duck')!;
+    const add = vi.spyOn(placeholder, 'add');
+    const hook = window.__room!;
+    const done = hook.loadModels({ duck: '/late.glb' });
+    await vi.waitFor(() => expect(loadGlb).toHaveBeenCalledTimes(1));
+    const texture = new Texture();
+    const mesh = new Mesh(new BoxGeometry(), new MeshStandardMaterial({ map: texture }));
+    const late = new Group().add(mesh);
+    const disposals = [mesh.geometry, mesh.material, texture].map((part) => vi.spyOn(part, 'dispose'));
+
+    dispose();
+    loadGlb.mock.calls[0][1]({ scene: late, animations: [] });
+    expect(await done).toEqual({ loaded: [], failed: [] });
+    expect(scene.children).toHaveLength(0);
+    expect(add).not.toHaveBeenCalled();
+    expect(root.querySelector('progress')!.hidden).toBe(true);
+    expect(window).not.toHaveProperty('__room');
+    for (const release of disposals) expect(release).toHaveBeenCalledTimes(1);
   });
 
   it('treats the side wall in front of UTC as empty space for both the picker and the hook', async () => {

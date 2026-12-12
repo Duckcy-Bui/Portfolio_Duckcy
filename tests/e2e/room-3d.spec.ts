@@ -2,6 +2,7 @@ import AxeBuilder from '@axe-core/playwright';
 import { expect, test, type Locator, type Page } from '@playwright/test';
 import { buildRoomContent } from '../../src/room/content';
 import { ROOM_OBJECTS } from '../../src/room/registry';
+import { roomGlb } from './fixtures/room-glb';
 import { panelGeometryIssues } from './room-panel-geometry';
 
 test.use({
@@ -94,6 +95,33 @@ test('picks all 17 objects with reduced motion and returns to overview on Escape
     await expect(panel).toBeHidden();
     expectPose(await page.evaluate(() => window.__room!.cameraPose()), overview);
   }
+});
+
+test('keeps a pickable placeholder after a GLB 404 while another model loads', async ({ page }) => {
+  await page.route('**/room-task6-missing.glb', (route) => route.fulfill({ status: 404, body: 'Not found' }));
+  await page.route('**/room-task6-fixture.glb', (route) => route.fulfill({
+    contentType: 'model/gltf-binary', body: roomGlb(),
+  }));
+  await openTestRoom(page);
+  const before = await page.evaluate(() => window.__room!.screenPoint('duck'));
+  expect(before).not.toBeNull();
+  const missing = page.waitForResponse((response) => new URL(response.url()).pathname === '/room-task6-missing.glb');
+  const report = await page.evaluate(() => window.__room!.loadModels({
+    duck: '/room-task6-missing.glb', cv: '/room-task6-fixture.glb',
+  }));
+  expect((await missing).status()).toBe(404);
+  expect(report).toEqual({ loaded: ['cv'], failed: [{ id: 'duck', reason: 'load-error' }] });
+  await expect(page.locator('#room-root')).toHaveAttribute('data-room-ready', 'true');
+  await expect(page.locator('#room-loading progress')).toBeHidden();
+  expect(await page.evaluate(() => window.__room!.screenPoint('duck'))).toEqual(before);
+
+  const panel = page.locator('#room-panel');
+  await pickObject(page, 'duck');
+  await expect(panel.getByRole('heading', { name: 'Duckcy', exact: true })).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(panel).toBeHidden();
+  await pickObject(page, 'cv');
+  await expect(panel.getByRole('heading', { name: buildRoomContent().cv.title, exact: true })).toBeFocused();
 });
 
 test('Escape closes Duckcy from the header after any open mobile menu', async ({ page, isMobile }) => {

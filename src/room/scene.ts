@@ -1,11 +1,15 @@
 import {
-  AmbientLight, BoxGeometry, type BufferGeometry, Color, DirectionalLight, Fog, Group, type Material,
-  Mesh, MeshStandardMaterial, PCFShadowMap, PerspectiveCamera, Scene, Texture,
+  AmbientLight, Box3, BoxGeometry, Color, DirectionalLight, Fog, Group, type Material,
+  Mesh, MeshStandardMaterial, PCFShadowMap, PerspectiveCamera, Scene, Vector3,
 } from 'three';
 import type { Quality } from './gate';
 import { makePlaceholder, WINDOW_PANE_NAME } from './placeholders';
 import { ROOM_OBJECTS } from './registry';
+import { disposeObject } from './resources';
 import type { ThemeScene } from './theme-scene';
+import type { RoomObjectDef } from './types';
+
+export { disposeObject as disposeScene } from './resources';
 
 export const ROOM_WALL_HEIGHT = 2.45;
 
@@ -22,7 +26,12 @@ interface SceneParts {
   floor: MeshStandardMaterial;
   rug: MeshStandardMaterial;
   wall: MeshStandardMaterial;
-  pane: MeshStandardMaterial;
+  pane: MeshStandardMaterial | undefined;
+}
+
+function paneMaterial(object: Group | undefined): MeshStandardMaterial | undefined {
+  const pane = object?.getObjectByName(WINDOW_PANE_NAME);
+  return pane instanceof Mesh && pane.material instanceof MeshStandardMaterial ? pane.material : undefined;
 }
 
 export function createScene({ quality, theme }: { quality: Quality; theme: ThemeScene }): SceneParts {
@@ -67,20 +76,18 @@ export function createScene({ quality, theme }: { quality: Quality; theme: Theme
       objects.set(def.id, object);
       scene.add(object);
     }
-    const windowPane = objects.get('theme-lamp')?.getObjectByName(WINDOW_PANE_NAME);
-    if (!(windowPane instanceof Mesh) || !(windowPane.material instanceof MeshStandardMaterial)) {
-      throw new Error('Room window pane is missing.');
-    }
+    const pane = paneMaterial(objects.get('theme-lamp'));
+    if (!pane) throw new Error('Room window pane is missing.');
 
     const parts = {
       scene, camera: new PerspectiveCamera(52, 1, 0.08, 30),
       rendererConfig: { shadows: quality.shadows, shadowType: PCFShadowMap },
-      objects, occluders, sky, fog, ambient, key, floor, rug, wall, pane: windowPane.material,
+      objects, occluders, sky, fog, ambient, key, floor, rug, wall, pane,
     } satisfies SceneParts;
     applyThemeScene(parts, theme);
     return parts;
   } catch (error) {
-    disposeScene(scene);
+    disposeObject(scene);
     throw error;
   }
 }
@@ -95,9 +102,54 @@ export function applyThemeScene(parts: SceneParts, theme: ThemeScene): void {
   parts.key.position.fromArray(theme.key.direction);
   parts.floor.color.set(theme.floor);
   parts.wall.color.set(theme.wall);
-  parts.pane.emissive.set(theme.windowGlow);
-  parts.pane.color.set(theme.windowGlow);
-  parts.rug.color.set(theme.floor).lerp(parts.pane.emissive, 0.28);
+  parts.pane?.emissive.set(theme.windowGlow);
+  parts.pane?.color.set(theme.windowGlow);
+  parts.rug.color.set(theme.floor).lerp(new Color(theme.windowGlow), 0.28);
+}
+
+export function replaceRoomModel(parts: SceneParts, def: RoomObjectDef, model: Group, theme: ThemeScene): void {
+  const object = parts.objects.get(def.id);
+  if (!object) throw new Error('Room object is missing.');
+  const bounds = new Box3().setFromObject(model, true);
+  const size = bounds.getSize(new Vector3()).toArray();
+  const scale = Math.min(...size.map((length, index) => def.size[index] / length));
+  const meshes: Mesh[] = [];
+  model.traverse((node) => { if (node instanceof Mesh) meshes.push(node); });
+  if (!meshes.length || !Number.isFinite(scale) || scale <= 0) throw new Error('Room model has no usable bounds.');
+
+  const materials = new Map<Material, Material>();
+  const clone = (material: Material) => {
+    let copy = materials.get(material);
+    if (!copy) {
+      copy = material.clone();
+      materials.set(material, copy);
+    }
+    return copy;
+  };
+  const modelMaterials = meshes.map(({ material }) => Array.isArray(material) ? material.map(clone) : clone(material));
+  meshes.forEach((mesh, index) => {
+    mesh.material = modelMaterials[index];
+    mesh.userData.roomId = def.id;
+    mesh.castShadow = true;
+    mesh.receiveShadow = true;
+  });
+  // Bản sao dùng chung texture với material gốc của GLB.
+  materials.forEach((_, material) => material.dispose());
+
+  const normalized = new Group();
+  const centre = bounds.getCenter(new Vector3());
+  normalized.scale.setScalar(scale);
+  normalized.position.set(-centre.x * scale, -bounds.min.y * scale, -centre.z * scale);
+  normalized.add(model);
+
+  // Giữ Group theo ID để picker, hook và highlight dùng cùng roots sau khi thay mesh.
+  disposeObject(object);
+  object.add(normalized);
+  object.updateWorldMatrix(true, true);
+  if (def.id === 'theme-lamp') {
+    parts.pane = paneMaterial(object);
+    applyThemeScene(parts, theme);
+  }
 }
 
 export function highlightRoomObject(object: Group): () => void {
@@ -124,26 +176,4 @@ export function highlightRoomObject(object: Group): () => void {
     originals.forEach((material, mesh) => { mesh.material = material; });
     highlights.forEach((material) => material.dispose());
   };
-}
-
-export function disposeScene(scene: Scene): void {
-  const geometries = new Set<BufferGeometry>();
-  const materials = new Set<Material>();
-  const textures = new Set<Texture>();
-  scene.traverse((object) => {
-    if (object instanceof DirectionalLight) object.shadow.dispose();
-    if (!(object instanceof Mesh)) return;
-    geometries.add(object.geometry);
-    if (Array.isArray(object.material)) object.material.forEach((material) => materials.add(material));
-    else materials.add(object.material);
-  });
-  if (scene.background instanceof Texture) textures.add(scene.background);
-  if (scene.environment) textures.add(scene.environment);
-  for (const material of materials) {
-    for (const value of Object.values(material)) if (value instanceof Texture) textures.add(value);
-    material.dispose();
-  }
-  for (const geometry of geometries) geometry.dispose();
-  for (const texture of textures) texture.dispose();
-  scene.clear();
 }

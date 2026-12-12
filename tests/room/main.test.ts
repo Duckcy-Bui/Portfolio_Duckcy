@@ -101,6 +101,20 @@ describe('startRoom', () => {
     expect(warn).toHaveBeenCalledExactlyOnceWith('room: 3D không khởi động được', 'mount failed');
   });
 
+  it('leaves model progress under app control after a successful mount', async () => {
+    const context = { getExtension: () => null } as unknown as WebGL2RenderingContext;
+    vi.mocked(HTMLCanvasElement.prototype.getContext).mockReturnValue(context);
+    mountRoom.mockImplementationOnce(async () => {
+      room.progress.value = 0.25;
+      return { dispose: vi.fn() };
+    });
+
+    await startRoom();
+
+    expect(room.progress.value).toBe(0.25);
+    expect(room.progress.hidden).toBe(false);
+  });
+
   it.each(['Escape', 'Close'])('returns focus to the opening button on %s', async (method) => {
     await startRoom();
     const trigger = room.button('bookshelf');

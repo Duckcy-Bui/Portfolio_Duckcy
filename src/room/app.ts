@@ -2,10 +2,12 @@ import { WebGLRenderer } from 'three';
 import { bindRoomUi } from './a11y';
 import { createCameraRig } from './camera';
 import { qualityProfile } from './gate';
+import { loadModels, type LoadReport } from './loader';
+import { MODEL_URLS } from './models';
 import { motionReduced, onMotionChange } from './motion';
 import { createPicker } from './picking';
-import { getObject } from './registry';
-import { applyThemeScene, createScene, disposeScene, highlightRoomObject } from './scene';
+import { getObject, ROOM_OBJECTS } from './registry';
+import { applyThemeScene, createScene, disposeScene, highlightRoomObject, replaceRoomModel } from './scene';
 import { createScreenPicker } from './screen-picking';
 import { themeScene } from './theme-scene';
 import type { PanelContent } from './types';
@@ -15,6 +17,7 @@ interface RoomTestHook {
   firstHitAt(x: number, y: number): string | null;
   cameraPose(): { position: [number, number, number]; target: [number, number, number] };
   frames(): number;
+  loadModels(urls: Record<string, string>): Promise<LoadReport>;
 }
 
 declare global {
@@ -33,10 +36,12 @@ export async function mountRoom(
   if (!win || !stage || !canvas) throw new Error('Room canvas is missing.');
 
   const cleanups: Array<() => void> = [];
+  const modelLifetime = new AbortController();
   let disposed = false;
   const dispose = () => {
     if (disposed) return;
     disposed = true;
+    modelLifetime.abort();
     root.classList.remove('room--3d');
     delete root.dataset.roomReady;
     stage.hidden = true;
@@ -105,6 +110,33 @@ export async function mountRoom(
     };
     cleanups.push(clearHighlight);
 
+    const progress = root.querySelector<HTMLProgressElement>('#room-loading progress');
+    cleanups.push(() => { if (progress) progress.hidden = true; });
+    const modelIds = ROOM_OBJECTS.map(({ id }) => id);
+    const urlsById = Object.fromEntries(ROOM_OBJECTS.map(({ id, model }) => [id, MODEL_URLS[model]]));
+    let modelBatch = Promise.resolve<LoadReport>({ loaded: [], failed: [] });
+    const loadRoomModels = (urls: Record<string, string>) => {
+      modelBatch = modelBatch.then(async () => {
+        const report = await loadModels(modelIds, urls, {
+          signal: modelLifetime.signal,
+          onProgress(fraction) {
+            if (!progress || disposed) return;
+            progress.max = 1;
+            progress.value = fraction;
+            progress.hidden = fraction === 1;
+          },
+          onModel(id, model) {
+            const def = getObject(id)!;
+            if (highlighted === id) clearHighlight();
+            try { replaceRoomModel(parts, def, model, currentTheme()); } finally { updateHighlight(); }
+          },
+        });
+        if (!disposed) for (const { id } of report.failed) console.warn(id);
+        return report;
+      });
+      return modelBatch;
+    };
+
     const flyTo = (id: string | null) => {
       void rig.flyTo(id).catch((error) => console.warn('room: không đổi được góc nhìn', error));
     };
@@ -159,7 +191,10 @@ export async function mountRoom(
     const draw = () => {
       rig.controls.update();
       render.render(scene, camera);
-      if (++frames === 1) root.dataset.roomReady = 'true';
+      if (++frames === 1) {
+        root.dataset.roomReady = 'true';
+        void loadRoomModels(urlsById);
+      }
     };
     const onFrame = () => {
       if (disposed) return;
@@ -190,6 +225,7 @@ export async function mountRoom(
         firstHitAt: (x, y) => disposed ? null : testPicker.firstHitAt(x, y),
         cameraPose: () => ({ position: camera.position.toArray(), target: rig.controls.target.toArray() }),
         frames: () => frames,
+        loadModels: loadRoomModels,
       };
       win.__room = hook;
       cleanups.push(() => { if (win.__room === hook) delete win.__room; });

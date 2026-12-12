@@ -26,7 +26,10 @@ export async function startRoom(): Promise<void> {
     startingRoom = true;
     root.classList.add('room--3d');
     stage.hidden = false;
-    if (progress) progress.hidden = false;
+    if (progress) {
+      progress.removeAttribute('value');
+      progress.hidden = false;
+    }
     const { mountRoom } = await import('./app');
     mountedRoom = await mountRoom(root, data, ui);
   } catch (error) {
@@ -35,6 +38,6 @@ export async function startRoom(): Promise<void> {
     console.warn('room: 3D không khởi động được', error instanceof Error ? error.message : String(error));
   } finally {
     startingRoom = false;
-    if (progress) progress.hidden = true;
+    if (progress && !mountedRoom) progress.hidden = true;
   }
 }
