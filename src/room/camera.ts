@@ -148,31 +148,51 @@ export function createCameraRig(camera: PerspectiveCamera, domElement: HTMLEleme
       if (disposed) return;
       const object = id === null ? undefined : getObject(id);
       if (id !== null && !object) return;
-      const pose = object
-        ? flightTarget(object, Math.atan2(camera.position.x - object.position[0], camera.position.z - object.position[2]))
-        : overview;
       stopFlight?.(false);
-      if (reduced || !win) {
-        snap(pose);
-        return;
+      const wasEnabled = controls.enabled;
+      const restoreControls = () => {
+        controls.enabled = wasEnabled;
+        controls.enableDamping = !reduced;
+      };
+
+      // Xả quán tính còn lại trước khi chọn điểm dừng và giữ damping tắt đến hết chuyến bay.
+      controls.enableDamping = false;
+      let pose: CameraPose;
+      try {
+        controls.update();
+        pose = object
+          ? flightTarget(object, Math.atan2(camera.position.x - object.position[0], camera.position.z - object.position[2]))
+          : overview;
+        if (reduced || !win) {
+          snap(pose);
+          restoreControls();
+          return;
+        }
+      } catch (error) {
+        restoreControls();
+        throw error;
       }
 
       const fromPosition = camera.position.clone();
       const fromTarget = controls.target.clone();
       const toPosition = new Vector3(...pose.position);
       const toTarget = new Vector3(...pose.target);
-      const wasEnabled = controls.enabled;
       controls.enabled = false;
 
-      await new Promise<void>((resolve) => {
+      await new Promise<void>((resolve, reject) => {
         let frame = 0;
         const start = win.performance.now();
         stopFlight = (complete) => {
           win.cancelAnimationFrame(frame);
           stopFlight = undefined;
-          controls.enabled = wasEnabled;
-          if (complete) snap(pose);
-          resolve();
+          try {
+            if (complete) snap(pose);
+            resolve();
+          } catch (error) {
+            reject(error);
+          } finally {
+            restoreControls();
+          }
         };
         const update = (now: number) => {
           const progress = (now - start) / flightDuration;
@@ -191,8 +211,8 @@ export function createCameraRig(camera: PerspectiveCamera, domElement: HTMLEleme
     setReduced(value) {
       if (disposed || value === reduced) return;
       reduced = value;
-      controls.enableDamping = !value;
-      if (value) stopFlight?.(true);
+      if (value && stopFlight) stopFlight(true);
+      else controls.enableDamping = !value;
     },
     dispose() {
       if (disposed) return;

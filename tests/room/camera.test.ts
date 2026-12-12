@@ -17,6 +17,65 @@ const approachCases = ROOM_OBJECTS.flatMap((object) =>
   Array.from({ length: 8 }, (_, index) => ({ object, id: object.id, azimuth: index * Math.PI / 4 })),
 );
 
+function dragCamera(canvas: HTMLCanvasElement, pixels: number) {
+  const pointer = (type: string, clientX: number) => Object.assign(
+    new MouseEvent(type, { clientX, clientY: 100, button: 0, bubbles: true }),
+    { pointerType: 'mouse', pointerId: 1 },
+  );
+  canvas.dispatchEvent(pointer('pointerdown', 400));
+  document.dispatchEvent(pointer('pointermove', 400 + pixels));
+  document.dispatchEvent(pointer('pointerup', 400 + pixels));
+}
+
+function dragCanvas() {
+  const canvas = document.createElement('canvas');
+  Object.defineProperty(canvas, 'clientHeight', { value: 400 });
+  canvas.setPointerCapture = () => {};
+  canvas.releasePointerCapture = () => {};
+  return canvas;
+}
+
+function fakeFlightFrames() {
+  let time = 1000;
+  let frameId = 0;
+  let callback: FrameRequestCallback | undefined;
+  const clock = vi.spyOn(window.performance, 'now').mockImplementation(() => time);
+  const request = vi.spyOn(window, 'requestAnimationFrame').mockImplementation((frame) => {
+    callback = frame;
+    return ++frameId;
+  });
+  const cancel = vi.spyOn(window, 'cancelAnimationFrame').mockImplementation(() => { callback = undefined; });
+  const advance = (ms: number) => {
+    time += ms;
+    const next = callback;
+    callback = undefined;
+    next?.(time);
+  };
+  return {
+    request,
+    advance,
+    renderFlight(updateControls: () => void) {
+      for (let frame = 0; frame < 36 && callback; frame++) {
+        advance(1000 / 60);
+        updateControls();
+      }
+      if (callback) {
+        advance(1);
+        updateControls();
+      }
+      expect(callback).toBeUndefined();
+    },
+    restore() {
+      clock.mockRestore();
+      request.mockRestore();
+      cancel.mockRestore();
+    },
+  };
+}
+
+const dragCases = ['skill-practices', 'skill-devops', 'cv', 'project-classes369', 'theme-lamp', 'certificate']
+  .flatMap((id) => [-320, -80, 80, 320].flatMap((pixels) => [false, true].map((reduced) => ({ id, pixels, reduced }))));
+
 describe('room camera', () => {
   it('eases monotonically between both endpoints', () => {
     expect(ease(0)).toBe(0);
@@ -203,6 +262,7 @@ describe('room camera', () => {
       const to = new Vector3(...position);
       const flight = rig.flyTo('duck');
       expect(rig.controls.enabled).toBe(false);
+      expect.soft(rig.controls.enableDamping).toBe(false);
 
       request.mock.lastCall![0](1150);
       expect(camera.position.distanceTo(from.clone().lerp(to, 0.15625))).toBeCloseTo(0, 6);
@@ -212,6 +272,7 @@ describe('room camera', () => {
 
       expect(request).toHaveBeenCalledTimes(3);
       expect(rig.controls.enabled).toBe(true);
+      expect(rig.controls.enableDamping).toBe(true);
       expect(camera.position.distanceTo(to)).toBeCloseTo(0, 6);
       expect(rig.controls.target.toArray()).toEqual(target);
       await expect(flight).resolves.toBeUndefined();
@@ -231,15 +292,117 @@ describe('room camera', () => {
     try {
       const flight = rig.flyTo('duck');
       request.mock.lastCall![0](1150);
+      expect.soft(rig.controls.enableDamping).toBe(false);
       rig.dispose();
 
       expect(cancel).toHaveBeenCalledExactlyOnceWith(29);
+      expect(rig.controls.enableDamping).toBe(true);
       await expect(flight).resolves.toBeUndefined();
     } finally {
       rig.dispose();
       request.mockRestore();
       cancel.mockRestore();
       clock.mockRestore();
+    }
+  });
+
+  it.each(dragCases)('keeps the stop for $id stable after a $pixels px drag (reduced: $reduced)', async ({ id, pixels, reduced }) => {
+    const frames = fakeFlightFrames();
+    const { scene, camera, objects } = createScene({ quality: { pixelRatioMax: 1.5, shadows: false }, theme: themeScene('dark') });
+    const canvas = dragCanvas();
+    const rig = createCameraRig(camera, canvas, false);
+    const referenceCamera = camera.clone();
+    const referenceCanvas = dragCanvas();
+    const reference = createCameraRig(referenceCamera, referenceCanvas, false);
+    try {
+      const object = ROOM_OBJECTS.find((item) => item.id === id)!;
+      const [x, , z] = object.position;
+      dragCamera(referenceCanvas, pixels);
+      reference.controls.enableDamping = false;
+      reference.controls.update();
+      const { position: expected } = flightTarget(object, Math.atan2(referenceCamera.position.x - x, referenceCamera.position.z - z));
+
+      dragCamera(canvas, pixels);
+      if (reduced) rig.setReduced(true);
+      const fly = async () => {
+        const motion = rig.flyTo(id);
+        if (!reduced) frames.renderFlight(() => rig.controls.update());
+        await motion;
+      };
+      await fly();
+      const end = camera.position.clone();
+      const lookAt = rig.controls.target.clone();
+      let maxDeviation = 0;
+      for (let update = 0; update < 120; update++) {
+        rig.controls.update();
+        maxDeviation = Math.max(maxDeviation, camera.position.distanceTo(end), rig.controls.target.distanceTo(lookAt));
+      }
+
+      const settled = camera.position.clone();
+      const origin = settled.clone().setY(0);
+      const collisions = footprints.filter(({ id: other, top, footprint }) =>
+        other !== id && settled.y <= top + 0.15 && footprint.clone().expandByScalar(0.15).containsPoint(origin),
+      ).map((other) => other.id);
+      scene.updateMatrixWorld(true);
+      const sightline = lookAt.sub(settled);
+      const ray = new Raycaster(settled, sightline.clone().normalize(), 0, sightline.length());
+      const firstHit = ray.intersectObjects([...objects.values()], true)[0]?.object.userData.roomId;
+
+      expect.soft(maxDeviation, 'camera drifts during 120 extra control updates').toBeLessThan(1e-6);
+      expect.soft(end.distanceTo(new Vector3(...expected)), 'stop differs from the pose planned after settling').toBeLessThan(1e-6);
+      expect.soft(Math.max(Math.abs(settled.x), Math.abs(settled.z))).toBeLessThanOrEqual(2.8 + 1e-9);
+      expect.soft(collisions).toEqual([]);
+      expect.soft(firstHit).toBe(id);
+      expect.soft(rig.controls.enableDamping).toBe(!reduced);
+
+      await fly();
+      expect.soft(camera.position.distanceTo(settled), 'a repeated flight changes the settled stop').toBeLessThan(0.01);
+      if (reduced) expect(frames.request).not.toHaveBeenCalled();
+    } finally {
+      reference.dispose();
+      rig.dispose();
+      disposeScene(scene);
+      frames.restore();
+    }
+  });
+
+  it('restores normal damping after an instant snap when the canvas has no window', async () => {
+    const camera = new PerspectiveCamera(52, 1, 0.1, 30);
+    const canvas = document.implementation.createHTMLDocument().createElement('canvas');
+    const rig = createCameraRig(camera, canvas, false);
+    const dampingDuringSnap: boolean[] = [];
+    const original = rig.controls.update.bind(rig.controls);
+    const update = vi.spyOn(rig.controls, 'update').mockImplementation((delta) => {
+      dampingDuringSnap.push(rig.controls.enableDamping);
+      return original(delta);
+    });
+    try {
+      await rig.flyTo('duck');
+      expect(dampingDuringSnap).toEqual([false, false]);
+      expect(rig.controls.enableDamping).toBe(true);
+    } finally {
+      update.mockRestore();
+      rig.dispose();
+    }
+  });
+
+  it('keeps damping off through an interruption and restores it when the replacement flight ends', async () => {
+    const rig = createCameraRig(new PerspectiveCamera(52, 1, 0.1, 30), document.createElement('canvas'), false);
+    const frames = fakeFlightFrames();
+    try {
+      const first = rig.flyTo('duck');
+      frames.advance(150);
+      const next = rig.flyTo('cv');
+      await first;
+      expect.soft(rig.controls.enableDamping).toBe(false);
+      expect.soft(rig.controls.enabled).toBe(false);
+      frames.renderFlight(() => rig.controls.update());
+      await next;
+      expect(rig.controls.enableDamping).toBe(true);
+      expect(rig.controls.enabled).toBe(true);
+    } finally {
+      rig.dispose();
+      frames.restore();
     }
   });
 
