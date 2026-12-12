@@ -1,0 +1,48 @@
+# Tài sản cho phòng 3D
+
+## Xuất từ Meshy
+
+1. Duyệt hình dáng, hướng nhìn và tỉ lệ trong Meshy trước khi tải. Dùng cùng hướng trục Y lên cho các mô hình. Với Duckcy, giữ rig và các clip tên `Idle`, `Wave`, `Thinking` trong GLB.
+2. Tải GLB có texture nhúng để dùng cho web. Lưu GLB thô, ảnh nguồn và các bản tải khác trong `~/work/portfolio-room-assets/`, ngoài repository. Đặt tên bản GLB thô theo ID bên dưới hoặc chọn tên đích bằng `--out`.
+3. Chạy script từ repository và kiểm tra mô hình trong `/room/` ở cả góc toàn phòng lẫn khi chọn đồ vật. Chỉ đưa GLB đã tối ưu trong `src/room/models/` vào repository. Mỗi GLB thay hình giữ chỗ cùng ID khi tải thành công.
+
+## Nén và kiểm tra
+
+```sh
+node scripts/room-assets.mjs ~/work/portfolio-room-assets/duck.glb --dry-run
+node scripts/room-assets.mjs ~/work/portfolio-room-assets/duck.glb
+node scripts/room-assets.mjs ~/work/portfolio-room-assets/duck-export.glb --out src/room/models/duck.glb
+```
+
+Mặc định kết quả nằm ở `src/room/models/<id>.glb`. `--out` cho phép đặt đích khác, với tên tệp vẫn là một ID hợp lệ. `--dry-run` hiển thị lệnh với ký hiệu thay cho các đường dẫn và không gọi `npx`. Lần chạy thật gọi `npx --yes @gltf-transform/cli@4.5.1 optimize` với meshopt, WebP và giới hạn kích thước texture 1024 px. Script kiểm tệp tạm sau khi nén và chỉ thay tệp đích nếu kết quả đạt ngân sách.
+
+| Phạm vi | Giới hạn |
+| --- | --- |
+| Mỗi mô hình | Tối đa 8.000 tam giác |
+| Mỗi texture | Cạnh dài nhất tối đa 1024 px |
+| Toàn bộ GLB trong `dist` | Tối đa 8.000.000 byte |
+| JavaScript chỉ dùng cho phòng | Tối đa 250.000 byte gzip |
+
+Nếu vượt số tam giác, giảm lưới ở bản nguồn rồi xuất lại. Với tệp báo thiếu kích thước texture, kiểm tra ảnh có nhúng trong GLB dưới dạng PNG, JPEG hoặc WebP. Chạy `npm run build` rồi `npm run verify` để kiểm tra ngân sách toàn bản phát hành.
+
+## ID mô hình
+
+| ID | Đồ vật |
+| --- | --- |
+| `duck` | Duckcy |
+| `bookshelf` | About me |
+| `skill-devops` | DevOps skills |
+| `skill-languages` | Languages & frameworks |
+| `skill-data` | Data & storage |
+| `skill-practices` | Engineering practices |
+| `project-sblt-cup` | SBLT CUP |
+| `project-classes369` | Classes369 |
+| `project-investor-ai` | Investor AI |
+| `exp-nestscale` | NestScale |
+| `exp-utc` | UTC |
+| `exp-sfit` | SFIT Club |
+| `certificate` | Certificate |
+| `contact` | Contact |
+| `cv` | Download CV |
+| `arcade` | Cloud Rescue |
+| `theme-lamp` | Change theme |

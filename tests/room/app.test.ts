@@ -11,6 +11,7 @@ import { getObject, ROOM_OBJECTS } from '../../src/room/registry';
 import { roomGlb } from '../e2e/fixtures/room-glb';
 import { animatedDuckGlb } from './duck-glb';
 
+const introKey = 'room-intro-seen';
 const renderer = vi.hoisted(() => ({
   construct: vi.fn(),
   dispose: vi.fn(),
@@ -128,6 +129,7 @@ describe('mountRoom', () => {
     vi.spyOn(window.navigator, 'hardwareConcurrency', 'get').mockReturnValue(4);
     vi.spyOn(window, 'devicePixelRatio', 'get').mockReturnValue(3);
     history.replaceState(null, '', '/room/');
+    localStorage.setItem(introKey, '1');
   });
 
   afterEach(() => {
@@ -136,6 +138,7 @@ describe('mountRoom', () => {
     delete document.documentElement.dataset.motionState;
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
+    localStorage.removeItem(introKey);
   });
 
   it('uses the low-end profile, renders the first frame and reads the theme from html', async () => {
@@ -151,6 +154,105 @@ describe('mountRoom', () => {
     document.documentElement.dataset.theme = 'ocean';
     document.dispatchEvent(new CustomEvent('portfolio:themechange', { detail: { theme: 'sunset' } }));
     expect((scene.background as Color).getHexString()).toBe('020b18');
+  });
+
+  it.each([false, true])('renders the first-visit box, lid, duck and camera through to overview (software=%s)', async (software) => {
+    const { advance, request } = fakeFrames();
+    history.replaceState(null, '', '/room/?room-test&room-intro');
+    localStorage.removeItem(introKey);
+    cleanups.push((await mountRoom(root, {}, undefined, software)).dispose);
+    const hook = window.__room!;
+    const [scene] = renderer.render.mock.lastCall!;
+    const box = scene.getObjectByName('room-intro-box')!;
+    const lid = box.getObjectByName('room-intro-lid')!;
+    const duck = scene.getObjectByName('duck')!;
+    const begin = hook.cameraPose();
+    const duckY = () => { duck.updateWorldMatrix(true, false); return duck.matrixWorld.elements[13]; };
+    const low = duckY();
+    expect(low).toBeLessThan(0);
+    expect(begin.position[1]).toBeGreaterThan(6.8);
+    expect(localStorage.getItem(introKey)).toBe('1');
+    expect(root.querySelector('button#room-intro-skip')?.textContent).toBe('Skip intro');
+    await hook.loadModels({});
+    advance(400);
+    const earlyFrames = hook.frames();
+    const earlyPose = hook.cameraPose();
+    expect(lid.rotation.x).not.toBe(0);
+    advance(600);
+    expect(hook.frames()).toBeGreaterThan(earlyFrames + 1);
+    expect(hook.cameraPose()).not.toEqual(earlyPose);
+    expect(duckY()).toBeGreaterThan(low);
+    advance(1_500);
+    expect(hook.cameraPose()).toEqual({ position: [0, expect.closeTo(6.8), expect.closeTo(2.8)], target: [0, 0.25, 0] });
+    expect(scene.getObjectByName('room-intro-box')).toBeUndefined();
+    expect(duck.parent).toBe(scene);
+    expect(root.querySelector('#room-intro-skip')).toBeNull();
+    advance(100);
+    const settled = hook.frames();
+    const scheduled = request.mock.calls.length;
+    advance(2_000);
+    if (software) {
+      expect(hook.frames()).toBe(settled);
+      expect(request).toHaveBeenCalledTimes(scheduled);
+    } else expect(hook.frames()).toBeGreaterThan(settled + 1);
+  });
+
+  it('keeps the intro off by default in room-test and preserves the first normal visit', async () => {
+    history.replaceState(null, '', '/room/?room-test');
+    localStorage.removeItem(introKey);
+    const tested = await mountRoom(root, {});
+    cleanups.push(tested.dispose);
+    expect(window.__room!.cameraPose().position[1]).toBeCloseTo(6.8);
+    expect(root.querySelector('#room-intro-skip')).toBeNull();
+    expect(localStorage.getItem(introKey)).toBeNull();
+    tested.dispose();
+    history.replaceState(null, '', '/room/');
+    const normal = await mountRoom(root, {});
+    cleanups.push(normal.dispose);
+    expect(root.querySelector('#room-intro-skip')).not.toBeNull();
+    expect(window).not.toHaveProperty('__room');
+    normal.dispose();
+    const returning = await mountRoom(root, {});
+    cleanups.push(returning.dispose);
+    expect(root.querySelector('#room-intro-skip')).toBeNull();
+  });
+
+  it.each(['reduced', 'storage getter', 'storage write'] as const)('does not start or mark the intro when %s blocks it', async (mode) => {
+    history.replaceState(null, '', '/room/?room-test&room-intro');
+    const storage = localStorage;
+    storage.removeItem(introKey);
+    const blocked = () => { throw new DOMException('Blocked', 'SecurityError'); };
+    if (mode === 'reduced') document.documentElement.dataset.motionPreference = 'paused';
+    if (mode === 'storage getter') vi.spyOn(window, 'localStorage', 'get').mockImplementation(blocked);
+    if (mode === 'storage write') vi.spyOn(Storage.prototype, 'setItem').mockImplementation(blocked);
+    cleanups.push((await mountRoom(root, {})).dispose);
+    expect(root.querySelector('#room-intro-skip')).toBeNull();
+    expect(storage.getItem(introKey)).toBeNull();
+  });
+
+  it.each(['button', 'Escape', 'pointer'] as const)('skips the intro by %s without blocking input', async (method) => {
+    fakeFrames();
+    history.replaceState(null, '', '/room/?room-test&room-intro');
+    localStorage.removeItem(introKey);
+    canvas.setPointerCapture = () => {};
+    cleanups.push((await mountRoom(root, {})).dispose);
+    const hook = window.__room!;
+    const skip = root.querySelector<HTMLButtonElement>('#room-intro-skip')!;
+    expect(skip.type).toBe('button');
+    expect(skip.tabIndex).toBe(0);
+    skip.focus();
+    expect(document.activeElement).toBe(skip);
+    const controlsPose = hook.cameraPose();
+    if (method === 'button') skip.click();
+    if (method === 'Escape') skip.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    if (method === 'pointer') {
+      const down = new MouseEvent('pointerdown', { bubbles: true, cancelable: true });
+      canvas.dispatchEvent(down);
+      expect(down.defaultPrevented).toBe(false);
+    }
+    expect(root.querySelector('#room-intro-skip')).toBeNull();
+    if (method === 'pointer') expect(hook.cameraPose()).toEqual(controlsPose);
+    else expect(hook.cameraPose().position[1]).toBeCloseTo(6.8);
   });
 
   it('idles on software and wakes only for hover changes, a snapped pick, theme, resize and resume', async () => {

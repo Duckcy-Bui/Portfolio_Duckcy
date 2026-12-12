@@ -3,6 +3,7 @@ import { bindRoomUi } from './a11y';
 import { createCameraRig } from './camera';
 import { createDuckController, type DuckEvent } from './duck';
 import { renderPolicy } from './gate';
+import { startRoomIntro } from './intro';
 import { loadModels, type LoadReport } from './loader';
 import { MODEL_URLS } from './models';
 import { motionReduced, onMotionChange } from './motion';
@@ -36,6 +37,7 @@ export async function mountRoom(
   const stage = root.querySelector<HTMLElement>('#room-stage');
   const canvas = stage?.querySelector<HTMLCanvasElement>('#room-canvas');
   if (!win || !stage || !canvas) throw new Error('Room canvas is missing.');
+  const params = new URLSearchParams(win.location.search);
 
   const cleanups: Array<() => void> = [];
   const modelLifetime = new AbortController();
@@ -112,9 +114,22 @@ export async function mountRoom(
     const sendDuck = (event: DuckEvent) => {
       if (duck?.send(event)) requestFrame();
     };
+    let introPending = !params.has('room-test') || params.has('room-intro');
+    let intro: ReturnType<typeof startRoomIntro>;
+    const stopIntro = (restoreOverview = true) => {
+      introPending = false;
+      if (!intro) return;
+      const finished = intro;
+      intro = undefined;
+      finished.finish(restoreOverview, !disposed);
+      hitTest.invalidatePose();
+      requestFrame();
+    };
+    cleanups.push(() => stopIntro(false));
     cleanups.push(onMotionChange((value) => {
       if (reduced === value) return;
       reduced = value;
+      if (reduced) stopIntro();
       rig.setReduced(value);
       requestFrame();
     }, doc, win));
@@ -217,6 +232,7 @@ export async function mountRoom(
     };
 
     const flyTo = (id: string | null) => {
+      stopIntro(false);
       void rig.flyTo(id).catch((error) => console.warn('room: không đổi được góc nhìn', error));
       requestFrame();
     };
@@ -248,9 +264,9 @@ export async function mountRoom(
     };
     resize();
 
-    const listen = (target: EventTarget, type: string, callback: EventListener) => {
-      target.addEventListener(type, callback);
-      cleanups.push(() => target.removeEventListener(type, callback));
+    const listen = (target: EventTarget, type: string, callback: EventListener, capture = false) => {
+      target.addEventListener(type, callback, capture);
+      cleanups.push(() => target.removeEventListener(type, callback, capture));
     };
     listen(win, 'resize', resize);
     if (typeof ResizeObserver !== 'undefined') {
@@ -268,11 +284,25 @@ export async function mountRoom(
       event.preventDefault();
       dispose();
     });
+    const interruptIntro = () => stopIntro(false);
+    listen(canvas, 'pointerdown', interruptIntro, true);
+    listen(canvas, 'wheel', interruptIntro, true);
+    listen(doc, 'keydown', (event) => {
+      if ((event as KeyboardEvent).key === 'Escape') stopIntro();
+    });
 
     let sinceChatCheck = 0;
     const draw = (now = win.performance.now()) => {
       const dt = Math.max(0, now - (lastFrameTime ?? now));
       lastFrameTime = now;
+      if (introPending) {
+        introPending = false;
+        if (duckGroup) intro = startRoomIntro({ stage, duck: duckGroup, camera, target: rig.controls.target, reduced, onSkip: () => stopIntro() });
+      }
+      if (intro) {
+        if (!intro.update(dt)) stopIntro();
+        hitTest.invalidatePose();
+      }
       if (chatObserver && !quality.onDemand) {
         sinceChatCheck += dt;
         if (sinceChatCheck >= 500) {
@@ -297,7 +327,7 @@ export async function mountRoom(
       try {
         draw(now);
         if (quality.onDemand) {
-          if (rig.isFlying() || duck?.isAnimating()) requestFrame();
+          if (intro || rig.isFlying() || duck?.isAnimating()) requestFrame();
           // Thời gian đứng yên giữa hai lượt vẽ không thuộc đồng hồ hoạt hình.
           if (requestedFrame === undefined) lastFrameTime = undefined;
         }
@@ -309,7 +339,10 @@ export async function mountRoom(
     const syncLoop = () => {
       const next = !disposed && !paused();
       if (next === running) return;
-      if (!next) lastFrameTime = undefined;
+      if (!next) {
+        lastFrameTime = undefined;
+        stopIntro();
+      }
       if (quality.onDemand) {
         if (next) requestFrame();
         else cancelFrame();
@@ -323,7 +356,7 @@ export async function mountRoom(
     cleanups.push(() => bodyObserver.disconnect());
     bodyObserver.observe(doc.body, { attributeFilter: ['class'] });
 
-    if (new URLSearchParams(win.location.search).has('room-test')) {
+    if (params.has('room-test')) {
       const testPicker = createScreenPicker(canvas, camera, parts.objects, pickingRoots, hitTest);
       const hook: RoomTestHook = {
         screenPoint: (id) => disposed ? null : testPicker.screenPoint(id),

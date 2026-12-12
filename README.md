@@ -60,6 +60,7 @@ Playwright adds `--ignore-lock` to the preview command so Astro 7 stays in the f
 | `/projects/sblt-cup/` | SBLT CUP details |
 | `/projects/classes369/` | Classes369 details |
 | `/projects/investor-ai/` | Investor AI details |
+| `/room/` | Interactive 3D portfolio room with an accessible object list ([asset workflow](docs/room-assets.md)) |
 | `/experience/` | Work, education and community experience |
 | `/certificate/` | Published certificate and official credential link |
 | `/contact/` | Contact links and an email draft form |
