@@ -18,7 +18,7 @@ const roomJson = serializeRoomData(content);
       <progress aria-label="Loading the 3D room" hidden></progress>
     </div>
 
-    <div id="room-stage" tabindex="-1" hidden>
+    <div id="room-stage" tabindex="-1" role="group" aria-label="3D house view" hidden>
       <canvas id="room-canvas" aria-hidden="true"></canvas>
       <div id="room-hover-label" aria-hidden="true" hidden></div>
       <div id="room-view-controls" role="group" aria-label="View mode">

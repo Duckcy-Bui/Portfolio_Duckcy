@@ -132,6 +132,9 @@ body.room-walk-open #chatbot-fab-tooltip { display: none; }
   border-radius: 0;
 }
 
+/* Stage phủ cả khung nhìn nên viền focus phải nằm bên trong. */
+.room--walk #room-stage:focus-visible { outline-offset: -4px; }
+
 .room--walk #room-chips {
   position: fixed;
   z-index: 27;

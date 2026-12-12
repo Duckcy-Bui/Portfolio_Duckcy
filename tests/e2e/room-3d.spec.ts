@@ -215,7 +215,8 @@ test('Escape closes Duckcy from the header after any open mobile menu', async ({
   }
   await page.keyboard.press('Escape');
   await expect(panel).toBeHidden();
-  await expect(page.locator('#room-list button[data-room-id="duck"]')).toBeFocused();
+  // Duckcy được chọn từ cảnh nên focus trở về stage, không về nút danh sách bị ẩn.
+  await expect(page.locator('#room-stage')).toBeFocused();
   expectOverview(await page.evaluate(() => window.__room!.cameraPose()), objectRoom('duck'));
 });
 
@@ -280,6 +281,20 @@ test('drawer at 1440 px and sheet at 390 px stay inside the viewport and do not 
     for (const mode of ['Overview', 'Walk']) {
       await test.step(`${mode} ${viewport.width}×${viewport.height}`, async () => {
         await page.evaluate(() => window.scrollTo({ top: 0, behavior: 'instant' }));
+        // Chờ bố cục yên (cạnh trên stage không đổi qua 8 khung liên tiếp) trước khi mở bảng, vì bảng đo vị trí stage lúc mở.
+        await page.evaluate(() => new Promise<void>((resolve) => {
+          const stage = document.getElementById('room-stage');
+          let last = Number.NaN;
+          let steady = 0;
+          const tick = () => {
+            const top = stage?.getBoundingClientRect().top ?? 0;
+            steady = top === last ? steady + 1 : 0;
+            last = top;
+            if (steady >= 8) resolve();
+            else requestAnimationFrame(tick);
+          };
+          requestAnimationFrame(tick);
+        }));
         if (mode === 'Walk') {
           await walk.click();
           await expect(overview).toBeVisible();
@@ -295,7 +310,8 @@ test('drawer at 1440 px and sheet at 390 px stay inside the viewport and do not 
           paragraph.textContent = 'GeometryFixture'.repeat(350);
           body.append(paragraph);
         });
-        expect(await readRoomPanelGeometryIssues(page)).toEqual([]);
+        // Bố cục bảng còn ổn định lại sau khi đổi cỡ cửa sổ, nên đọc lặp đến 3 giây thay vì một lần (tránh flaky khi tải nặng).
+        await expect.poll(() => readRoomPanelGeometryIssues(page), { timeout: 3_000 }).toEqual([]);
         await close.click();
         await expect(panel).toBeHidden();
         if (mode === 'Walk') {
