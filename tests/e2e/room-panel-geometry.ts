@@ -9,7 +9,10 @@ interface PanelGeometryDetails {
   closeIsOnTop: boolean;
   horizontalOverflow: boolean;
   scrollable: boolean;
+  headerBottom?: number;
+  rem?: number;
   walk?: boolean;
+  safeAreaBottom?: number;
 }
 
 function contains(outer: Bounds, inner: Bounds): boolean {
@@ -19,17 +22,20 @@ function contains(outer: Bounds, inner: Bounds): boolean {
 }
 
 export function panelGeometryIssues(
-  viewport: Size, panel: Bounds, fab: Bounds | null, stage: number | PanelGeometryDetails = 0,
+  viewport: Size, panel: Bounds, fab: Bounds | null, details: PanelGeometryDetails,
 ): string[] {
   const issues: string[] = [];
-  const details = typeof stage === 'number' ? undefined : stage;
-  const stageTop = typeof stage === 'number' ? stage : stage.stage?.y ?? 0;
-  const inset = details?.walk ? 0 : 96;
+  const rem = details.rem ?? 16;
+  const inset = details.walk ? details.safeAreaBottom ?? 0 : 6 * rem;
   const screen = { x: 0, y: 0, ...viewport };
   const right = panel.x + panel.width;
   const bottom = panel.y + panel.height;
   const bottomOffset = viewport.height - bottom;
-  const sheet = viewport.width < 900;
+  const landscape = viewport.height <= 500 && viewport.width > viewport.height;
+  const sheet = viewport.width < 900 && !landscape;
+  const stage = details.stage;
+  const minStageHeight = Math.min(120, (stage?.height ?? 0) / 4);
+  const stageTop = Math.max(0, details.headerBottom ?? 0, stage?.y ?? 0);
   if (!contains(screen, panel)) issues.push('panel outside viewport');
   if (Math.abs(bottomOffset - inset) > 1) issues.push('bottom anchor');
   if (fab) {
@@ -39,26 +45,24 @@ export function panelGeometryIssues(
   }
   if (sheet) {
     if (Math.abs(panel.x) > 1 || Math.abs(viewport.width - right) > 1) issues.push('sheet width');
-    if (panel.height > viewport.height * 0.7 + 1 || (viewport.height >= 640 && panel.height < viewport.height * 0.5)) {
-      issues.push('sheet height');
-    }
-    if (panel.y <= Math.max(0, stageTop)) issues.push('stage not visible');
+    const reserve = stage ? Math.ceil(stageTop + minStageHeight) : 0;
+    const expected = Math.max(14 * rem, Math.min(viewport.height * 0.7, viewport.height - inset - reserve));
+    if (Math.abs(panel.height - expected) > 1) issues.push('sheet height');
   } else {
-    if (Math.abs(viewport.width - right - 16) > 1) issues.push('desktop right anchor');
-    if (Math.abs(panel.width - 420) > 8) issues.push('drawer width');
+    if (Math.abs(viewport.width - right - rem) > 1) issues.push('drawer right anchor');
+    if (Math.abs(panel.y - (landscape ? 4.5 : 5.5) * rem) > 1) issues.push('drawer top anchor');
+    if (Math.abs(panel.width - Math.min(420, viewport.width / 2)) > 1) issues.push('drawer width');
   }
-  if (details) {
-    const bounds = details.stage;
-    if (!bounds || Math.min(bounds.x + bounds.width, sheet ? viewport.width : panel.x) <= Math.max(0, bounds.x) ||
-      Math.min(bounds.y + bounds.height, sheet ? panel.y : viewport.height) <= Math.max(0, bounds.y)) {
-      if (!issues.includes('stage not visible')) issues.push('stage not visible');
-    }
-    const close = details.close;
-    if (!close || !contains(panel, close) || !contains(screen, close)) issues.push('Close outside panel or viewport');
-    if (close && !details.closeIsOnTop) issues.push('Close is covered');
-    if (details.horizontalOverflow) issues.push('horizontal overflow');
-    if (!details.scrollable) issues.push('panel cannot scroll');
+  if (!stage || stage.width < 1 || stage.height < 1 ||
+      Math.min(stage.x + stage.width, sheet ? viewport.width : panel.x) - Math.max(0, stage.x) < Math.min(160, stage.width / 4) - 1 ||
+      Math.min(stage.y + stage.height, sheet ? panel.y : viewport.height) - stageTop < minStageHeight - 1) {
+    issues.push('stage not visible');
   }
+  const close = details.close;
+  if (!close || !contains(panel, close) || !contains(screen, close)) issues.push('Close outside panel or viewport');
+  if (close && !details.closeIsOnTop) issues.push('Close is covered');
+  if (details.horizontalOverflow) issues.push('horizontal overflow');
+  if (!details.scrollable) issues.push('panel cannot scroll');
   return issues;
 }
 
@@ -72,15 +76,18 @@ export async function readRoomPanelGeometryIssues(page: Page): Promise<string[]>
     const panel = document.querySelector<HTMLElement>('#room-panel');
     const panelBounds = bounds(panel);
     if (!panel || !panelBounds) return null;
+    const scrollTop = panel.scrollTop;
+    panel.scrollTop = 0;
     const close = panel.querySelector('#room-panel-close');
     const closeBounds = bounds(close);
     const closeIsOnTop = (rect: typeof closeBounds) => Boolean(rect && close?.contains(
       document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2),
     ));
     const atTop = closeIsOnTop(closeBounds);
-    const scrollTop = panel.scrollTop;
-    panel.scrollTop = panel.scrollHeight;
+    const scrollDistance = panel.scrollHeight - panel.clientHeight;
+    panel.scrollTop = scrollDistance;
     const afterScroll = closeIsOnTop(bounds(close));
+    const scrollable = scrollDistance > 1 && panel.scrollTop >= scrollDistance - 1;
     panel.scrollTop = scrollTop;
     const root = document.documentElement;
     return {
@@ -92,8 +99,11 @@ export async function readRoomPanelGeometryIssues(page: Page): Promise<string[]>
         close: closeBounds,
         closeIsOnTop: atTop && afterScroll,
         horizontalOverflow: panel.scrollWidth > panel.clientWidth + 1 || root.scrollWidth > root.clientWidth + 1,
-        scrollable: ['auto', 'scroll'].includes(getComputedStyle(panel).overflowY),
+        scrollable,
+        headerBottom: document.querySelector('.site-header')?.getBoundingClientRect().bottom,
+        rem: Number.parseFloat(getComputedStyle(root).fontSize),
         walk: Boolean(panel.closest('.room--walk')),
+        safeAreaBottom: Number.parseFloat(getComputedStyle(panel).getPropertyValue('--room-panel-bottom')) || 0,
       },
     };
   });

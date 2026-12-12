@@ -6,40 +6,73 @@ import { buildRoomContent } from '../../src/room/content';
 import { ROOM_OBJECTS } from '../../src/room/registry';
 
 const privateKeys = ['phone', 'telephone', 'dateOfBirth', 'location'] as const;
+type PrivateKey = typeof privateKeys[number];
+
+function normalize(value: string): string {
+  return value.normalize('NFC').trim().replace(/\s+/gu, ' ').toLowerCase();
+}
+
+function privatePieces(key: PrivateKey, value: string): string[] {
+  const separator = key === 'location' ? /[,;]+/u : /[\s./()\p{Pd}]+/u;
+  return value.split(separator).map(normalize).filter((part) => part.length > 3);
+}
+
+function panelStrings(value: unknown): string[] {
+  if (typeof value === 'string') return [normalize(value)];
+  if (!value || typeof value !== 'object') return [];
+  return Object.values(value).flatMap(panelStrings);
+}
 
 describe('buildRoomContent', () => {
-  it('fills facts and sections from each project, experience, certificate and skill group', () => {
+  it('builds facts, sections and prose for every project, experience, certificate and skill group', () => {
     const panels = buildRoomContent();
-    const matches = (id: string, facts: Array<{ label: string; value: string }>, sections: Array<{ heading: string; items: string[] }>) => {
+    const matches = (id: string, facts: Array<{ label: string; value: string }> | undefined,
+      sections: Array<{ heading: string; items: string[] }> | undefined, paragraph: string) => {
       // Chỉ ghi kết quả để lỗi ánh xạ không in nội dung ngoài danh sách cho phép.
       expect(JSON.stringify(panels[id].facts) === JSON.stringify(facts), id + ' facts').toBe(true);
       expect(JSON.stringify(panels[id].sections) === JSON.stringify(sections), id + ' sections').toBe(true);
+      expect(panels[id].paragraphs.length === 1 && panels[id].paragraphs[0] === paragraph, id + ' paragraph').toBe(true);
     };
-    for (const { slug, category, role, period, stack } of projects) {
+    for (const { slug, category, role, period, stack, summary } of projects) {
       matches(`project-${slug}`, [
         { label: 'Category', value: category }, { label: 'Role', value: role }, { label: 'Period', value: period },
-      ], [{ heading: 'Tech stack', items: stack }]);
+      ], [{ heading: 'Tech stack', items: stack }], summary);
     }
     for (const [index, { role, period, location, category, description }] of experiences.entries()) {
       const { id } = ROOM_OBJECTS.find(({ sourceRef }) => sourceRef === `experience:${index}`)!;
       matches(id, [
         { label: 'Role', value: role }, { label: 'Period', value: period },
         { label: 'Location', value: location }, { label: 'Category', value: category },
-      ], [{ heading: 'Description', items: [description] }]);
+      ], undefined, description);
     }
-    const { issuer, issued, skills } = certificates[0];
+    const { issuer, issued, skills, description } = certificates[0];
     matches('certificate', [{ label: 'Issuer', value: issuer }, { label: 'Issued', value: issued }], [
       { heading: 'Skills', items: skills },
-    ]);
+    ], description);
     for (const { id: groupId, description, items } of skillGroups) {
       const { id } = ROOM_OBJECTS.find(({ sourceRef }) => sourceRef === `skills:${groupId}`)!;
       const names = items.map(({ name }) => name);
-      matches(id, [{ label: 'Description', value: description }], [{ heading: 'Skills', items: names }]);
+      matches(id, undefined, [{ heading: 'Skills', items: names }], description);
       expect(JSON.stringify(panels[id].tags) === JSON.stringify(names), id + ' effect tags').toBe(true);
     }
     for (const id of ['duck', 'bookshelf', 'contact', 'cv', 'arcade', 'theme-lamp']) {
       expect(panels[id].facts, id).toBeUndefined();
       expect(panels[id].sections, id).toBeUndefined();
+    }
+  });
+
+  it('omits blank facts, headings and items before serializing the room data', () => {
+    const project = projects[0];
+    const original = { role: project.role, period: project.period, stack: project.stack };
+    try {
+      Object.assign(project, { role: '', period: '  ', stack: ['', ' ', 'Synthetic stack item'] });
+      const read = () => buildRoomContent()[`project-${project.slug}`];
+      expect(read().facts?.map(({ label }) => label)).toEqual(['Category']);
+      expect(read().sections).toEqual([{ heading: 'Tech stack', items: ['Synthetic stack item'] }]);
+      Object.assign(project, { stack: ['\t', ' '] });
+      expect(read().sections).toBeUndefined();
+    } finally {
+      Object.assign(project, original);
     }
   });
 
@@ -156,6 +189,32 @@ describe('buildRoomContent', () => {
     for (const key of privateKeys) {
       expect(Object.hasOwn(panels, key), key).toBe(false);
     }
+  });
+
+  it('has no private profile fragments in panel text beyond the existing public workplace locality', () => {
+    const panels = buildRoomContent();
+    for (const { id, sourceRef } of ROOM_OBJECTS) {
+      const panel = panels[id];
+      const texts = panelStrings(panel);
+      const [source, index] = sourceRef.split(':');
+      const workplace = source === 'experience' ? experiences[Number(index)].location : undefined;
+      // Chỉ loại hàng Location công khai khi xét mảnh địa danh cuối của địa chỉ.
+      const withoutWorkplace = panelStrings({
+        ...panel, facts: panel.facts?.filter(({ label, value }) => label !== 'Location' || value !== workplace),
+      });
+      for (const key of privateKeys) {
+        const parts = privatePieces(key, profile[key]);
+        for (const [index, piece] of parts.entries()) {
+          const checks = key === 'location' && index === parts.length - 1 ? withoutWorkplace : texts;
+          expect(checks.some((text) => text.includes(piece)), `${id} ${key} fragment ${index}`).toBe(false);
+        }
+      }
+    }
+  });
+
+  it('detects an address component without needing a complete private address', () => {
+    const pieces = privatePieces('location', '123 Sample Lane, Unit Seven, Test City');
+    expect(pieces.some((piece) => normalize('Meet at Unit Seven today.').includes(piece))).toBe(true);
   });
 
   it('keeps portfolio imports out of every other room TypeScript file', () => {

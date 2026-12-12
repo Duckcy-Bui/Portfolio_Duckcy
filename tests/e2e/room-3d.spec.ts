@@ -4,7 +4,7 @@ import { buildRoomContent } from '../../src/room/content';
 import { ROOM_OBJECTS } from '../../src/room/registry';
 import { PROXY_URL } from '../../src/scripts/chatbot';
 import { roomGlb } from './fixtures/room-glb';
-import { panelGeometryIssues } from './room-panel-geometry';
+import { readRoomPanelGeometryIssues } from './room-panel-geometry';
 
 test.use({
   launchOptions: {
@@ -234,23 +234,48 @@ test('downloads the CV PDF without leaving the room', async ({ page }) => {
   await expect(panel.getByRole('link', { name: 'Xem bản 2D · Download CV', exact: true })).toHaveAttribute('href', '/');
 });
 
-test('docks the panel clear of the chatbot FAB on desktop and at 390 px on mobile', async ({ page, isMobile }) => {
-  if (isMobile) await page.setViewportSize({ width: 390, height: 844 });
+test('drawer at 1440 px and sheet at 390 px stay inside the viewport and do not cover the Close button', async ({ page, isMobile }) => {
+  test.setTimeout(60_000);
+  const viewports = isMobile
+    ? [{ width: 390, height: 844 }, { width: 320, height: 568 }, { width: 844, height: 390 }]
+    : [{ width: 1440, height: 1000 }, { width: 899, height: 844 }, { width: 900, height: 844 }];
   await openTestRoom(page);
-  await pickObject(page, 'duck');
   const panel = page.locator('#room-panel');
+  const walk = page.getByRole('button', { name: 'Walk', exact: true });
+  const overview = page.getByRole('button', { name: 'Overview', exact: true });
+  const close = panel.getByRole('button', { name: 'Close', exact: true });
+  const opener = page.locator('#room-list button[data-room-id="exp-utc"]');
   const fab = page.locator('#chatbot-fab');
-  await expect(panel).toBeVisible();
-  await expect(fab).toBeVisible();
-  const viewport = page.viewportSize();
-  const [panelBounds, fabBounds, stageBounds] = await Promise.all([
-    panel.boundingBox(), fab.boundingBox(), page.locator('#room-stage').boundingBox(),
-  ]);
-  expect(viewport).not.toBeNull();
-  expect(panelBounds).not.toBeNull();
-  expect(fabBounds).not.toBeNull();
-  expect(stageBounds).not.toBeNull();
-  expect(panelGeometryIssues(viewport!, panelBounds!, fabBounds!, stageBounds!.y)).toEqual([]);
+  for (const viewport of viewports) {
+    await page.setViewportSize(viewport);
+    for (const mode of ['Overview', 'Walk']) {
+      await test.step(`${mode} ${viewport.width}×${viewport.height}`, async () => {
+        await page.evaluate(() => window.scrollTo({ top: 0, behavior: 'instant' }));
+        if (mode === 'Walk') {
+          await walk.click();
+          await expect(overview).toBeVisible();
+          await expect(fab).toBeHidden();
+        } else {
+          await expect(fab).toBeVisible();
+        }
+        await opener.evaluate((button) => (button as HTMLButtonElement).click());
+        await expect(panel).toBeVisible();
+        // Nội dung dài bảo đảm cuộn thật ngay cả khi ngăn kéo desktop rất cao.
+        await panel.locator('#room-panel-body').evaluate((body) => {
+          const paragraph = document.createElement('p');
+          paragraph.textContent = 'GeometryFixture'.repeat(350);
+          body.append(paragraph);
+        });
+        expect(await readRoomPanelGeometryIssues(page)).toEqual([]);
+        await close.click();
+        await expect(panel).toBeHidden();
+        if (mode === 'Walk') {
+          await overview.click();
+          await expect(walk).toBeVisible();
+        }
+      });
+    }
+  }
 });
 
 test('supports Tab and Enter and keeps the room still while typing in chat', async ({ page }) => {

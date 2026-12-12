@@ -38,8 +38,7 @@ function buildPanel({ label, sourceRef }: RoomObjectDef): Omit<PanelContent, 'id
       const names = group.items.map(({ name }) => name);
       return {
         title: group.name,
-        paragraphs: [],
-        facts: [{ label: 'Description', value: group.description }],
+        paragraphs: [group.description],
         sections: [{ heading: 'Skills', items: names }],
         tags: names,
         links: [],
@@ -68,14 +67,13 @@ function buildPanel({ label, sourceRef }: RoomObjectDef): Omit<PanelContent, 'id
       if (!experience) break;
       return {
         title: experience.organization,
-        paragraphs: [],
+        paragraphs: [experience.description],
         facts: [
           { label: 'Role', value: experience.role },
           { label: 'Period', value: experience.period },
           { label: 'Location', value: experience.location },
           { label: 'Category', value: experience.category },
         ],
-        sections: [{ heading: 'Description', items: [experience.description] }],
         tags: [experience.category],
         links: [],
         twoDHref: '/experience/',
@@ -112,8 +110,17 @@ function buildPanel({ label, sourceRef }: RoomObjectDef): Omit<PanelContent, 'id
 
 // Chỉ gọi khi dựng trang để trình duyệt nhận nội dung khung đã được chọn lọc.
 export function buildRoomContent(): Record<string, PanelContent> {
-  return Object.fromEntries(ROOM_OBJECTS.map((object) => [
-    object.id,
-    { id: object.id, ...buildPanel(object), twoDLabel: 'Xem bản 2D' },
-  ]));
+  return Object.fromEntries(ROOM_OBJECTS.map((object) => {
+    const { facts, sections, tags, ...panel } = buildPanel(object);
+    const rows = facts?.filter(({ label, value }) => label.trim() && value.trim());
+    const lists = sections
+      ?.map(({ heading, items }) => ({ heading, items: items.filter((item) => item.trim()) }))
+      .filter(({ heading, items }) => heading.trim() && items.length);
+    return [object.id, {
+      id: object.id, ...panel, twoDLabel: 'Xem bản 2D',
+      ...(rows?.length && { facts: rows }),
+      ...(lists?.length && { sections: lists }),
+      ...(tags && { tags: tags.filter((tag) => tag.trim()) }),
+    }];
+  }));
 }

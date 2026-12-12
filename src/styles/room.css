@@ -110,6 +110,7 @@ html:has(body.room-walk-open), body.room-walk-open {
 }
 
 body.room-walk-open .site-header,
+body.room-walk-open .back-to-top,
 body.room-walk-open #chatbot-fab,
 body.room-walk-open #chatbot-fab-tooltip { display: none; }
 
@@ -243,17 +244,16 @@ body.room-walk-open #chatbot-fab-tooltip { display: none; }
 
 #room-panel {
   --room-panel-bottom: 6rem;
-  /* Chừa phần đầu sân khấu trên điện thoại và máy tính bảng. */
-  --room-panel-stage-space: min(clamp(13rem, calc(9rem + 11vw), 16rem), 38svh);
+  --room-panel-top: 5.5rem;
   position: fixed;
   z-index: 30;
   inset: auto 0 var(--room-panel-bottom);
   box-sizing: border-box;
   width: 100%;
-  height: min(70svh, calc(100svh - var(--room-panel-bottom) - var(--room-panel-stage-space)));
+  height: max(14rem, min(70svh, calc(100svh - var(--room-panel-bottom) - var(--room-stage-visible, 0px))));
   overflow-y: auto;
   overscroll-behavior-y: contain;
-  scroll-padding-block-start: 5rem;
+  scroll-padding-block-start: 8rem;
   overflow-wrap: anywhere;
   color: var(--text);
   background: var(--bg);
@@ -263,8 +263,7 @@ body.room-walk-open #chatbot-fab-tooltip { display: none; }
 }
 
 .room--walk #room-panel {
-  --room-panel-bottom: 0px;
-  --room-panel-stage-space: 0px;
+  --room-panel-bottom: env(safe-area-inset-bottom, 0px);
 }
 
 .room-panel-heading {
@@ -311,13 +310,17 @@ body.room-walk-open #chatbot-fab-tooltip { display: none; }
 #room-panel-actions button[aria-pressed='true'] { border-color: var(--accent); }
 #room-panel-actions button:disabled { cursor: default; }
 
-@media (min-width: 900px) {
+@media (min-width: 900px), (max-height: 500px) and (orientation: landscape) {
   #room-panel {
-    inset: 5.5rem 1rem var(--room-panel-bottom) auto;
-    width: 420px;
+    inset: var(--room-panel-top) 1rem var(--room-panel-bottom) auto;
+    width: min(420px, 50vw);
     height: auto;
     border-radius: 1rem;
   }
+}
+
+@media (max-height: 500px) and (orientation: landscape) {
+  #room-panel { --room-panel-top: 4.5rem; }
 }
 
 .room-panel-tags {

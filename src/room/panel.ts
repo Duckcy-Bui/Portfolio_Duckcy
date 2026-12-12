@@ -26,39 +26,39 @@ function renderBody(body: HTMLElement, panel: PanelContent): void {
   body.replaceChildren();
   const paragraphs = panel.subtitle ? [panel.subtitle, ...panel.paragraphs] : panel.paragraphs;
   for (const text of paragraphs) {
+    if (!text.trim()) continue;
     const paragraph = doc.createElement('p');
     paragraph.textContent = text;
     body.append(paragraph);
   }
-  if (panel.facts?.length) {
-    const facts = doc.createElement('dl');
-    facts.className = 'room-panel-facts';
-    for (const { label, value } of panel.facts) {
-      const term = doc.createElement('dt');
-      term.textContent = label;
-      const definition = doc.createElement('dd');
-      definition.textContent = value;
-      facts.append(term, definition);
-    }
-    body.append(facts);
+  const facts = doc.createElement('dl');
+  facts.className = 'room-panel-facts';
+  for (const { label, value } of panel.facts ?? []) {
+    if (!(label.trim() && value.trim())) continue;
+    const term = doc.createElement('dt');
+    term.textContent = label;
+    const definition = doc.createElement('dd');
+    definition.textContent = value;
+    facts.append(term, definition);
   }
+  if (facts.childElementCount) body.append(facts);
+  let hasSections = false;
   for (const { heading, items } of panel.sections ?? []) {
+    const entries = items.filter((item) => item.trim());
+    if (!heading.trim() || !entries.length) continue;
     const section = doc.createElement('section');
     section.className = 'room-panel-section';
     const title = doc.createElement('h3');
     title.textContent = heading;
-    section.append(title, renderList(doc, items));
+    section.append(title, renderList(doc, entries));
     body.append(section);
+    hasSections = true;
   }
 
   // Giữ tags cho hiệu ứng nhưng không đọc lại nội dung đã có trong bảng.
-  if (!panel.tags?.length) return;
-  const shown = new Set([
-    ...(panel.facts ?? []).map(({ value }) => value),
-    ...(panel.sections ?? []).flatMap(({ items }) => items),
-  ]);
-  const remaining = panel.tags.filter((tag) => !shown.has(tag));
-  if (!remaining.length) return;
+  if (facts.childElementCount || hasSections) return;
+  const remaining = panel.tags?.filter((tag) => tag.trim());
+  if (!remaining?.length) return;
   const tags = renderList(doc, remaining);
   tags.className = 'room-panel-tags';
   tags.setAttribute('role', 'list');
@@ -111,6 +111,9 @@ function ownsEscape(target: EventTarget | null): boolean {
 
 export function createPanel(root: HTMLElement, content: Record<string, PanelContent>, hooks: { onClose(reason: PanelCloseReason): void }): PanelController {
   const doc = root.ownerDocument;
+  const win = doc.defaultView;
+  const stage = root.querySelector<HTMLElement>('#room-stage');
+  const header = doc.querySelector<HTMLElement>('.site-header');
   const panel = root.querySelector<HTMLElement>('#room-panel');
   const title = panel?.querySelector<HTMLElement>('#room-panel-title');
   const body = panel?.querySelector<HTMLElement>('#room-panel-body');
@@ -154,7 +157,32 @@ export function createPanel(root: HTMLElement, content: Record<string, PanelCont
     actions?.append(button);
     return button;
   };
+  const measureStage = (reveal = false) => {
+    if (!stage || stage.hidden || !win) return;
+    let bounds = stage.getBoundingClientRect();
+    if (!bounds.height) return;
+    const headerBottom = Math.max(0, header?.getBoundingClientRect().bottom ?? 0);
+    const share = Math.min(120, bounds.height / 4);
+    if (reveal && !root.classList.contains('room--walk')) {
+      const drawer = win.innerWidth >= 900 || (win.innerHeight <= 500 && win.innerWidth > win.innerHeight);
+      // Chừa chỗ cho chiều cao 14rem của tờ trượt và khoảng cách 6rem tới nút chat.
+      const rem = Number.parseFloat(win.getComputedStyle(doc.documentElement).fontSize) || 16;
+      const limit = win.innerHeight - (drawer ? 0 : 20 * rem);
+      const desiredTop = Math.max(headerBottom, limit - share);
+      const delta = bounds.bottom < headerBottom + share
+        ? bounds.top - headerBottom
+        : Math.max(0, bounds.top - desiredTop);
+      if (delta) {
+        win.scrollBy({ top: delta, behavior: 'instant' });
+        bounds = stage.getBoundingClientRect();
+      }
+    }
+    panel.style.setProperty('--room-stage-visible', Math.ceil(Math.max(headerBottom, bounds.top) + share) + 'px');
+  };
+  const onResize = () => measureStage();
   const hide = () => {
+    win?.removeEventListener('resize', onResize);
+    panel.style.removeProperty('--room-stage-visible');
     doc.removeEventListener('keydown', rememberGameEscape, true);
     doc.removeEventListener('keydown', onKeyDown);
     panel.hidden = true;
@@ -224,6 +252,8 @@ export function createPanel(root: HTMLElement, content: Record<string, PanelCont
       doc.addEventListener('portfolio:themechange', onThemeChange);
       syncTheme();
     }
+    measureStage(true);
+    if (panel.hidden) win?.addEventListener('resize', onResize);
     panel.hidden = false;
     panel.scrollTop = 0;
     title.focus();

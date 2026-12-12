@@ -104,7 +104,7 @@ describe('room panel', () => {
     });
   });
 
-  it('renders facts as a definition list, details as named sections and repeated tags only once', () => {
+  it('renders facts as a definition list and sections as lists', () => {
     const { panel } = panelFixture();
     const id = 'project-sblt-cup';
     const data = content[id];
@@ -122,11 +122,66 @@ describe('room panel', () => {
     expect(element('room-panel-links').querySelector('a')?.textContent).toBe('GitHub');
 
     panel.open('exp-utc');
-    expect(body.querySelector('section h3')?.textContent).toBe('Description');
+    expect(body.querySelector('p')?.textContent).toBe(content['exp-utc'].paragraphs[0]);
+    expect(body.querySelector('section')).toBeNull();
     expect(body.querySelector('.room-panel-tags')).toBeNull();
     panel.open('duck');
     expect(body.querySelector('dl, section')).toBeNull();
     expect(body.querySelector('.room-panel-tags')).not.toBeNull();
+  });
+
+  it('skips blank facts, headings and section items and shows tags only without details', () => {
+    const panel = createPanel(element('room-root'), {
+      cv: {
+        ...content.cv,
+        facts: [{ label: 'Role', value: ' ' }, { label: 'Period', value: '' }, { label: 'Issuer', value: 'Public' }],
+        sections: [
+          { heading: 'Empty', items: [] }, { heading: 'Blank', items: [' ', ''] },
+          { heading: '\t', items: ['Without a heading'] }, { heading: 'Skills', items: ['', 'Published'] },
+        ],
+        tags: ['Unused tag'],
+      },
+      duck: { ...content.duck, facts: [{ label: 'Role', value: '' }], sections: [{ heading: 'Empty', items: [] }] },
+    }, { onClose: vi.fn() });
+    cleanups.push(panel.dispose);
+    panel.open('cv');
+    const body = element('room-panel-body');
+    expect([...body.querySelectorAll('dt, dd, h3, li')].map((node) => node.textContent)).toEqual(['Issuer', 'Public', 'Skills', 'Published']);
+    expect(body.querySelector('.room-panel-tags')).toBeNull();
+    panel.open('duck');
+    expect(body.querySelector('dl, section')).toBeNull();
+    expect(body.querySelector('.room-panel-tags')).not.toBeNull();
+  });
+
+  it('measures room stage space on presentation and updates it while the panel is open', () => {
+    const root = element('room-root');
+    root.insertAdjacentHTML('afterbegin', '<div id="room-stage"></div>');
+    const stage = element('room-stage');
+    const bounds = vi.spyOn(stage, 'getBoundingClientRect').mockReturnValue(new DOMRect(16, 180, 358, 520));
+    const { panel } = panelFixture();
+    const style = element('room-panel').style;
+    panel.open('duck');
+    expect(style.getPropertyValue('--room-stage-visible')).toBe('300px');
+    bounds.mockReturnValue(new DOMRect(16, 100, 288, 300));
+    window.dispatchEvent(new Event('resize'));
+    expect(style.getPropertyValue('--room-stage-visible')).toBe('175px');
+    panel.close();
+    window.dispatchEvent(new Event('resize'));
+    expect(bounds).toHaveBeenCalledTimes(2);
+  });
+
+  it('reveals stage space before opening a short portrait sheet at its minimum height', () => {
+    vi.stubGlobal('innerWidth', 320);
+    vi.stubGlobal('innerHeight', 568);
+    element('room-root').insertAdjacentHTML('afterbegin', '<div id="room-stage"></div>');
+    const bounds = vi.spyOn(element('room-stage'), 'getBoundingClientRect').mockReturnValue(new DOMRect(16, 220, 288, 352));
+    const scroll = vi.spyOn(window, 'scrollBy').mockImplementation((options?: number | ScrollToOptions) => {
+      if (typeof options === 'object') bounds.mockReturnValue(new DOMRect(16, 220 - (options.top ?? 0), 288, 352));
+    });
+    const { panel } = panelFixture();
+    panel.open('duck');
+    expect(scroll).toHaveBeenCalledExactlyOnceWith({ top: 60, behavior: 'instant' });
+    expect(element('room-panel').style.getPropertyValue('--room-stage-visible')).toBe('248px');
   });
 
   it('treats fact values and list items as text and resets panel scroll on each open', () => {
