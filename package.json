@@ -21,20 +21,22 @@
     "qa": "node scripts/qa-report.mjs"
   },
   "devDependencies": {
+    "@astrojs/check": "0.9.10",
+    "@axe-core/playwright": "4.11.1",
+    "@playwright/test": "1.63.0",
+    "@types/three": "0.187.0",
     "fast-check": "4.2.0",
     "jsdom": "26.1.0",
-    "vitest": "4.1.12",
-    "@astrojs/check": "0.9.10",
+    "lighthouse": "13.5.0",
     "typescript": "5.9.3",
-    "@playwright/test": "1.63.0",
-    "@axe-core/playwright": "4.11.1",
-    "lighthouse": "13.5.0"
+    "vitest": "4.1.12"
   },
   "engines": {
     "node": ">=24 <25"
   },
   "dependencies": {
+    "@astrojs/sitemap": "3.7.4",
     "astro": "7.4.13",
-    "@astrojs/sitemap": "3.7.4"
+    "three": "0.187.0"
   }
 }
