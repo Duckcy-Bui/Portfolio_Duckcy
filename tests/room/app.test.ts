@@ -6,9 +6,11 @@ import { buildRoomContent } from '../../src/room/content';
 import * as duckAnimation from '../../src/room/duck';
 import * as roomLoader from '../../src/room/loader';
 import type { ParseModel } from '../../src/room/loader';
+import { HOUSE } from '../../src/room/house';
 import { MODEL_URLS } from '../../src/room/models';
 import { idFromObject } from '../../src/room/picking';
 import { getObject, ROOM_OBJECTS } from '../../src/room/registry';
+import * as roomScene from '../../src/room/scene';
 import { roomGlb } from '../e2e/fixtures/room-glb';
 import { animatedDuckGlb } from './duck-glb';
 
@@ -73,6 +75,30 @@ describe('mountRoom', () => {
     const rect = new DOMRect(0, 0, width, height);
     vi.spyOn(canvas, 'getBoundingClientRect').mockReturnValue(rect);
     return rect;
+  }
+
+  function aimCamera(camera: PerspectiveCamera, position: Vector3, target: Vector3) {
+    camera.position.copy(position);
+    camera.lookAt(target);
+    camera.updateMatrixWorld(true);
+  }
+
+  function aimAtObject(scene: Scene, camera: PerspectiveCamera, id: string) {
+    const target = new Box3().setFromObject(scene.getObjectByName(id)!).getCenter(new Vector3());
+    aimCamera(camera, target.clone().add(new Vector3(0, 4, 0.25)), target);
+  }
+
+  function aimAtHouse(camera: PerspectiveCamera, oblique = false) {
+    const y = Math.hypot(HOUSE.bounds.maxX - HOUSE.bounds.minX, HOUSE.bounds.maxZ - HOUSE.bounds.minZ);
+    aimCamera(camera, new Vector3(oblique ? -4 : 0, y, oblique ? 4 : 0.1), new Vector3());
+  }
+
+  function recordFlights() {
+    const createRig = roomCamera.createCameraRig;
+    const flyTo = vi.fn<roomCamera.CameraRig['flyTo']>().mockResolvedValue(undefined);
+    // Task 3 chịu trách nhiệm quỹ đạo; fixture này chỉ ghi yêu cầu bay của app.
+    vi.spyOn(roomCamera, 'createCameraRig').mockImplementation((...args) => ({ ...createRig(...args), flyTo }));
+    return flyTo;
   }
 
   function addDuckButton() {
@@ -469,11 +495,11 @@ describe('mountRoom', () => {
     cleanups.push((await mountRoom(root, buildRoomContent())).dispose);
     const hook = window.__room!;
     const [scene, camera] = renderer.render.mock.lastCall!;
-    const point = hook.screenPoint('duck')!;
-    expect(point).not.toBeNull();
-    const ray = new Raycaster();
-    ray.setFromCamera(new Vector2(point.x / rect.width * 2 - 1, 1 - point.y / rect.height * 2), camera);
     const lid = scene.getObjectByName('room-intro-lid')!;
+    const centre = new Box3().setFromObject(lid).getCenter(new Vector3()).project(camera);
+    const point = { x: (centre.x + 1) * rect.width / 2, y: (1 - centre.y) * rect.height / 2 };
+    const ray = new Raycaster();
+    ray.setFromCamera(new Vector2(centre.x, centre.y), camera);
     expect(ray.intersectObjects(scene.children, true)[0]?.object.parent).toBe(lid);
     const pointer = (type: string, position: { x: number; y: number }) => {
       const event = new MouseEvent(type, { clientX: position.x, clientY: position.y, button: 0, bubbles: true });
@@ -493,25 +519,25 @@ describe('mountRoom', () => {
     expect.soft(panel.hidden).toBe(true);
 
     scene.updateMatrixWorld(true);
-    tap(hook.screenPoint('duck')!);
+    aimAtObject(scene, camera, 'duck');
+    const duckPoint = hook.screenPoint('duck')!;
+    expect(duckPoint).not.toBeNull();
+    tap(duckPoint);
     expect(panel.hidden).toBe(false);
     expect(panel.querySelector('h2')!.textContent).toBe('Duckcy');
   });
 
   it('still activates the DOM list and starts the selected camera flight during the intro', async () => {
-    const { advance } = fakeFrames();
+    fakeFrames();
+    const flyTo = recordFlights();
     enableIntro();
     const { panel, button } = addIntroPickerUi();
     cleanups.push((await mountRoom(root, buildRoomContent())).dispose);
-    const hook = window.__room!;
-    const before = hook.cameraPose();
     button.click();
     expect(root.querySelector('#room-intro-skip')).toBeNull();
     expect(panel.hidden).toBe(false);
     expect(panel.querySelector('h2')!.textContent).toBe('Duckcy');
-    advance(700);
-    expect(hook.cameraPose().position).not.toEqual(before.position);
-    expect(hook.cameraPose().target).toEqual([0, expect.closeTo(0.5), 0]);
+    expect(flyTo).toHaveBeenCalledExactlyOnceWith('duck');
   });
 
   it.each([
@@ -536,11 +562,12 @@ describe('mountRoom', () => {
     expect(root.querySelector('#room-intro-skip')).not.toBeNull();
   });
 
-  it('idles on software and wakes only for hover changes, a snapped pick, theme, resize and resume', async () => {
+  it('idles on software and wakes only for hover changes, a reduced-motion pick, theme, resize and resume', async () => {
     const { advance, request } = fakeFrames();
     vi.spyOn(window.navigator, 'hardwareConcurrency', 'get').mockReturnValue(8);
     history.replaceState(null, '', '/room/?room-test');
     document.documentElement.dataset.motionPreference = 'paused';
+    const flyTo = recordFlights();
     sizeCanvas(1200, 720);
     canvas.setPointerCapture = () => {};
     canvas.releasePointerCapture = () => {};
@@ -579,11 +606,9 @@ describe('mountRoom', () => {
     const duck = renderer.render.mock.lastCall![0].getObjectByName('duck')!;
     const initialTransform = duck.matrix.clone();
     expectWake(() => {
-      const overview = hook.cameraPose();
       pointer('pointerdown');
       pointer('pointerup');
-      expect(hook.cameraPose()).not.toEqual(overview);
-      expect(hook.cameraPose().target).toEqual([0, 0.5, 0]);
+      expect(flyTo).toHaveBeenCalledExactlyOnceWith('duck');
     }, 1_240);
     duck.updateMatrix();
     expect(duck.matrix.equals(initialTransform)).toBe(true);
@@ -989,6 +1014,7 @@ describe('mountRoom', () => {
   });
 
   it('refreshes a skinned Duckcy once per pose for both hooks and the canvas picker', async () => {
+    const flyTo = recordFlights();
     glbFixture.real = true;
     vi.stubGlobal('fetch', vi.fn(async () => new Response(animatedDuckGlb(true))));
     vi.spyOn(window.performance, 'now').mockReturnValue(0);
@@ -1018,6 +1044,7 @@ describe('mountRoom', () => {
     expect(skin).toBeInstanceOf(SkinnedMesh);
     expect(otherSkin).toBeInstanceOf(SkinnedMesh);
     frame(10);
+    aimAtObject(scene, camera, 'duck');
     expect(hook.screenPoint('duck')).not.toBeNull();
     expect(skin.boundingSphere).not.toBeNull();
     expect(skin.boundingBox).not.toBeNull();
@@ -1027,9 +1054,10 @@ describe('mountRoom', () => {
     const otherBox = vi.spyOn(otherSkin, 'computeBoundingBox');
 
     clickDuck.click();
+    expect(flyTo).toHaveBeenCalledExactlyOnceWith('duck');
     frame(740);
     const triangle = [0, 1, 2].map((vertex) => skin.localToWorld(skin.getVertexPosition(vertex, new Vector3())));
-    expect(new Box3().setFromPoints(triangle).min.x).toBeGreaterThan(0.6);
+    expect(new Box3().setFromPoints(triangle).min.x).toBeGreaterThan(getObject('duck')!.position[0] + 0.6);
     const visible = triangle.reduce((sum, point) => sum.add(point), new Vector3()).multiplyScalar(1 / 3);
     camera.position.copy(visible).add(new Vector3(0, 0, 0.45));
     camera.lookAt(visible);
@@ -1172,13 +1200,11 @@ describe('mountRoom', () => {
     history.replaceState(null, '', '/room/?room-test');
     document.documentElement.dataset.motionPreference = 'paused';
     const rect = sizeCanvas(width, height);
-    const createRig = vi.spyOn(roomCamera, 'createCameraRig');
     cleanups.push((await mountRoom(root, {})).dispose);
-    const { flyTo } = createRig.mock.results[0].value as roomCamera.CameraRig;
     const [scene, camera] = renderer.render.mock.lastCall!;
     const hook = window.__room!;
     scene.updateMatrixWorld(true);
-    camera.updateMatrixWorld(true);
+    aimAtHouse(camera);
     const roots = scene.children;
     const ray = new Raycaster();
     const firstHit = (x: number, y: number) => {
@@ -1202,9 +1228,7 @@ describe('mountRoom', () => {
     expect(hook.screenPoint('duck')).toEqual({ x: (duckCentre.x + 1) * width / 2, y: (1 - duckCentre.y) * height / 2 });
     expect(failuresForView(), 'overview').toEqual([]);
 
-    camera.position.set(-2.8 * Math.sin(Math.PI / 3), 6.8, 1.4);
-    camera.lookAt(0, 0.25, 0);
-    camera.updateMatrixWorld(true);
+    aimAtHouse(camera, true);
     expect(failuresForView(), 'oblique view with overlapping props').toEqual([]);
 
     camera.rotateY(Math.PI);
@@ -1212,8 +1236,7 @@ describe('mountRoom', () => {
     expect(hook.screenPoint('duck')).toBeNull();
 
     for (const { id } of ROOM_OBJECTS) {
-      await flyTo(null);
-      await flyTo(id);
+      aimAtObject(scene, camera, id);
       const stopPoint = hook.screenPoint(id);
       expect(stopPoint, id).not.toBeNull();
       expect(firstHit(stopPoint!.x, stopPoint!.y), id).toBe(id);
@@ -1223,6 +1246,7 @@ describe('mountRoom', () => {
   it('keeps all 17 IDs pickable after swapping a nested, off-centre GLB into the room', async () => {
     history.replaceState(null, '', '/room/?room-test');
     document.documentElement.dataset.motionPreference = 'paused';
+    const flyTo = recordFlights();
     sizeCanvas(1200, 720);
     canvas.setPointerCapture = () => {};
     canvas.releasePointerCapture = () => {};
@@ -1234,8 +1258,9 @@ describe('mountRoom', () => {
         <div id="room-panel-links"></div><div id="room-game-slot" hidden></div>
       </aside>`);
     cleanups.push((await mountRoom(root, buildRoomContent())).dispose);
-    const [scene] = renderer.render.mock.lastCall!;
+    const [scene, camera] = renderer.render.mock.lastCall!;
     scene.updateMatrixWorld(true);
+    aimAtHouse(camera);
     const sceneRoots = [...scene.children];
     const hook = window.__room!;
     const placeholder = scene.getObjectByName('duck')!;
@@ -1319,7 +1344,7 @@ describe('mountRoom', () => {
     pointer('pointerdown', point);
     pointer('pointerup', point);
     expect(root.querySelector('#room-panel-title')?.textContent).toBe('Duckcy');
-    expect(hook.cameraPose().target).toEqual([0, def.size[1] / 2, 0]);
+    expect(flyTo).toHaveBeenCalledExactlyOnceWith('duck');
     const finalDisposals = [big.geometry, small.geometry, big.material].map((part) => vi.spyOn(part, 'dispose'));
     cleanups.pop()!();
     for (const dispose of [...finalDisposals, modelTextureDispose]) expect(dispose).toHaveBeenCalledTimes(1);
@@ -1568,9 +1593,10 @@ describe('mountRoom', () => {
         <button id="room-panel-close" type="button">Close</button><div id="room-panel-body"></div>
         <div id="room-panel-links"></div><div id="room-game-slot" hidden></div>
       </aside>`);
-    const createRig = vi.spyOn(roomCamera, 'createCameraRig');
+    recordFlights();
+    const createScene = vi.spyOn(roomScene, 'createScene');
     cleanups.push((await mountRoom(root, buildRoomContent())).dispose);
-    const { controls, flyTo } = createRig.mock.results[0].value as roomCamera.CameraRig;
+    const parts = createScene.mock.results[0].value!;
     const [scene, camera] = renderer.render.mock.lastCall!;
     const hook = window.__room!;
     scene.updateMatrixWorld(true);
@@ -1579,21 +1605,16 @@ describe('mountRoom', () => {
       Object.defineProperty(event, 'pointerId', { value: 1 });
       canvas.dispatchEvent(event);
     };
+    aimAtObject(scene, camera, 'exp-utc');
     const overviewPoint = hook.screenPoint('exp-utc')!;
+    expect(overviewPoint).not.toBeNull();
     sendPointer('pointermove', overviewPoint);
     const label = root.querySelector<HTMLElement>('#room-hover-label')!;
     expect(label.hidden).toBe(false);
 
-    const viewFromTheSide = () => {
-      controls.rotateLeft(-Math.PI / 2);
-      controls.rotateUp(-Math.PI / 2);
-      camera.updateMatrixWorld(true);
-      expect(controls.getAzimuthalAngle()).toBeCloseTo(Math.PI / 2);
-      expect(controls.getPolarAngle()).toBeCloseTo(controls.maxPolarAngle);
-    };
-    viewFromTheSide();
-
-    const centre = new Box3().setFromObject(scene.getObjectByName('exp-utc')!).getCenter(new Vector3()).project(camera);
+    const target = new Box3().setFromObject(scene.getObjectByName('exp-utc')!).getCenter(new Vector3());
+    aimCamera(camera, new Vector3(HOUSE.bounds.minX - 0.5, target.y, target.z), target);
+    const centre = target.clone().project(camera);
     const blocked = { x: Math.round((centre.x + 1) * rect.width / 2), y: Math.round((1 - centre.y) * rect.height / 2) };
     const ray = new Raycaster();
     const trace = (x: number, y: number) => {
@@ -1601,14 +1622,17 @@ describe('mountRoom', () => {
       return ray.intersectObjects(scene.children, true)[0];
     };
     const wallHit = trace(blocked.x, blocked.y);
-    expect(wallHit.point.x).toBeCloseTo(3.12);
+    expect(wallHit.point.x).toBeCloseTo(HOUSE.bounds.minX);
+    expect(wallHit.object.name).toBe('experience-west');
     expect(idFromObject(wallHit.object)).toBeNull();
     const wallDepth = -wallHit.point.clone().applyMatrix4(camera.matrixWorldInverse).z;
     expect(wallDepth).toBeGreaterThan(camera.near);
     expect(wallDepth).toBeLessThan(camera.far);
     expect.soft(hook.firstHitAt(blocked.x, blocked.y)).toBeNull();
-    const point = hook.screenPoint('exp-utc');
-    if (point) expect.soft(idFromObject(trace(point.x, point.y).object)).toBe('exp-utc');
+    expect(hook.screenPoint('exp-utc')).toBeNull();
+    roomScene.setWallCutaway(parts, new Set(['experience-west']));
+    expect(hook.firstHitAt(blocked.x, blocked.y)).toBe('exp-utc');
+    roomScene.setWallCutaway(parts, new Set());
     sendPointer('pointermove', blocked);
     expect.soft(label.hidden).toBe(true);
 
@@ -1621,17 +1645,15 @@ describe('mountRoom', () => {
 
     root.querySelector<HTMLButtonElement>('[data-room-id="duck"]')!.click();
     expect(panel.hidden).toBe(false);
-    await flyTo(null);
-    viewFromTheSide();
     clickWall();
     expect(panel.hidden).toBe(true);
   });
 
   it.each([
-    { pose: 'reviewer pose', position: [3.14, 0.9, 0], target: [2.19, 0.8, 0], offAxis: false },
-    { pose: 'higher and forward', position: [3.14, 1.05, 0.22], target: [2.19, 0.8, 0], offAxis: false },
-    { pose: 'lower and back', position: [3.17, 0.84, -0.27], target: [2.22, 0.65, -0.32], offAxis: false },
-    { pose: 'near-plane edge off axis', position: [3.194, 0.9, -0.45], target: [2.23, 0.8, -0.48], offAxis: true },
+    { pose: 'reviewer pose', position: [-7.62, 0.9, 0], target: [-6.9, 0.65, 0], offAxis: false },
+    { pose: 'higher and forward', position: [-7.62, 1.05, 0.22], target: [-6.9, 0.65, 0.1], offAxis: false },
+    { pose: 'lower and back', position: [-7.63, 0.84, -0.27], target: [-6.9, 0.65, -0.13], offAxis: false },
+    { pose: 'near-plane edge off axis', position: [-7.65, 0.8, -0.35], target: [-6.9, 0.8, -0.35], offAxis: true },
   ])('picks UTC through a near-clipped wall at the $pose', async ({ position, target, offAxis }) => {
     history.replaceState(null, '', '/room/?room-test');
     document.documentElement.dataset.motionPreference = 'paused';
@@ -1643,15 +1665,11 @@ describe('mountRoom', () => {
         <button id="room-panel-close" type="button">Close</button><div id="room-panel-body"></div>
         <div id="room-panel-links"></div><div id="room-game-slot" hidden></div>
       </aside>`);
-    const createRig = vi.spyOn(roomCamera, 'createCameraRig');
+    const flyTo = recordFlights();
     const content = buildRoomContent();
     cleanups.push((await mountRoom(root, content)).dispose);
-    const { controls } = createRig.mock.results[0].value as roomCamera.CameraRig;
     const [scene, camera] = renderer.render.mock.lastCall!;
-    camera.position.fromArray(position);
-    controls.target.fromArray(target);
-    controls.update();
-    camera.updateMatrixWorld(true);
+    aimCamera(camera, new Vector3().fromArray(position), new Vector3().fromArray(target));
     scene.updateMatrixWorld(true);
     const hook = window.__room!;
     hook.cameraPose().position.forEach((value, index) => expect(value).toBeCloseTo(position[index], 6));
@@ -1662,7 +1680,8 @@ describe('mountRoom', () => {
     const ray = new Raycaster();
     ray.setFromCamera(new Vector2(x / rect.width * 2 - 1, 1 - y / rect.height * 2), camera);
     const [wallHit, propHit] = ray.intersectObjects(scene.children, true);
-    expect(wallHit.point.x).toBeCloseTo(3.12);
+    expect(wallHit.point.x).toBeCloseTo(HOUSE.bounds.minX);
+    expect(wallHit.object.name).toBe('experience-west');
     expect(idFromObject(wallHit.object)).toBeNull();
     expect(-wallHit.point.clone().applyMatrix4(camera.matrixWorldInverse).z).toBeLessThan(camera.near);
     if (offAxis) expect(wallHit.distance).toBeGreaterThan(camera.near);
@@ -1679,6 +1698,7 @@ describe('mountRoom', () => {
       Object.defineProperty(event, 'pointerId', { value: 1 });
       canvas.dispatchEvent(event);
     }
+    expect(flyTo).toHaveBeenCalledExactlyOnceWith('exp-utc');
     expect.soft(root.querySelector<HTMLElement>('#room-panel')!.hidden).toBe(false);
     expect(root.querySelector('#room-panel-title')?.textContent).toBe(content['exp-utc'].title);
   });

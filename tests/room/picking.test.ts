@@ -1,6 +1,6 @@
 import { Box3, BoxGeometry, Group, Mesh, MeshStandardMaterial, Object3D, PerspectiveCamera, Vector3 } from 'three';
 import { describe, expect, it, vi } from 'vitest';
-import { createCameraRig } from '../../src/room/camera';
+import { HOUSE } from '../../src/room/house';
 import { createPicker, createRoomHitTest, idFromObject } from '../../src/room/picking';
 import { createScene, disposeScene, highlightRoomObject } from '../../src/room/scene';
 import { themeScene } from '../../src/room/theme-scene';
@@ -191,20 +191,22 @@ describe('room picking', () => {
   });
 
   it.each([352, 1100])('picks every real prop at its projected centre on a %i px wide canvas', (width) => {
-    const { camera, scene, objects } = createScene({ quality: { pixelRatioMax: 1.5, shadows: false }, theme: themeScene('dark') });
+    const { camera, scene, objects, occluders } = createScene({ quality: { pixelRatioMax: 1.5, shadows: false }, theme: themeScene('dark') });
     const canvas = document.createElement('canvas');
     const rect = new DOMRect(20, 60, width, 550);
     canvas.getBoundingClientRect = () => rect;
     canvas.setPointerCapture = () => {};
     canvas.releasePointerCapture = () => {};
-    const rig = createCameraRig(camera, canvas, true);
+    const { minX, maxX, minZ, maxZ } = HOUSE.bounds;
+    camera.position.set(0, Math.hypot(maxX - minX, maxZ - minZ), 0.1);
+    camera.lookAt(0, 0, 0);
     camera.aspect = rect.width / rect.height;
     camera.zoom = Math.min(1, camera.aspect);
     camera.updateProjectionMatrix();
     camera.updateMatrixWorld();
     scene.updateMatrixWorld(true);
     const onSelect = vi.fn();
-    const picker = createPicker({ canvas, camera, roots: [...objects.values()], onSelect, onHover: vi.fn() });
+    const picker = createPicker({ canvas, camera, roots: [...objects.values(), ...occluders], onSelect, onHover: vi.fn() });
     try {
       for (const [id, object] of objects) {
         const projected = new Box3().setFromObject(object).getCenter(new Vector3()).project(camera);
@@ -218,7 +220,24 @@ describe('room picking', () => {
       expect(onSelect).toHaveBeenCalledTimes(17);
     } finally {
       picker.dispose();
-      rig.dispose();
+      disposeScene(scene);
+    }
+  });
+
+  it('returns each room ID when a ray hits its floor', () => {
+    const { camera, scene, occluders } = createScene({ quality: { pixelRatioMax: 1.5, shadows: false }, theme: themeScene('dark') });
+    const rect = new DOMRect(0, 0, 400, 400);
+    const hitTest = createRoomHitTest(camera, occluders);
+    scene.updateMatrixWorld(true);
+    try {
+      for (const { id, bounds } of HOUSE.rooms) {
+        const x = (bounds.minX + bounds.maxX) / 2;
+        const z = (bounds.minZ + bounds.maxZ) / 2;
+        camera.position.set(x, 3, z + 0.1);
+        camera.lookAt(x, 0, z);
+        expect(hitTest(rect, 200, 200)).toBe(id);
+      }
+    } finally {
       disposeScene(scene);
     }
   });
