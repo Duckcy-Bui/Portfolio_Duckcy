@@ -1,4 +1,4 @@
-import { Box3, Euler, Group, MathUtils, Matrix4, Quaternion, Vector3, WebGLRenderer } from 'three';
+import { Box3, Euler, Group, MathUtils, Matrix4, MeshStandardMaterial, Quaternion, Vector3, WebGLRenderer } from 'three';
 import { bindRoomUi } from './a11y';
 import { createCameraRig, ease, overviewPose, wallsToHide } from './camera';
 import { createDuckController, type DuckEvent, type DuckState } from './duck';
@@ -108,10 +108,13 @@ export async function mountRoom(
     cleanups.push(() => render.dispose());
 
     const currentTheme = () => themeScene(doc.documentElement.dataset.theme ?? 'dark');
-    const parts = createScene({ quality, theme: currentTheme() });
+    const initialTheme = currentTheme();
+    const parts = createScene({ quality, theme: initialTheme });
     const { camera, scene } = parts;
-    const overviewFov = camera.fov;
     cleanups.push(() => disposeScene(scene));
+    const doorMaterial = new MeshStandardMaterial({ color: initialTheme.windowGlow, roughness: 0.88 });
+    cleanups.push(() => doorMaterial.dispose());
+    const overviewFov = camera.fov;
     render.shadowMap.enabled = parts.rendererConfig.shadows;
     render.shadowMap.type = parts.rendererConfig.shadowType;
 
@@ -142,8 +145,14 @@ export async function mountRoom(
     let selection: Selection | undefined;
     let effects: Effects | undefined;
     let effectsImport: Promise<EffectsModule | undefined> | undefined;
+    const importEffects = () => effectsImport ??= (async () => loadEffects())().catch(() => {
+      // Các lượt đang chờ cùng nhận kết quả lỗi. Lượt chọn sau có thể thử lại.
+      effectsImport = undefined;
+      return undefined;
+    });
 
     let currentRoom: RoomId | null = null;
+    let returnToWholeHouse = false;
     let lastCutawayRoom: RoomId | null | undefined;
     const lastCutawayPosition = new Vector3(Infinity, Infinity, Infinity);
     const lastCutawayTarget = new Vector3();
@@ -266,6 +275,7 @@ export async function mountRoom(
       if (!id) return;
       const object = parts.objects.get(id);
       if (!object) return;
+      if (frames > 0) void importEffects();
       restoreHighlight = highlightRoomObject(object);
       highlighted = id;
       if (label) {
@@ -345,15 +355,16 @@ export async function mountRoom(
       return movement;
     };
     const setCurrentRoom = (room: RoomId | null) => {
+      if (room === currentRoom) return;
       currentRoom = room;
       ui.setRoom(room);
     };
     const flyToRoom = (room: RoomId | null) => {
       if (walk) {
         if (room === null) return;
+        returnToWholeHouse = false;
         modeFlight?.finish();
         void walk.teleport(doorPoint(room), false);
-        setCurrentRoom(room);
         return;
       }
       if (modeFlight) return;
@@ -418,11 +429,6 @@ export async function mountRoom(
       ui.present(request.id);
       syncPanelView();
     };
-    const importEffects = () => effectsImport ??= (async () => loadEffects())().catch(() => {
-      // Các lượt đang chờ cùng nhận kết quả lỗi. Lượt chọn sau có thể thử lại.
-      effectsImport = undefined;
-      return undefined;
-    });
     const prepareEffects = (module: EffectsModule) => {
       if (effects) return effects;
       // Controller giữ pose gốc, kể cả khi import xong giữa lúc vịt đang vẫy.
@@ -482,6 +488,11 @@ export async function mountRoom(
       stopWatchdog(previous);
       clearPanelView();
       stopSelectionMotion(previous, reason === 'dismiss' && previous?.presented === true);
+      if (reason === 'dismiss') {
+        walk?.clearAim();
+        hovered = null;
+        updateHighlight();
+      }
       if (walkStatus?.textContent === effectLoadMessage) walkStatus.textContent = '';
     };
     const closeForNavigation = () => {
@@ -508,13 +519,14 @@ export async function mountRoom(
           presentSelection(request);
           return;
         }
-        setCurrentRoom(objectRoom(id));
         if (id === duckId) sendDuck({ type: 'click' });
         let travel: Promise<void> | undefined;
         if (walk) {
+          returnToWholeHouse = false;
           walk.setInputEnabled(false);
           travel = walk.teleport(viewPoint(id), source === 'scene', walkAim(id));
         } else {
+          setCurrentRoom(objectRoom(id));
           void moveCamera(() => rig.flyTo(id)).then(() => {
             if (selection === request && request.presented) syncPanelView();
           });
@@ -656,7 +668,7 @@ export async function mountRoom(
       const point = walk.position();
       const room = modeFlight ? currentRoom : roomOf(point.x, point.z);
       closeForNavigation();
-      modes.request('overview', { room: room === 'hall' && currentRoom === null ? null : room ?? currentRoom });
+      modes.request('overview', { room: room === 'hall' && returnToWholeHouse ? null : room ?? currentRoom });
     };
     const modes = createModeMachine({
       onEnter(mode, _from, { room }) {
@@ -675,11 +687,13 @@ export async function mountRoom(
         }
 
         savedScroll = { left: win.scrollX, top: win.scrollY };
+        returnToWholeHouse = room === null;
         root.classList.add('room--walk');
         doc.body.classList.add('room-walk-open');
         walkBounds = canvas.getBoundingClientRect();
         if (enterWalkButton) enterWalkButton.hidden = true;
-        if (overviewButton) { overviewButton.hidden = false; overviewButton.focus({ preventScroll: true }); }
+        if (overviewButton) overviewButton.hidden = false;
+        stage.focus({ preventScroll: true });
         clearHighlight();
         hovered = focused = null;
         cutawayWalls.clear();
@@ -692,8 +706,13 @@ export async function mountRoom(
           stage, canvas, camera, reduced, quality, onExit: exitWalk, onSelect: ui.open,
           pick: (x, y) => hitTest(walkBounds, x, y), reach: 3.5,
         }, {
-          doors: walkDoors, doorMaterial: parts.wall, wake: requestFrame, isReduced: () => reduced,
+          doors: walkDoors, doorMaterial, wake: requestFrame, isReduced: () => reduced,
           onHover: (id) => { hovered = id; updateHighlight(); },
+          onPosition: (x, z) => {
+            const room = roomOf(x, z);
+            if (room && room !== 'hall') returnToWholeHouse = false;
+            setCurrentRoom(room);
+          },
         });
         walk = controller;
         const point = room === null ? HOUSE.spawn : doorPoint(room);
@@ -786,16 +805,18 @@ export async function mountRoom(
     }
     listen(doc, 'portfolio:themechange', () => {
       clearHighlight();
-      applyThemeScene(parts, currentTheme());
+      const theme = currentTheme();
+      applyThemeScene(parts, theme);
+      doorMaterial.color.set(theme.windowGlow);
       updateHighlight();
       requestFrame();
     });
     listen(canvas, 'webglcontextlost', (event) => {
       event.preventDefault();
-      const pendingId = selection?.presented === false ? selection.id : undefined;
+      const selectedId = selection?.id;
       dispose();
       // UI dùng chung với danh sách vẫn nhận lượt chọn khi cảnh không còn WebGL.
-      if (pendingId) sharedUi?.open(pendingId);
+      if (selectedId) sharedUi?.open(selectedId, 'list');
     });
     listen(canvas, 'pointerdown', (event) => {
       // Vẫn để OrbitControls nhận sự kiện, nhưng không bắt đầu lượt chọn từ cú chạm nắp hộp.
@@ -928,9 +949,9 @@ export async function mountRoom(
           const room = parts.rooms.has(roomOrObject as RoomId) ? roomOrObject as RoomId : null;
           if (room === null && !parts.objects.has(roomOrObject)) return;
           closeForNavigation();
+          returnToWholeHouse = false;
           modeFlight?.finish();
           const point = room === null ? viewPoint(roomOrObject) : doorPoint(room);
-          setCurrentRoom(room ?? objectRoom(roomOrObject));
           await walk.teleport(point, false, room === null ? walkAim(roomOrObject) : undefined);
         },
         effectState: () => ({ active: effects?.active() ?? null, presented: selection?.presented === true }),

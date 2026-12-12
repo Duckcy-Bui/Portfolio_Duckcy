@@ -10,7 +10,8 @@ afterEach(() => {
 });
 
 function fixture(reduced = false, from = { x: 0, z: 1, yaw: 0 }) {
-  document.body.innerHTML = `<div id="room-stage"><canvas id="room-canvas"></canvas>
+  document.body.innerHTML = `<div id="room-stage" tabindex="-1"><canvas id="room-canvas"></canvas>
+    <button data-room-mode="overview">Overview</button><p id="room-walk-status" role="status"></p>
     <div id="room-walk-joystick"><span data-joystick-knob></span></div>
     <div id="room-walk-look"></div><p id="room-walk-hint" role="status"></p></div>
     <aside id="room-panel" hidden></aside>`;
@@ -19,6 +20,7 @@ function fixture(reduced = false, from = { x: 0, z: 1, yaw: 0 }) {
   const joystick = stage.querySelector<HTMLElement>('#room-walk-joystick')!;
   const look = stage.querySelector<HTMLElement>('#room-walk-look')!;
   const hint = stage.querySelector<HTMLElement>('#room-walk-hint')!;
+  const status = stage.querySelector<HTMLElement>('#room-walk-status')!;
   for (const element of [canvas, joystick, look]) {
     element.setPointerCapture = vi.fn();
     element.releasePointerCapture = vi.fn();
@@ -36,7 +38,7 @@ function fixture(reduced = false, from = { x: 0, z: 1, yaw: 0 }) {
   }, { doors, wake });
   cleanups.push(controller.dispose);
   controller.enter(from);
-  return { controller, canvas, joystick, look, hint, camera, doors, onExit, onSelect, pick, wake };
+  return { controller, stage, canvas, joystick, look, hint, status, camera, doors, onExit, onSelect, pick, wake };
 }
 
 function key(code: string, type = 'keydown', target: EventTarget = document, modifiers: KeyboardEventInit = {}) {
@@ -116,7 +118,7 @@ describe('Walk controller', () => {
   });
 
   it('selects a visible object within reach, but shows Get closer for a distant one', () => {
-    const { controller, canvas, onSelect, pick, hint } = fixture(true);
+    const { controller, stage, canvas, onSelect, pick, hint } = fixture(true);
     expect(hint.getAttribute('role')).toBe('status');
     expect(hint.hidden).toBe(false);
     pick.mockReturnValue('duck');
@@ -127,13 +129,57 @@ describe('Walk controller', () => {
     expect(hint.textContent).toBe('Get closer');
 
     pick.mockReturnValue('theme-lamp');
-    key('Enter');
+    const overview = stage.querySelector('button')!;
+    overview.focus();
+    expect(key('Enter', 'keydown', overview).defaultPrevented).toBe(false);
+    expect(onSelect).not.toHaveBeenCalled();
+    stage.focus();
+    expect(document.activeElement).toBe(stage);
+    expect(key('Enter', 'keydown', stage).defaultPrevented).toBe(true);
     expect(onSelect).toHaveBeenCalledExactlyOnceWith('theme-lamp');
     expect(hint.hidden).toBe(false);
     expect(hint.textContent).toBe('');
     controller.setInputEnabled(false);
-    key('Enter');
+    key('Enter', 'keydown', stage);
     expect(onSelect).toHaveBeenCalledOnce();
+  });
+
+  it('shows keyboard controls once and clears the hint on the first movement input', () => {
+    const { controller, status } = fixture(true);
+    expect(status.getAttribute('role')).toBe('status');
+    expect(status.textContent).toBe('WASD or arrows to move, drag to look, Esc for Overview');
+    const changes = new MutationObserver(() => {});
+    changes.observe(status, { childList: true });
+    try {
+      controller.update(600);
+      expect(changes.takeRecords()).toHaveLength(0);
+      key('KeyW');
+      expect(status.textContent).toBe('');
+      expect(changes.takeRecords()).toHaveLength(1);
+      key('KeyW');
+      expect(changes.takeRecords()).toHaveLength(0);
+    } finally { changes.disconnect(); }
+  });
+
+  it('times out touch instructions after eight seconds and clears the timer on dispose', () => {
+    vi.useFakeTimers();
+    vi.spyOn(window, 'matchMedia').mockImplementation((query) => ({
+      matches: query === '(pointer: coarse)',
+    }) as MediaQueryList);
+    try {
+      const first = fixture(true);
+      expect(first.status.textContent).toBe('Drag the pad to move, swipe to look');
+      vi.advanceTimersByTime(7_999);
+      expect(first.status.textContent).toBe('Drag the pad to move, swipe to look');
+      vi.advanceTimersByTime(1);
+      expect(first.status.textContent).toBe('');
+      first.controller.dispose();
+      const second = fixture(true);
+      expect(vi.getTimerCount()).toBe(1);
+      second.controller.dispose();
+      expect(second.status.textContent).toBe('');
+      expect(vi.getTimerCount()).toBe(0);
+    } finally { vi.useRealTimers(); }
   });
 
   it('gives Escape to game and panel before requesting exit', () => {

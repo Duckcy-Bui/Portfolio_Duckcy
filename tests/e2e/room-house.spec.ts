@@ -139,12 +139,14 @@ test('switching to Walk and back keeps the page scrollable and focus sane', asyn
   expect(before).toBeGreaterThan(0);
   await walk.focus();
   await page.keyboard.press('Enter');
-  await expect(overview).toBeFocused();
+  await expect(page.locator('#room-stage')).toBeFocused();
   // Chờ camera hạ và bộ điều khiển nhận input.
   await expect.poll(() => player(page), { timeout: readyTimeout }).toEqual(HOUSE.spawn);
   expect(await page.evaluate(() => window.__room!.wallsHidden())).toEqual([]);
   await expect(page.locator('body')).toHaveCSS('overflow-y', 'hidden');
-  await page.keyboard.press('Enter');
+  await page.keyboard.press('Tab');
+  await expect(overview).toBeFocused();
+  await page.keyboard.press('Escape');
   await expect(walk).toBeFocused();
   await expect.poll(() => page.evaluate(() => window.scrollY)).toBe(before);
   await expect(page.locator('body')).not.toHaveCSS('overflow-y', 'hidden');
@@ -172,6 +174,7 @@ test('keyboard walk through each door reaches an object in every room', async ({
     const reached = (await player(page))!;
     const { position: [x, , z] } = getObject(id)!;
     expect(roomOf(reached.x, reached.z), id).toBe(objectRoom(id));
+    await expect(chip(page, objectRoom(id))).toHaveAttribute('aria-current', 'true');
     expect(Math.hypot(reached.x - x, reached.z - z), id).toBeLessThanOrEqual(3.5);
 
     const turn = Math.atan2(reached.x - x, reached.z - z) - reached.yaw;
@@ -189,6 +192,7 @@ test('keyboard walk through each door reaches an object in every room', async ({
 });
 
 test('after closing a panel by mouse in Walk the object list does not cover the stage', async ({ page, isMobile }) => {
+  await pauseClock(page);
   await openHouse(page);
   const id = 'bookshelf';
   await page.evaluate(async (object) => {
@@ -204,11 +208,16 @@ test('after closing a panel by mouse in Walk the object list does not cover the 
   };
   await tapObject(id);
   const close = panel(page).getByRole('button', { name: 'Close', exact: true });
+  const expectClearStage = async () => {
+    await expect(panel(page)).toBeHidden();
+    await expect(page.locator('#room-stage')).toBeFocused();
+    await holdKey(page, 'w', 120);
+    await expect(page.locator('#room-list')).toHaveCSS('clip-path', 'inset(50%)');
+    await expect(page.locator('#room-hover-label')).toBeHidden();
+  };
   if (isMobile) await close.tap();
   else await close.click();
-  await expect(panel(page)).toBeHidden();
-  await expect(opener(page, id)).toBeFocused();
-  await expect(page.locator('#room-list')).toHaveCSS('clip-path', 'inset(50%)');
+  await expectClearStage();
 
   const hits = await page.evaluate(() => {
     const canvas = document.querySelector('#room-canvas')!;
@@ -226,11 +235,39 @@ test('after closing a panel by mouse in Walk the object list does not cover the 
   const next = 'skill-languages';
   await page.evaluate((object) => window.__room!.teleport(object), next);
   await tapObject(next);
+  await page.keyboard.press('Escape');
+  await expectClearStage();
+});
+
+test('aims with Q and E and selects with Enter after entering Walk through its button', async ({ page }) => {
+  await pauseClock(page);
+  await openHouse(page);
+  await page.getByRole('button', { name: 'Walk', exact: true }).click();
+  const stage = page.locator('#room-stage');
+  await expect(stage).toBeFocused();
+  const id = 'bookshelf';
+  await page.evaluate((object) => window.__room!.teleport(object), id);
+  const startingYaw = (await player(page))!.yaw;
+  const aimed = () => stage.evaluate((element) => {
+    const { left, top, width, height } = element.getBoundingClientRect();
+    return window.__room!.firstHitAt(left + width / 2, top + height / 2);
+  });
+  await holdKey(page, 'q', 340);
+  expect((await player(page))!.yaw).toBeGreaterThan(startingYaw);
+  expect(await aimed()).not.toBe(id);
+  await holdKey(page, 'e', 340);
+  expect(await aimed()).toBe(id);
+  await page.keyboard.press('Enter');
+  await expect(title(page)).toHaveText(content[id].title);
+  await expect(title(page)).toBeFocused();
+  expect(await page.evaluate(() => window.__room!.mode())).toBe('walk');
 });
 
 test('closing a panel opened from the list by keyboard keeps focus on its opener and shows the list', async ({ page }) => {
   await openHouse(page);
   await page.evaluate(() => window.__room!.setMode('walk'));
+  await expect(page.locator('#room-stage')).toBeFocused();
+  await page.keyboard.press('Tab');
   await expect(page.getByRole('button', { name: 'Overview', exact: true })).toBeFocused();
   for (const { id } of HOUSE.rooms) {
     await page.keyboard.press('Tab');
@@ -250,6 +287,16 @@ test('closing a panel opened from the list by keyboard keeps focus on its opener
   await expect(list).toHaveCSS('position', 'fixed');
   const bounds = (await list.boundingBox())!;
   expect(bounds.height).toBeGreaterThan(1);
+});
+
+test('reserves space next to Overview room chips for the chat button on a phone', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await openHouse(page);
+  const fab = (await page.locator('#chatbot-fab').boundingBox())!;
+  for (const { id } of HOUSE.rooms) {
+    const box = (await chip(page, id).boundingBox())!;
+    expect(box.x + box.width, id).toBeLessThanOrEqual(fab.x);
+  }
 });
 
 test('choosing an object in Walk leaves it visible above the chip bar', async ({ page }) => {

@@ -27,6 +27,7 @@ interface WalkScene {
   doorMaterial?: Material;
   wake?(): void;
   onHover?(id: string | null): void;
+  onPosition?(x: number, z: number): void;
   isReduced?(): boolean;
 }
 
@@ -35,6 +36,7 @@ interface WalkController {
   update(dt: number): boolean;
   teleport(point: WalkPoint, animate: boolean, subject?: Vector3): Promise<void>;
   cancelTeleport(): void;
+  clearAim(): void;
   setInputEnabled(enabled: boolean): void;
   position(): { x: number; z: number; yaw: number };
   dispose(): void;
@@ -50,6 +52,7 @@ const pitchLimit = Math.PI / 2 - 0.12;
 // Đặt tâm vật cao hơn tâm màn hình để chừa khoảng cho hàng chip ở đáy.
 const objectPitchBias = Math.atan(0.2 * Math.tan(MathUtils.degToRad(walkFov / 2)));
 const turnSpeed = 1.8;
+const controlsHintDuration = 8_000;
 const walkKeys = new Set(['KeyW', 'KeyA', 'KeyS', 'KeyD', 'KeyQ', 'KeyE', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight']);
 const keyAliases: Record<string, string> = { w: 'KeyW', a: 'KeyA', s: 'KeyS', d: 'KeyD', q: 'KeyQ', e: 'KeyE' };
 
@@ -73,6 +76,7 @@ export function createWalk({
   const knob = joystick?.querySelector<HTMLElement>('[data-joystick-knob]');
   const look = stage.querySelector<HTMLElement>('#room-walk-look');
   const hint = stage.querySelector<HTMLElement>('#room-walk-hint');
+  const status = stage.querySelector<HTMLElement>('#room-walk-status');
   const panel = doc.getElementById('room-panel');
   const dialogs = doc.getElementsByTagName('dialog');
   const isReduced = environment.isReduced ?? (() => reduced);
@@ -114,12 +118,15 @@ export function createWalk({
   let joystickY = 0;
   let joystickRadius = 1;
   let aim: { x: number; y: number } | undefined;
+  let aimSuspended = false;
   let aimDirty = true;
   let inspectedAim: typeof aim;
   let sinceInspect = aimInterval;
   let canvasRect: DOMRect;
   let hinted = false;
   let hovered: string | null = null;
+  let controlsHint: string | undefined;
+  let hintTimer: number | undefined;
   let flight: {
     from: WalkPoint; to: WalkPoint; yawDelta: number; fromPitch: number; toPitch: number; elapsed: number; resolve(): void;
   } | undefined;
@@ -131,6 +138,20 @@ export function createWalk({
     return false;
   };
   const acceptsInput = () => active && inputEnabled && !flight && !blocked();
+  const clearControlsHint = () => {
+    if (hintTimer !== undefined) win?.clearTimeout(hintTimer);
+    hintTimer = undefined;
+    if (controlsHint && status?.textContent === controlsHint) status.textContent = '';
+    controlsHint = undefined;
+  };
+  const showControlsHint = () => {
+    if (!status || !win) return;
+    controlsHint = win.matchMedia?.('(pointer: coarse)').matches
+      ? 'Drag the pad to move, swipe to look'
+      : 'WASD or arrows to move, drag to look, Esc for Overview';
+    status.textContent = controlsHint;
+    hintTimer = win.setTimeout(clearControlsHint, controlsHintDuration);
+  };
 
   const updateView = (moving = false) => {
     const y = eyeHeight + (moving ? headBob(distance, isReduced()) : 0);
@@ -229,6 +250,9 @@ export function createWalk({
   const attachLook = (element: HTMLElement) => {
     listen(element, 'pointerdown', (event: PointerEvent) => {
       if (!acceptsInput() || lookDrag || event.pointerId === joystickDrag?.id || event.button !== 0) return;
+      clearControlsHint();
+      aimSuspended = false;
+      stage.focus({ preventScroll: true });
       lookDrag = startGesture(event, element);
       aim = { x: event.clientX, y: event.clientY };
       aimDirty = true;
@@ -238,6 +262,7 @@ export function createWalk({
       if (!acceptsInput()) return;
       const gesture = lookDrag;
       if (gesture && (gesture.id !== event.pointerId || gesture.element !== element)) return;
+      aimSuspended = false;
       if (gesture) {
         const dragged = Math.hypot(event.clientX - gesture.startX, event.clientY - gesture.startY) > 5;
         if (dragged || gesture.dragged) {
@@ -281,10 +306,14 @@ export function createWalk({
         onExit();
       } else if (acceptsInput() && walkKeys.has(code)) {
         event.preventDefault();
+        clearControlsHint();
+        if (code === 'KeyQ' || code === 'KeyE') aimSuspended = false;
         keys.add(code);
         wake();
       } else if (code === 'Enter' && acceptsInput() && !event.repeat && !element?.closest?.('button, a[href]')) {
         event.preventDefault();
+        clearControlsHint();
+        aimSuspended = false;
         inspect(undefined, true);
         wake();
       }
@@ -305,6 +334,7 @@ export function createWalk({
     if (joystick) {
       listen(joystick, 'pointerdown', (event: PointerEvent) => {
         if (!acceptsInput() || joystickDrag || event.pointerType === 'mouse' || event.pointerId === lookDrag?.id) return;
+        clearControlsHint();
         joystickDrag = startGesture(event, joystick);
         const rect = joystick.getBoundingClientRect();
         joystickDrag.startX = rect.left + rect.width / 2;
@@ -333,12 +363,14 @@ export function createWalk({
     aimDirty = true;
     updateView();
     updateDoors(0);
+    environment.onPosition?.(position.x, position.z);
   };
   const move = (x: number, z: number) => {
     const next = moveWithCollision(position, { x, z }, radius, obstacles);
     const travel = Math.hypot(next.x - position.x, next.z - position.z);
     position.x = next.x;
     position.z = next.z;
+    if (travel > 0) environment.onPosition?.(position.x, position.z);
     return travel;
   };
 
@@ -353,6 +385,7 @@ export function createWalk({
         camera.fov = walkFov;
         camera.zoom = 1;
         camera.updateProjectionMatrix();
+        showControlsHint();
       }
       settleFlight();
       resetInput();
@@ -400,7 +433,7 @@ export function createWalk({
         continuing = moving || Boolean(turn) || (!elapsed && Boolean(right || forward));
       }
       updateView(moving);
-      const pendingInspect = aimDirty && acceptsInput();
+      const pendingInspect = aimDirty && !aimSuspended && acceptsInput();
       const changedAim = aim?.x !== inspectedAim?.x || aim?.y !== inspectedAim?.y;
       if (pendingInspect && (changedAim || sinceInspect >= aimInterval)) {
         inspect(aim);
@@ -436,6 +469,11 @@ export function createWalk({
       settleFlight();
       wake();
     },
+    clearAim() {
+      // Đợi người dùng ngắm lại sau khi đóng bảng.
+      aimSuspended = true;
+      resetInput();
+    },
     setInputEnabled(enabled) {
       if (enabled === inputEnabled) return;
       inputEnabled = enabled;
@@ -447,6 +485,7 @@ export function createWalk({
     dispose() {
       if (disposed) return;
       disposed = true;
+      clearControlsHint();
       settleFlight();
       for (const cleanup of cleanups.splice(0)) cleanup();
       resetInput();

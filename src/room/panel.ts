@@ -91,7 +91,7 @@ export type PanelCloseReason = 'dismiss' | 'replace' | 'navigate';
 
 interface PanelController {
   open(id: string, opener?: HTMLElement): void;
-  prepare(id: string, opener?: HTMLElement): void;
+  prepare(id: string, opener?: HTMLElement, expandedButton?: HTMLElement): void;
   present(id: string): void;
   selected(): string | undefined;
   close(reason?: PanelCloseReason): void;
@@ -129,10 +129,11 @@ export function createPanel(root: HTMLElement, content: Record<string, PanelCont
   }
 
   let trigger: HTMLElement | undefined;
+  let expandedTrigger: HTMLElement | undefined;
   let selected: string | undefined;
   let presented = false;
   const setExpanded = (expanded: boolean) => {
-    if (trigger?.hasAttribute('data-room-id')) trigger.setAttribute('aria-expanded', String(expanded));
+    if (expandedTrigger?.hasAttribute('data-room-id')) expandedTrigger.setAttribute('aria-expanded', String(expanded));
   };
   let themeButtons: HTMLButtonElement[] = [];
   const syncTheme = () => {
@@ -189,14 +190,14 @@ export function createPanel(root: HTMLElement, content: Record<string, PanelCont
     gameSlot.hidden = true;
     clearActions();
     setExpanded(false);
-    selected = trigger = undefined;
+    selected = trigger = expandedTrigger = undefined;
     presented = false;
   };
   const close = (reason: PanelCloseReason = 'dismiss') => {
     if (selected === undefined) return;
     const opener = trigger;
     hide();
-    if (reason === 'dismiss') opener?.focus();
+    if (reason === 'dismiss') opener?.focus(opener === stage ? { preventScroll: true } : undefined);
     hooks.onClose(reason);
   };
   const gameEscapes = new WeakSet<Event>();
@@ -214,7 +215,7 @@ export function createPanel(root: HTMLElement, content: Record<string, PanelCont
   };
   const dismiss = () => close();
   closeButton.addEventListener('click', dismiss);
-  const prepare = (id: string, opener?: HTMLElement) => {
+  const prepare = (id: string, opener?: HTMLElement, expandedButton?: HTMLElement) => {
     if (!Object.hasOwn(content, id)) return;
     if (selected === undefined) {
       doc.addEventListener('keydown', rememberGameEscape, true);
@@ -225,6 +226,7 @@ export function createPanel(root: HTMLElement, content: Record<string, PanelCont
     setExpanded(false);
     const active = doc.activeElement;
     trigger = opener ?? (active instanceof HTMLElement && !panel.contains(active) ? active : trigger);
+    expandedTrigger = expandedButton ?? trigger;
     setExpanded(true);
   };
   const present = (id: string) => {

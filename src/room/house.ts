@@ -158,9 +158,10 @@ function contains(rect: Rect, x: number, z: number): boolean {
 }
 
 export function roomOf(x: number, z: number): RoomId | null {
-  if (wallSegments.some((rect) => contains(rect, x, z))) return null;
+  for (const rect of wallSegments) if (contains(rect, x, z)) return null;
   // Nếu điểm nằm đúng ngưỡng cửa chung, hall đứng đầu nên được chọn.
-  return rooms.find(({ bounds }) => contains(bounds, x, z))?.id ?? null;
+  for (const { id, bounds } of rooms) if (contains(bounds, x, z)) return id;
+  return null;
 }
 
 export function objectRoom(id: string): RoomId {

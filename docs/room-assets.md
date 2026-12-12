@@ -76,6 +76,10 @@ Khi đưa tài sản mới vào, kiểm cả lỗi giải mã texture, xác nh�
 
 Ngưỡng Lighthouse tự động của trang phòng vẫn là 75, còn mục tiêu nghiệm thu cho ngôi nhà là điểm trung vị di động ít nhất 90. Bản dựng phần mềm dùng hình giữ chỗ nên kết quả này không đo chi phí dựng GLB thật trên GPU. Phép đo Galaxy A06 gồm thời gian đến khung sẵn sàng, FPS khi đứng yên, đi bộ và xoay Overview, JS heap với mục tiêu tối đa 10 MB và các long task. Kết quả trên máy thật do controller ghi.
 
+## Số đo hiệu năng ngôi nhà
+
+Galaxy A06 chưa được đo cho ngôi nhà: điện thoại không nối với laptop vào lúc đo (13/12/2026), nên thời gian đến khung sẵn sàng, FPS Walk, FPS xoay Overview, heap và long task trên máy thật vẫn là việc còn nợ; đo bằng bản phát hành qua đường adb của laptop như lần đo phòng đơn trước. Thay vào đó controller đo bản phát hành bằng Chromium SwiftShader giả lập Pixel 7 với CPU giảm 4 lần. Đây chỉ là chi phí JavaScript mỗi khung, không phản ánh GPU: trang sẵn sàng sau khoảng 1,1 giây; JS mỗi khung là 2,7 ms khi Overview đứng yên, 3,1 ms khi xoay, 2,7 ms khi Walk đứng yên và 3,8 ms khi đẩy cần gạt; heap JS 6 đến 22 MB; hai long task 323 ms và 464 ms trong lúc tải. Lighthouse cold mobile của `/room/` đạt 95 đến 96 điểm (bản phòng đơn cũ 91 đến 93).
+
 ## Known gaps of the release gates
 
 - **N1.** Ngoại lệ Chatbot dựa vào tên chunk, các marker và khả năng được nạp từ Home. Xác minh nguồn gốc cần đối chiếu với một baseline của entry kế thừa.

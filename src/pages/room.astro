@@ -10,15 +10,15 @@ import '../styles/room.css';
 const content = buildRoomContent();
 const roomJson = serializeRoomData(content);
 ---
-<SiteLayout title="Room tour" description="Explore the objects in Hai Duc's room to learn about his work, projects and skills.">
+<SiteLayout title="House tour" description="Explore Hai Duc's four-room house with the room chips in Overview or on foot in Walk mode.">
   <div id="room-root" class="room-shell">
-    <h1>Hai Duc's room</h1>
+    <h1>Hai Duc's room – House tour</h1>
     <div id="room-loading">
       <a href="/">Back to the 2D site</a>
       <progress aria-label="Loading the 3D room" hidden></progress>
     </div>
 
-    <div id="room-stage" hidden>
+    <div id="room-stage" tabindex="-1" hidden>
       <canvas id="room-canvas" aria-hidden="true"></canvas>
       <div id="room-hover-label" aria-hidden="true" hidden></div>
       <div id="room-view-controls" role="group" aria-label="View mode">
@@ -27,7 +27,7 @@ const roomJson = serializeRoomData(content);
         <p id="room-walk-status" role="status"></p>
       </div>
       <p id="room-walk-hint" role="status"></p>
-      <div id="room-walk-joystick" role="group" aria-label="Move"><span>Move</span><span data-joystick-knob aria-hidden="true"></span></div>
+      <div id="room-walk-joystick" role="group" aria-label="Move"><span data-joystick-knob aria-hidden="true"></span></div>
       <div id="room-walk-look" role="group" aria-label="Look"><span>Look</span></div>
     </div>
     <nav id="room-chips" aria-label="Rooms">
@@ -39,7 +39,7 @@ const roomJson = serializeRoomData(content);
     </nav>
 
     <noscript><p>Use the links below to explore the 2D portfolio pages.</p></noscript>
-    <p id="room-scene-description">Explore a room with Duckcy, a bookcase, projects, an arcade cabinet and a theme lamp. Use the object list to explore the same items with a keyboard or screen reader.</p>
+    <p id="room-scene-description">Explore Hai Duc's four-room house in Overview or Walk mode with room chips for quick navigation and an object list for keyboard and screen reader access.</p>
     <ul id="room-list" role="list" aria-describedby="room-scene-description">
       {ROOM_OBJECTS.map(({ id, label }) => (
         <li>

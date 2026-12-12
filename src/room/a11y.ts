@@ -46,6 +46,7 @@ export function bindList(list: HTMLElement, hooks: ListHooks): () => void {
 export function bindRoomUi(root: HTMLElement, content: Record<string, PanelContent>) {
   let scene: SceneHooks | undefined;
   const panel = createPanel(root, content, { onClose: (reason) => scene?.onClose(reason) });
+  const stage = root.querySelector<HTMLElement>('#room-stage');
   const list = root.querySelector<HTMLElement>('#room-list');
   const roomNav = root.querySelector<HTMLElement>('#room-chips');
   const roomButtons = roomNav?.querySelectorAll<HTMLButtonElement>('button[data-room]');
@@ -72,7 +73,8 @@ export function bindRoomUi(root: HTMLElement, content: Record<string, PanelConte
       return;
     }
     panel.close('replace');
-    panel.prepare(id, buttons.get(id));
+    const button = buttons.get(id);
+    panel.prepare(id, source === 'list' ? button : stage ?? undefined, button);
     if (scene) scene.onActivate(id, source);
     else panel.present(id);
   };
