@@ -1,0 +1,49 @@
+---
+import GameLaunch from '../components/GameLaunch.astro';
+import SiteLayout from '../layouts/SiteLayout.astro';
+import { buildRoomContent } from '../room/content';
+import { ROOM_OBJECTS } from '../room/registry';
+import '../styles/room.css';
+
+const content = buildRoomContent();
+const roomJson = JSON.stringify(content).replace(/</g, '\\u003c');
+---
+<SiteLayout title="Room tour" description="Explore the objects in Hai Duc's room to learn about his work, projects and skills.">
+  <div id="room-root" class="room-shell">
+    <h1>Hai Duc's room</h1>
+    <div id="room-loading">
+      <a href="/">Back to the 2D site</a>
+      <progress aria-label="Loading the 3D room" hidden></progress>
+    </div>
+
+    <div id="room-stage" hidden>
+      <canvas id="room-canvas" tabindex="0" aria-hidden="true"></canvas>
+    </div>
+
+    <noscript><p>Use the links below to explore the 2D portfolio pages.</p></noscript>
+    <ul id="room-list" role="list">
+      {ROOM_OBJECTS.map(({ id, label }) => (
+        <li>
+          <button type="button" data-room-id={id} aria-controls="room-panel" aria-expanded="false" disabled>{label}</button>
+          <a href={content[id].twoDHref}>{content[id].twoDLabel}</a>
+        </li>
+      ))}
+    </ul>
+
+    <aside id="room-panel" hidden aria-live="polite" aria-labelledby="room-panel-title">
+      <div class="room-panel-heading">
+        <h2 id="room-panel-title"></h2>
+        <button id="room-panel-close" type="button">Close</button>
+      </div>
+      <div id="room-panel-body"></div>
+      <div id="room-panel-links"></div>
+      <div id="room-game-slot" hidden><GameLaunch /></div>
+    </aside>
+
+    <script type="application/json" id="room-data" set:html={roomJson}></script>
+  </div>
+  <script>
+    import { startRoom } from '../room/main';
+    startRoom();
+  </script>
+</SiteLayout>
