@@ -1,9 +1,8 @@
 import AxeBuilder from '@axe-core/playwright';
-import { expect, test, type Page, type Response } from '@playwright/test';
+import { expect, test, type Page } from '@playwright/test';
+import { watchRoomDownloads } from './helpers/no-three-watch';
 
 const appChunk = /\/_astro\/app\./;
-const roomEntry = /\/_astro\/room\.astro/i;
-const threeChunks = /\/_astro\/(?:app\.|GLTFLoader|meshopt)|\/three(?:[./@-]|$)|\.glb$/i;
 
 test.use({
   launchOptions: {
@@ -11,26 +10,6 @@ test.use({
     executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH,
   },
 });
-
-function watchRoomDownloads(page: Page, expectRoomEntry = false) {
-  const paths: string[] = [];
-  const scripts: Response[] = [];
-  page.on('request', (request) => paths.push(new URL(request.url()).pathname));
-  page.on('response', (response) => {
-    const path = new URL(response.url()).pathname;
-    if (response.request().resourceType() === 'script' || /\.(?:m?js)$/i.test(path)
-      || /(?:java|ecma)script/i.test(response.headers()['content-type'] ?? '')) scripts.push(response);
-  });
-  return async () => {
-    await page.waitForLoadState('networkidle');
-    await page.waitForTimeout(500);
-    const renderer = await Promise.all(scripts.map(async (response) =>
-      (await response.text()).includes('WebGLRenderer') ? new URL(response.url()).pathname : null));
-    expect(paths.some((path) => roomEntry.test(path))).toBe(expectRoomEntry);
-    expect(paths.filter((path) => threeChunks.test(path))).toEqual([]);
-    expect(renderer.filter(Boolean)).toEqual([]);
-  };
-}
 
 async function expectRoomList(page: Page) {
   const response = await page.goto('/room/');

@@ -199,11 +199,14 @@ test('docks the panel clear of the chatbot FAB on desktop and at 390 px on mobil
   await expect(panel).toBeVisible();
   await expect(fab).toBeVisible();
   const viewport = page.viewportSize();
-  const [panelBounds, fabBounds] = await Promise.all([panel.boundingBox(), fab.boundingBox()]);
+  const [panelBounds, fabBounds, stageBounds] = await Promise.all([
+    panel.boundingBox(), fab.boundingBox(), page.locator('#room-stage').boundingBox(),
+  ]);
   expect(viewport).not.toBeNull();
   expect(panelBounds).not.toBeNull();
   expect(fabBounds).not.toBeNull();
-  expect(panelGeometryIssues(viewport!, panelBounds!, fabBounds!)).toEqual([]);
+  expect(stageBounds).not.toBeNull();
+  expect(panelGeometryIssues(viewport!, panelBounds!, fabBounds!, stageBounds!.y)).toEqual([]);
 });
 
 test('supports Tab and Enter and keeps the room still while typing in chat', async ({ page }) => {
