@@ -1,6 +1,6 @@
 import {
-  BoxGeometry, CanvasTexture, DoubleSide, Group, Mesh, MeshBasicMaterial, MeshStandardMaterial, PlaneGeometry,
-  Sprite, SpriteMaterial, SRGBColorSpace, type Object3D,
+  BoxGeometry, CanvasTexture, DoubleSide, Group, InstancedMesh, Mesh, MeshBasicMaterial, MeshStandardMaterial, PlaneGeometry,
+  Sprite, SpriteMaterial, SRGBColorSpace, type Material, type Object3D,
 } from 'three';
 import { disposeObject } from './resources';
 
@@ -69,6 +69,63 @@ export function makeTagSprite(text: string): Sprite {
   tag.name = text;
   tag.scale.set(0.46, 0.115, 1);
   return tag;
+}
+
+export function makeLampSurface(object: Group, helpers: Group) {
+  const materials = new Map<MeshStandardMaterial, MeshStandardMaterial>();
+  const surfaces: Array<{ source: Mesh; copy: Mesh }> = [];
+  let children: Object3D[] = [];
+
+  const dispose = () => {
+    for (const { source, copy } of surfaces) {
+      source.visible = true;
+      copy.removeFromParent();
+      if (copy instanceof InstancedMesh) copy.dispose();
+    }
+    // Các bản sao dùng chung geometry và texture với đèn gốc.
+    for (const material of materials.values()) material.dispose();
+    surfaces.length = 0;
+    materials.clear();
+  };
+  const brighten = (material: Material) => {
+    if (!(material instanceof MeshStandardMaterial)) return material;
+    let copy = materials.get(material);
+    if (!copy) {
+      copy = material.clone();
+      copy.emissive.set('#ffc360');
+      materials.set(material, copy);
+    }
+    return copy;
+  };
+  const refresh = () => {
+    dispose();
+    children = [...object.children];
+    object.updateWorldMatrix(true, true);
+    object.traverseVisible((source) => {
+      if (!(source instanceof Mesh)) return;
+      const original = source.material;
+      if (!(Array.isArray(original) ? original : [original]).some((part) => part instanceof MeshStandardMaterial)) return;
+      const material = Array.isArray(original) ? original.map(brighten) : brighten(original);
+      const copy = source.clone(false);
+      copy.material = material;
+      copy.matrixAutoUpdate = false;
+      copy.matrix.copy(source.matrixWorld);
+      helpers.add(copy);
+      surfaces.push({ source, copy });
+    });
+  };
+  return {
+    update(amount: number) {
+      if (children.length !== object.children.length || children.some((child, index) => child !== object.children[index])) refresh();
+      for (const { source, copy } of surfaces) {
+        // Vẽ bề mặt sáng riêng để highlight có thể đổi material trên mesh gốc.
+        source.visible = amount === 0;
+        copy.visible = amount > 0;
+      }
+      for (const [original, copy] of materials) copy.emissiveIntensity = original.emissiveIntensity + amount * 1.9;
+    },
+    dispose,
+  };
 }
 
 export function makeSign(text: string): Mesh {

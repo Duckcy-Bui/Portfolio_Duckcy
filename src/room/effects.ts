@@ -1,10 +1,11 @@
+// update(dt) dùng mili giây, còn duck.update dùng giây.
 import {
-  Box3, BoxGeometry, Euler, MathUtils, Matrix4, Mesh, MeshStandardMaterial, Group, PointLight, Quaternion,
+  Box3, BoxGeometry, Euler, MathUtils, Matrix4, Mesh, MeshStandardMaterial, Group, Quaternion,
   Vector3, type Object3D, type PerspectiveCamera, type Scene,
 } from 'three';
 import { ease } from './camera';
 import type { DuckEvent } from './duck';
-import { disposeHelper, makeBook, makePaper, makeSign, makeTagSprite } from './effect-helpers';
+import { disposeHelper, makeBook, makeLampSurface, makePaper, makeSign, makeTagSprite } from './effect-helpers';
 import { HOUSE, objectRoom } from './house';
 import { getObject } from './registry';
 import type { RoomObjectDef } from './types';
@@ -36,6 +37,13 @@ const presentTime = 760;
 const returnTime = 360;
 const maxLift = 0.43;
 const reachSquared = 3.5 ** 2;
+const lidOpenAngle = 1.2;
+const tagArcAngle = 0.78;
+const tagFrontGap = 0.55;
+const tagRowsGap = 0.22;
+const tagBoundsRadius = Math.hypot(0.23, 0.0575);
+const screenHalfThickness = 0.014;
+const projectLiftPull = 0.14;
 const up = new Vector3(0, 1, 0);
 const paperTilt = new Quaternion().setFromAxisAngle(new Vector3(1, 0, 0), -Math.PI / 2);
 
@@ -43,11 +51,12 @@ type Apply = (amount: number, trackCamera: boolean) => void;
 
 interface RestPose {
   position: Vector3;
+  rotation: Euler;
   quaternion: Quaternion;
   scale: Vector3;
 }
 
-interface EffectOptions {
+export interface EffectOptions {
   scene: Scene;
   objects: Map<string, Group>;
   camera: PerspectiveCamera;
@@ -55,6 +64,16 @@ interface EffectOptions {
   requestFrame(): void;
   sendDuck(event: DuckEvent): void;
   tags?(id: string): readonly string[];
+}
+
+export interface Effects {
+  play(id: string): Promise<void>;
+  finish(): Promise<void>;
+  cancel(): void;
+  active(): string | null;
+  /** @param dt Thời gian từ khung trước, tính bằng mili giây. */
+  update(dt: number): boolean;
+  dispose(): void;
 }
 
 function roomVolume(id: string): Box3 {
@@ -101,10 +120,14 @@ function approachCamera(camera: PerspectiveCamera, anchor: Vector3, volume: Box3
   };
 }
 
-function prepareEffect(kind: EffectKind, def: RoomObjectDef, object: Group, helpers: Group, camera: PerspectiveCamera, tags: readonly string[]): Apply {
+function prepareEffect(
+  kind: EffectKind, def: RoomObjectDef, object: Group, helpers: Group, camera: PerspectiveCamera, tags: readonly string[],
+  cleanup: Array<() => void>,
+): Apply {
   const volume = roomVolume(def.id);
   const origin = object.getWorldPosition(new Vector3());
   const orientation = object.getWorldQuaternion(new Quaternion());
+  const front = new Vector3(0, 0, 1).applyQuaternion(orientation);
   const scale = object.getWorldScale(new Vector3());
   const [width, height, depth] = def.size;
   const offset = (x: number, y: number, z: number) => new Vector3(x, y, z).multiply(scale).applyQuaternion(orientation).add(origin);
@@ -131,8 +154,9 @@ function prepareEffect(kind: EffectKind, def: RoomObjectDef, object: Group, help
     object.quaternion.copy(rotation).premultiply(parentRotation);
   };
 
-  const spinLift = (lift: number, turn: number) => {
-    const end = origin.clone().add(new Vector3(0, lift, 0));
+  const spinLift = (lift: number, turn: number, pull = 0) => {
+    const end = origin.clone().addScaledVector(front, pull);
+    end.y += lift;
     const finalRotation = new Quaternion().setFromAxisAngle(up, turn).multiply(orientation);
     const position = new Vector3();
     const rotation = new Quaternion();
@@ -174,11 +198,19 @@ function prepareEffect(kind: EffectKind, def: RoomObjectDef, object: Group, help
 
   const screen = (behind: boolean) => {
     const material = new MeshStandardMaterial({ color: '#142638', emissive: '#42bcff', emissiveIntensity: 0 });
-    const mesh = new Mesh(new BoxGeometry(width * 0.72, height * 0.34, 0.028), material);
+    const mesh = new Mesh(new BoxGeometry(width * 0.72, height * 0.34, 2 * screenHalfThickness), material);
     mesh.name = 'effect-screen';
     mesh.quaternion.copy(orientation);
-    const screenRadius = Math.hypot(width * 0.36, height * 0.17, 0.014);
-    const point = clampMarker(offset(0, behind ? height + 0.36 : height * 0.73, (depth / 2 + 0.08) * (behind ? -1 : 1)), volume, screenRadius);
+    const point = offset(0, behind ? height + 0.36 : height * 0.73, (depth / 2 + 0.08) * (behind ? -1 : 1));
+    if (behind) {
+      // Chỉ kẹp theo trục dày để màn hình ở sát tường phía sau.
+      for (const axis of ['x', 'z'] as const) {
+        const margin = Math.abs(front[axis]) * screenHalfThickness;
+        if (margin > 1e-8) point[axis] = MathUtils.clamp(point[axis], volume.min[axis] + margin, volume.max[axis] - margin);
+      }
+    } else {
+      clampMarker(point, volume, Math.hypot(width * 0.36, height * 0.17, screenHalfThickness));
+    }
     helpers.add(mesh);
     mesh.position.copy(point);
     return (amount: number) => {
@@ -191,8 +223,7 @@ function prepareEffect(kind: EffectKind, def: RoomObjectDef, object: Group, help
   switch (kind) {
     case 'duck-wave': {
       const eye = new Vector3();
-      const worldForward = new Vector3(0, 0, 1).applyQuaternion(orientation);
-      const baseYaw = Math.atan2(worldForward.x, worldForward.z);
+      const baseYaw = Math.atan2(front.x, front.z);
       const rest = object.rotation.clone();
       const localRotation = new Euler();
       const worldRotation = new Quaternion();
@@ -219,13 +250,14 @@ function prepareEffect(kind: EffectKind, def: RoomObjectDef, object: Group, help
     case 'pull-book':
       return flyingPage(makeBook('#3e73a6'), 0.27, height * 0.62, false);
     case 'pull-paper':
-      return flyingPage(makePaper(), 0.2, height * 0.86, true);
+      return flyingPage(makePaper(), 0.2, height + 0.01, true);
     case 'open-lid': {
       const hinge = new Group();
       hinge.name = 'effect-contact-hinge';
       const lid = new Mesh(new BoxGeometry(width * 0.83, 0.034, depth * 0.76), new MeshStandardMaterial({ color: def.placeholder.color }));
       lid.position.z = depth * 0.38;
-      hinge.position.copy(clampMarker(offset(0, height + 0.01, -depth * 0.38), volume, Math.hypot(width * 0.415, depth * 0.76)));
+      // Bản lề ở mép hộp, vùng quét của nắp nằm trong phòng.
+      hinge.position.copy(offset(0, height + 0.01, -depth * 0.38));
       hinge.add(lid);
       helpers.add(hinge);
       const icons = ['@', '↗', '↔'].map((symbol, index) => {
@@ -238,20 +270,26 @@ function prepareEffect(kind: EffectKind, def: RoomObjectDef, object: Group, help
       return (amount) => {
         hinge.quaternion.copy(orientation);
         // Nắp xoay quanh mép sau, các biểu tượng nhô ra sau khi nắp mở.
-        hinge.rotateX(-1.2 * ease(amount / 0.65));
+        hinge.rotateX(-lidOpenAngle * ease(amount / 0.65));
         hinge.visible = amount > 0;
         for (const update of icons) update(ease((amount - 0.25) / 0.75));
       };
     }
     case 'lift-tags': {
       const lift = spinLift(0.31, 0.53);
-      const radius = 0.61;
+      const radius = Math.hypot(width, depth) / 2 + tagFrontGap;
       const start = offset(0, height * 0.65, 0);
-      const centre = clampMarker(offset(0, height * 0.78 + 0.25, 0), volume, radius + 0.24);
       const updateTags = tags.slice(0, 8).map((text, index, all) => {
-        const angle = index * 2 * Math.PI / all.length;
-        const end = centre.clone().add(new Vector3(Math.cos(angle) * radius, 0, Math.sin(angle) * radius));
-        return marker(makeTagSprite(text), start, end);
+        const columns = Math.min(all.length, 4);
+        const row = Math.floor(index / columns);
+        const count = Math.min(columns, all.length - row * columns);
+        const angle = count === 1 ? 0 : tagArcAngle * (2 * (index % columns) / (count - 1) - 1);
+        const end = clampMarker(offset(Math.sin(angle) * radius, height * 0.78 + 0.25 + row * tagRowsGap,
+          Math.cos(angle) * radius), volume, tagBoundsRadius);
+        const tag = makeTagSprite(text);
+        tag.material.depthTest = false;
+        tag.material.depthWrite = false;
+        return marker(tag, start, end);
       });
       return (amount) => {
         lift(amount);
@@ -261,7 +299,7 @@ function prepareEffect(kind: EffectKind, def: RoomObjectDef, object: Group, help
     case 'lift-cup':
       return spinLift(0.41, 1.2);
     case 'lift-screen': {
-      const lift = spinLift(0.28, 0.47);
+      const lift = spinLift(0.28, 0.47, projectLiftPull);
       const light = screen(true);
       return (amount) => { lift(amount); light(amount); };
     }
@@ -308,14 +346,13 @@ function prepareEffect(kind: EffectKind, def: RoomObjectDef, object: Group, help
       glow.name = 'effect-lamp-glow';
       glow.quaternion.copy(orientation);
       glow.position.copy(clampMarker(offset(0, height * 0.57, depth * 0.44), volume, width * 0.25));
-      const light = new PointLight('#ffc983', 0, 2.8, 2);
-      light.name = 'effect-lamp-light';
-      light.position.copy(glow.position);
-      helpers.add(glow, light);
+      const surface = makeLampSurface(object, helpers);
+      cleanup.push(surface.dispose);
+      helpers.add(glow);
       return (amount) => {
         glow.visible = amount > 0;
         material.emissiveIntensity = 1.9 * amount;
-        light.intensity = 9 * amount;
+        surface.update(amount);
       };
     }
   }
@@ -333,6 +370,7 @@ interface PlayingEffect {
   object: Group;
   rest: RestPose;
   helpers: Group;
+  cleanup: Array<() => void>;
   apply: Apply;
   play: ReturnType<typeof deferred>;
   finish?: ReturnType<typeof deferred>;
@@ -342,10 +380,12 @@ interface PlayingEffect {
   returnFrom: number;
 }
 
-export function createEffects({ scene, objects, camera, reduced, requestFrame, sendDuck, tags }: EffectOptions) {
+export function createEffects({ scene, objects, camera, reduced, requestFrame, sendDuck, tags }: EffectOptions): Effects {
   const rests = new Map<string, RestPose>();
   for (const [id, object] of objects) {
-    rests.set(id, { position: object.position.clone(), quaternion: object.quaternion.clone(), scale: object.scale.clone() });
+    rests.set(id, {
+      position: object.position.clone(), rotation: object.rotation.clone(), quaternion: object.quaternion.clone(), scale: object.scale.clone(),
+    });
   }
   let current: PlayingEffect | undefined;
   let disposed = false;
@@ -355,8 +395,11 @@ export function createEffects({ scene, objects, camera, reduced, requestFrame, s
     if (!effect) return;
     current = undefined;
     effect.object.position.copy(effect.rest.position);
-    effect.object.quaternion.copy(effect.rest.quaternion);
+    effect.object.rotation.copy(effect.rest.rotation);
+    // Tránh chuẩn hóa Euler về góc tương đương khi quaternion đã khớp.
+    if (!effect.object.quaternion.equals(effect.rest.quaternion)) effect.object.quaternion.copy(effect.rest.quaternion);
     effect.object.scale.copy(effect.rest.scale);
+    for (const release of effect.cleanup) release();
     disposeHelper(effect.helpers);
     if (effect.kind === 'duck-wave') sendDuck({ type: 'waveDone' });
     effect.play.resolve();
@@ -380,9 +423,10 @@ export function createEffects({ scene, objects, camera, reduced, requestFrame, s
       const kind = EFFECT_FOR[id];
       const helpers = new Group();
       helpers.name = 'room-effect-' + id;
-      const apply = prepareEffect(kind, def, object, helpers, camera, kind === 'lift-tags' ? tags?.(id) ?? [] : []);
+      const cleanup: Array<() => void> = [];
+      const apply = prepareEffect(kind, def, object, helpers, camera, kind === 'lift-tags' ? tags?.(id) ?? [] : [], cleanup);
       const play = deferred();
-      current = { id, kind, object, rest, helpers, apply, play, phase: 'entering', elapsed: 0, amount: 0, returnFrom: 0 };
+      current = { id, kind, object, rest, helpers, cleanup, apply, play, phase: 'entering', elapsed: 0, amount: 0, returnFrom: 0 };
       if (helpers.children.length) scene.add(helpers);
       if (kind === 'duck-wave') sendDuck({ type: 'click' });
       if (reduced()) present(current);
@@ -420,7 +464,9 @@ export function createEffects({ scene, objects, camera, reduced, requestFrame, s
       const effect = current;
       if (!effect) return false;
       if (effect.phase === 'presented') {
-        if (effect.kind === 'duck-wave') effect.apply(1, false);
+        // duck.update chạy trước effects.update mỗi khung, kể cả khi nhánh này trả false.
+        // Giữ góc vẫy và chặn bob nhàn rỗi 0,035 m trong lúc vịt được trình bày.
+        if (effect.kind === 'duck-wave' || effect.kind === 'lamp-on') effect.apply(1, false);
         return false;
       }
       if (Number.isFinite(dt) && dt > 0) effect.elapsed += dt;

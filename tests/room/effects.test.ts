@@ -1,11 +1,12 @@
-import { Box3, BoxGeometry, Group, Mesh, MeshStandardMaterial, PerspectiveCamera, PointLight, Scene, Sprite, Texture, Vector3 } from 'three';
+import { Box3, BoxGeometry, Group, Light, Mesh, MeshStandardMaterial, type Object3D, PerspectiveCamera, Scene, Sprite, Texture, Vector3 } from 'three';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createDuckController } from '../../src/room/duck';
-import { createEffects, EFFECT_FOR } from '../../src/room/effects';
+import { createEffects, EFFECT_FOR, type EffectOptions, type Effects } from '../../src/room/effects';
 import { HOUSE } from '../../src/room/house';
 import { makePlaceholder } from '../../src/room/placeholders';
 import { ROOM_OBJECTS } from '../../src/room/registry';
 import { disposeObject } from '../../src/room/resources';
+import { highlightRoomObject } from '../../src/room/scene';
 
 const constructed = vi.hoisted(() => ({ count: 0 }));
 vi.mock('three', async (importOriginal) => {
@@ -56,7 +57,8 @@ function fixture(ids: string[], reduced = false, tags: readonly string[] = ['Fir
   const requestFrame = vi.fn();
   const sendDuck = vi.fn();
   const motion = { reduced };
-  const effects = createEffects({ scene, objects, camera, requestFrame, sendDuck, reduced: () => motion.reduced, tags: () => tags });
+  const options: EffectOptions = { scene, objects, camera, requestFrame, sendDuck, reduced: () => motion.reduced, tags: () => tags };
+  const effects: Effects = createEffects(options);
   cleanups.push(() => disposeObject(scene), effects.dispose);
   const helpers = () => scene.children.filter((child) => !objects.has(child.name));
   return { effects, scene, camera, objects, requestFrame, sendDuck, motion, helpers };
@@ -95,6 +97,7 @@ describe('room effects', () => {
     for (let t = 100; t <= 800; t += 100) {
       expect(effects.update(100)).toBe(t < 800);
       checkBoundaries();
+      helpers().forEach((helper) => helper.traverse((node) => expect(node).not.toBeInstanceOf(Light)));
     }
     await entering;
     expect(effects.active()).toBe(id);
@@ -201,6 +204,120 @@ describe('room effects', () => {
     expect(cover.rotation.y).toBeLessThan(-Math.PI / 2);
   });
 
+  it('keeps the closed contact lid over the box and sweeps it open at its hinge', async () => {
+    const { effects, objects, helpers } = fixture(['contact']);
+    const play = effects.play('contact');
+    const hinge = helpers()[0].getObjectByName('effect-contact-hinge')!;
+    const box = new Box3().setFromObject(objects.get('contact')!);
+    const lid = new Box3().setFromObject(hinge);
+    for (const axis of ['x', 'z'] as const) {
+      expect(lid.min[axis]).toBeGreaterThanOrEqual(box.min[axis] - 1e-6);
+      expect(lid.max[axis]).toBeLessThanOrEqual(box.max[axis] + 1e-6);
+    }
+    const closed = hinge.quaternion.clone();
+    effects.update(800);
+    await play;
+    expect(hinge.quaternion.angleTo(closed)).toBeGreaterThan(0.9);
+  });
+
+  const skillIds = Object.keys(EFFECT_FOR).filter((id) => EFFECT_FOR[id] === 'lift-tags');
+  it.each(skillIds.flatMap((id) => [4, 8].map((count) => [id, count] as const)))(
+    'presents %s with %i readable tags in front of its lifted body',
+    async (id, count) => {
+      const { effects, objects, helpers } = fixture([id], true, Array.from({ length: count }, (_, i) => 'Tag ' + i));
+      const object = objects.get(id)!;
+      const forward = object.getWorldDirection(new Vector3());
+      await effects.play(id);
+      const bounds = new Box3().setFromObject(object, true);
+      const tags = helpers()[0].children as Sprite[];
+      expect(tags).toHaveLength(count);
+      for (const tag of tags) {
+        const centre = tag.getWorldPosition(new Vector3());
+        expect(bounds.containsPoint(centre), tag.name).toBe(false);
+        expect(centre.clone().sub(object.position).dot(forward), tag.name).toBeGreaterThan(0.4);
+        expect(tag.material.depthTest).toBe(false);
+      }
+    },
+  );
+
+  it.each(['arcade', 'project-classes369', 'project-investor-ai'])('turns on the screen for %s without intersecting a lifted project', async (id) => {
+    const { effects, objects, helpers } = fixture([id], true);
+    const object = objects.get(id)!;
+    const forward = object.getWorldDirection(new Vector3());
+    await effects.play(id);
+    const screen = helpers()[0].getObjectByName('effect-screen')! as Mesh<BoxGeometry, MeshStandardMaterial>;
+    expect(screen.material.emissiveIntensity).toBeGreaterThan(0);
+    if (id !== 'arcade') {
+      expect(screen.getWorldPosition(new Vector3()).sub(object.position).dot(forward)).toBeLessThan(0);
+      expect(new Box3().setFromObject(screen, true).intersectsBox(new Box3().setFromObject(object, true))).toBe(false);
+    }
+  });
+
+  it('pulls the CV page flat from the tray before presenting it to the overview camera', async () => {
+    const { effects, objects, helpers, camera } = fixture(['cv']);
+    const tray = new Box3().setFromObject(objects.get('cv')!, true);
+    const play = effects.play('cv');
+    const page = helpers()[0].getObjectByName('effect-paper')!;
+    const start = page.getWorldPosition(new Vector3());
+    expect(tray.containsPoint(start.clone().setY(tray.max.y))).toBe(true);
+    expect(start.y - tray.max.y).toBeCloseTo(0.01);
+    expect(page.getWorldDirection(new Vector3()).y).toBeGreaterThan(0.9);
+    effects.update(220);
+    expect(page.getWorldPosition(new Vector3()).y).toBeGreaterThan(tray.max.y);
+    effects.update(580);
+    await play;
+    expect(page.getWorldDirection(new Vector3()).dot(camera.position.clone().sub(page.position).normalize())).toBeGreaterThan(0.9);
+  });
+
+  it('pulls the certificate away from the wall and faces its +Z towards the visitor', async () => {
+    const { effects, objects, camera } = fixture(['certificate'], true);
+    const object = objects.get('certificate')!;
+    const start = object.position.clone();
+    camera.position.set(-3.8, 1.5, -0.6);
+    camera.lookAt(start.x, 0.8, start.z);
+    await effects.play('certificate');
+    const center = new Box3().setFromObject(object, true).getCenter(new Vector3());
+    expect(object.position.distanceTo(start)).toBeGreaterThan(0.27);
+    expect(object.getWorldDirection(new Vector3()).dot(camera.position.clone().sub(center).normalize())).toBeGreaterThan(0.9);
+  });
+
+  it('keeps a distant in-room camera outside the 3.5 m book reach', async () => {
+    const distance = fixture(['bookshelf'], true);
+    const overview = fixture(['bookshelf'], true);
+    const object = distance.objects.get('bookshelf')!;
+    const anchor = object.position.clone().add(new Vector3(0, 1.18, 0));
+    distance.camera.position.set(-1.5, 1.45, -2.85);
+    distance.camera.lookAt(anchor);
+    expect(distance.camera.position.distanceTo(anchor)).toBeGreaterThan(4);
+    expect(distance.camera.position.distanceTo(anchor)).toBeLessThan(6);
+    const { bounds } = HOUSE.rooms.find(({ id }) => id === 'duckcy')!;
+    expect(distance.camera.position.z).toBeGreaterThan(bounds.minZ);
+    expect(distance.camera.position.z).toBeLessThan(bounds.maxZ);
+    await distance.effects.play('bookshelf');
+    await overview.effects.play('bookshelf');
+    const book = (root: Object3D) =>
+      root.getObjectByName('effect-book')!.getWorldPosition(new Vector3()).toArray();
+    expect(book(distance.helpers()[0])).toEqual(book(overview.helpers()[0]));
+  });
+
+  it('keeps east-wall tags and all helpers in the room while the camera flies', () => {
+    const id = 'skill-languages';
+    const { effects, objects, helpers, camera } = fixture([id], false, Array.from({ length: 8 }, (_, i) => String(i)));
+    const object = objects.get(id)!;
+    const { bounds } = HOUSE.rooms.find(({ id }) => id === 'skills')!;
+    void effects.play(id);
+    for (let frame = 0; frame <= 50; frame++) {
+      camera.position.set(8.5 - 4 * frame / 50, 12 - 10.45 * frame / 50, frame / 50);
+      camera.lookAt(object.position);
+      effects.update(16);
+      const box = new Box3().setFromObject(object, true).expandByObject(helpers()[0], true);
+      expect(box.max.x).toBeLessThanOrEqual(bounds.maxX - HOUSE.wallThickness / 2 + 1e-6);
+      expect(box.min.z).toBeGreaterThanOrEqual(bounds.minZ + HOUSE.wallThickness / 2 - 1e-6);
+      expect(box.max.z).toBeLessThanOrEqual(bounds.maxZ - HOUSE.wallThickness / 2 + 1e-6);
+      expect(box.max.y).toBeLessThanOrEqual(HOUSE.height);
+    }
+  });
+
   it('snaps to the same presented pose and straight back under reduced motion', async () => {
     const normal = fixture(['project-classes369']);
     const reduced = fixture(['project-classes369'], true);
@@ -269,24 +386,99 @@ describe('room effects', () => {
     expect(helpers()).toEqual([]);
   });
 
-  it('lights the lamp and disposes the light helper and its geometry without changing theme', async () => {
-    const { effects, helpers, objects } = fixture(['theme-lamp'], true);
-    const actual = objects.get('theme-lamp')!.children[0] as Mesh<BoxGeometry, MeshStandardMaterial>;
-    const emissive = actual.material.emissive.getHex();
+  it.each(['finish', 'cancel', 'dispose'] as const)('brightens a clone of the lamp surface and restores it on %s', async (stop) => {
+    const { effects, helpers, objects, scene } = fixture(['theme-lamp'], true);
+    const lamp = objects.get('theme-lamp')!;
+    const actual = lamp.children[0] as Mesh<BoxGeometry, MeshStandardMaterial>;
+    const base = actual.material;
+    const emissive = base.emissive.clone();
+    const intensity = base.emissiveIntensity;
+    const texture = base.map = new Texture();
+    const disposeBase = vi.spyOn(base, 'dispose');
+    const disposeTexture = vi.spyOn(texture, 'dispose');
+    const disposeGeometry = vi.spyOn(actual.geometry, 'dispose');
+    const endHighlight = highlightRoomObject(lamp);
     await effects.play('theme-lamp');
-    let light: PointLight | undefined;
-    let globe: Mesh<BoxGeometry, MeshStandardMaterial> | undefined;
-    helpers()[0].traverse((node) => {
-      if (node instanceof PointLight) light = node;
-      if (node instanceof Mesh && node.material instanceof MeshStandardMaterial) globe = node;
+    endHighlight();
+    effects.update(16);
+    let lit: Mesh<BoxGeometry, MeshStandardMaterial> | undefined;
+    scene.traverse((node) => {
+      expect(node).not.toBeInstanceOf(Light);
+      if (node instanceof Mesh && node.geometry === actual.geometry && node.material !== base && node.visible) lit = node;
     });
-    expect(light?.intensity).toBeGreaterThan(0);
-    expect(globe?.material.emissiveIntensity).toBeGreaterThan(0);
-    const dispose = vi.spyOn(globe!.geometry, 'dispose');
-    effects.dispose();
-    expect(dispose).toHaveBeenCalledOnce();
-    expect(actual.material.emissive.getHex()).toBe(emissive);
+    expect(lit?.material.emissiveIntensity).toBeGreaterThan(intensity);
+    expect(lit?.material.emissive.equals(emissive)).toBe(false);
+    expect(base.emissive.equals(emissive)).toBe(true);
+    expect(base.emissiveIntensity).toBe(intensity);
+    const disposeCopy = vi.spyOn(lit!.material, 'dispose');
+    const glow = helpers()[0].getObjectByName('effect-lamp-glow') as Mesh;
+    const disposeGlow = vi.spyOn(glow.geometry, 'dispose');
+    await effects[stop]();
+    expect(actual.visible).toBe(true);
+    expect(actual.material).toBe(base);
+    expect(disposeCopy).toHaveBeenCalledOnce();
+    expect(disposeGlow).toHaveBeenCalledOnce();
+    expect(disposeGeometry).not.toHaveBeenCalled();
+    expect(disposeBase).not.toHaveBeenCalled();
+    expect(disposeTexture).not.toHaveBeenCalled();
     expect(helpers()).toEqual([]);
+  });
+
+  it.each(['project-sblt-cup', 'project-classes369', 'project-investor-ai', 'theme-lamp'])(
+    'restores the exact authored Euler and quaternion for %s',
+    async (id) => {
+      const { effects, objects } = fixture([id], true, [], (objects) => { objects.get(id)!.rotation.y = Math.PI; });
+      const mesh = objects.get(id)!;
+      const rotation = mesh.rotation.toArray();
+      const rest = pose(mesh);
+      await effects.play(id);
+      await effects.finish();
+      expect(mesh.rotation.toArray()).toEqual(rotation);
+      expect(pose(mesh)).toEqual(rest);
+    },
+  );
+
+  it('moves the lamp lighting to the replacement asset without retaining the old mesh', async () => {
+    const id = 'theme-lamp';
+    const { effects, objects, helpers } = fixture([id], true);
+    const lamp = objects.get(id)!;
+    await effects.play(id);
+    const old = lamp.children[0] as Mesh;
+    const oldSurface = helpers()[0].children.find((node) => node instanceof Mesh && node.geometry === old.geometry) as Mesh<BoxGeometry, MeshStandardMaterial>;
+    const release = vi.spyOn(oldSurface.material, 'dispose');
+    disposeObject(lamp);
+    const model = new Mesh(new BoxGeometry(0.3, 0.5, 0.3), new MeshStandardMaterial());
+    lamp.add(new Group().add(model));
+    effects.update(16);
+    expect(oldSurface.parent).toBeNull();
+    expect(release).toHaveBeenCalledOnce();
+    expect(helpers()[0].children.some((node) => node instanceof Mesh && node.geometry === model.geometry)).toBe(true);
+    await effects.finish();
+    expect(model.visible).toBe(true);
+  });
+
+  it('ignores invalid deltas, accepts a huge update and requests frames for finish and cancel', async () => {
+    const id = 'project-sblt-cup';
+    const { effects, objects, requestFrame } = fixture([id]);
+    const object = objects.get(id)!;
+    const rest = pose(object);
+    const entering = effects.play(id);
+    effects.update(140);
+    const inFlight = pose(object);
+    expect(effects.update(NaN)).toBe(true);
+    expect(effects.update(-1)).toBe(true);
+    expect(pose(object)).toEqual(inFlight);
+    expect(effects.update(1e9)).toBe(false);
+    await entering;
+    expect(object.position.y).toBeGreaterThan(rest.position[1]);
+    requestFrame.mockClear();
+    const leaving = effects.finish();
+    expect(requestFrame).toHaveBeenCalledOnce();
+    requestFrame.mockClear();
+    effects.cancel();
+    expect(requestFrame).toHaveBeenCalledOnce();
+    await leaving;
+    expect(pose(object)).toEqual(rest);
   });
 
   it.each(['bookshelf', 'cv', 'certificate'])('keeps %s inside its room and only flies toward a camera in reach', async (id) => {
@@ -330,7 +522,7 @@ describe('room effects', () => {
     asset.add(new Group().add(mesh));
     object.add(asset);
     asset.updateMatrix();
-  const local = asset.matrix.clone();
+    const local = asset.matrix.clone();
     const rest = pose(object);
     void effects.play('project-sblt-cup');
     effects.update(800);
