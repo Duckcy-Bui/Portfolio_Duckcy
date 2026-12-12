@@ -33,6 +33,8 @@ const height = 2.6;
 const wallThickness = 0.15;
 const halfWall = wallThickness / 2;
 const doorWidth = 1.2;
+const doorInset = 0.425;
+// Dùng để đặt phần tường phía trên ô cửa.
 export const HOUSE_DOOR_HEIGHT = 2.1;
 
 const directions = {
@@ -122,7 +124,7 @@ export const HOUSE: {
 const doorsByWall = new Map(doors.map((door) => [door.wallId, door]));
 const wallSegments = walls.flatMap(({ id, rect }): Rect[] => {
   const door = doorsByWall.get(id);
-  if (!door) return [rect];
+  if (!door) return [{ ...rect }];
   const halfWidth = door.width / 2;
   const [x, z] = door.center;
   // HOUSE giữ tường liền theo ID; va chạm trên mặt sàn dùng hai đoạn hai bên cửa.
@@ -147,6 +149,7 @@ function contains(rect: Rect, x: number, z: number): boolean {
 
 export function roomOf(x: number, z: number): RoomId | null {
   if (wallSegments.some((rect) => contains(rect, x, z))) return null;
+  // Nếu điểm nằm đúng ngưỡng cửa chung, hall đứng đầu nên được chọn.
   return rooms.find(({ bounds }) => contains(bounds, x, z))?.id ?? null;
 }
 
@@ -182,15 +185,25 @@ function segmentIntersects(rect: Rect, x: number, z: number, dx: number, dz: num
 }
 
 const viewClearance = 0.35;
-const polarGrid = Array.from({ length: 10 }, (_, distanceStep) =>
-  Array.from({ length: 13 }, (_, angleStep) => ({ tenths: distanceStep + 10, degrees: (angleStep - 6) * 10 })))
+const minViewTenths = 10;
+const maxViewTenths = 19;
+const preferredViewTenths = 14;
+const maxViewDegrees = 60;
+const viewDegreeStep = 10;
+const polarGrid = Array.from({ length: maxViewTenths - minViewTenths + 1 }, (_, distanceStep) =>
+  Array.from({ length: 2 * maxViewDegrees / viewDegreeStep + 1 }, (_, angleStep) => ({
+    tenths: minViewTenths + distanceStep,
+    degrees: angleStep * viewDegreeStep - maxViewDegrees,
+  })))
   .flat()
-  .sort((a, b) => Math.abs(a.tenths - 14) - Math.abs(b.tenths - 14) || Math.abs(a.degrees) - Math.abs(b.degrees));
+  // Ưu tiên khoảng cách gần 1,4 m rồi góc gần 0°; nếu hòa giữ khoảng cách ngắn và góc âm trước.
+  .sort((a, b) => Math.abs(a.tenths - preferredViewTenths) - Math.abs(b.tenths - preferredViewTenths)
+    || Math.abs(a.degrees) - Math.abs(b.degrees));
 
 export function viewPoint(id: string): { x: number; z: number; yaw: number } {
-  const room = objectRoom(id);
+  const room = roomsByObject.get(id);
   const object = getObject(id);
-  if (!object) throw new Error('Unknown room object: ' + id);
+  if (!room || !object) throw new Error('Unknown room object: ' + id);
   const [x, , z] = object.position;
   for (const { tenths, degrees } of polarGrid) {
     const angle = object.rotationY + degrees * Math.PI / 180;
@@ -207,12 +220,12 @@ export function viewPoint(id: string): { x: number; z: number; yaw: number } {
 }
 
 export function doorPoint(roomId: RoomId): { x: number; z: number; yaw: number } {
+  // Hall có bốn cửa, dùng điểm xuất phát khi không tập trung vào phòng nào.
   if (roomId === 'hall') return { ...HOUSE.spawn };
   const arm = arms.find(({ id }) => id === roomId);
   const door = doors.find(({ between }) => between[1] === roomId);
   if (!arm || !door) throw new Error('Unknown house door for room: ' + roomId);
   const [dx, dz] = directions[arm.side];
   const [x, z] = door.center;
-  const inset = halfWall + viewClearance;
-  return { x: x + dx * inset, z: z + dz * inset, yaw: Math.atan2(0 - dx, 0 - dz) };
+  return { x: x + dx * doorInset, z: z + dz * doorInset, yaw: Math.atan2(0 - dx, 0 - dz) };
 }
