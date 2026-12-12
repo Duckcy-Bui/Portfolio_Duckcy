@@ -8,6 +8,41 @@ import { ROOM_OBJECTS } from '../../src/room/registry';
 const privateKeys = ['phone', 'telephone', 'dateOfBirth', 'location'] as const;
 
 describe('buildRoomContent', () => {
+  it('fills facts and sections from each project, experience, certificate and skill group', () => {
+    const panels = buildRoomContent();
+    const matches = (id: string, facts: Array<{ label: string; value: string }>, sections: Array<{ heading: string; items: string[] }>) => {
+      // Chỉ ghi kết quả để lỗi ánh xạ không in nội dung ngoài danh sách cho phép.
+      expect(JSON.stringify(panels[id].facts) === JSON.stringify(facts), id + ' facts').toBe(true);
+      expect(JSON.stringify(panels[id].sections) === JSON.stringify(sections), id + ' sections').toBe(true);
+    };
+    for (const { slug, category, role, period, stack } of projects) {
+      matches(`project-${slug}`, [
+        { label: 'Category', value: category }, { label: 'Role', value: role }, { label: 'Period', value: period },
+      ], [{ heading: 'Tech stack', items: stack }]);
+    }
+    for (const [index, { role, period, location, category, description }] of experiences.entries()) {
+      const { id } = ROOM_OBJECTS.find(({ sourceRef }) => sourceRef === `experience:${index}`)!;
+      matches(id, [
+        { label: 'Role', value: role }, { label: 'Period', value: period },
+        { label: 'Location', value: location }, { label: 'Category', value: category },
+      ], [{ heading: 'Description', items: [description] }]);
+    }
+    const { issuer, issued, skills } = certificates[0];
+    matches('certificate', [{ label: 'Issuer', value: issuer }, { label: 'Issued', value: issued }], [
+      { heading: 'Skills', items: skills },
+    ]);
+    for (const { id: groupId, description, items } of skillGroups) {
+      const { id } = ROOM_OBJECTS.find(({ sourceRef }) => sourceRef === `skills:${groupId}`)!;
+      const names = items.map(({ name }) => name);
+      matches(id, [{ label: 'Description', value: description }], [{ heading: 'Skills', items: names }]);
+      expect(JSON.stringify(panels[id].tags) === JSON.stringify(names), id + ' effect tags').toBe(true);
+    }
+    for (const id of ['duck', 'bookshelf', 'contact', 'cv', 'arcade', 'theme-lamp']) {
+      expect(panels[id].facts, id).toBeUndefined();
+      expect(panels[id].sections, id).toBeUndefined();
+    }
+  });
+
   it('provides one panel per object with its 2D route', () => {
     const panels = buildRoomContent();
     const routes: Record<string, string> = {

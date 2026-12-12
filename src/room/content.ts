@@ -35,10 +35,13 @@ function buildPanel({ label, sourceRef }: RoomObjectDef): Omit<PanelContent, 'id
     case 'skills': {
       const group = skillGroups.find(({ id }) => id === key);
       if (!group) break;
+      const names = group.items.map(({ name }) => name);
       return {
         title: group.name,
-        paragraphs: [group.description],
-        tags: group.items.map(({ name }) => name),
+        paragraphs: [],
+        facts: [{ label: 'Description', value: group.description }],
+        sections: [{ heading: 'Skills', items: names }],
+        tags: names,
         links: [],
         twoDHref: '/skills/',
       };
@@ -48,8 +51,13 @@ function buildPanel({ label, sourceRef }: RoomObjectDef): Omit<PanelContent, 'id
       if (!project) break;
       return {
         title: project.name,
-        subtitle: project.category,
-        paragraphs: [project.summary, `${project.role} · ${project.period}`],
+        paragraphs: [project.summary],
+        facts: [
+          { label: 'Category', value: project.category },
+          { label: 'Role', value: project.role },
+          { label: 'Period', value: project.period },
+        ],
+        sections: [{ heading: 'Tech stack', items: [...project.stack] }],
         tags: [...project.stack],
         links: [{ label: 'GitHub', href: project.github, external: true }],
         twoDHref: `/projects/${key}/`,
@@ -60,8 +68,14 @@ function buildPanel({ label, sourceRef }: RoomObjectDef): Omit<PanelContent, 'id
       if (!experience) break;
       return {
         title: experience.organization,
-        subtitle: experience.role,
-        paragraphs: [experience.description, `${experience.period} · ${experience.location}`],
+        paragraphs: [],
+        facts: [
+          { label: 'Role', value: experience.role },
+          { label: 'Period', value: experience.period },
+          { label: 'Location', value: experience.location },
+          { label: 'Category', value: experience.category },
+        ],
+        sections: [{ heading: 'Description', items: [experience.description] }],
         tags: [experience.category],
         links: [],
         twoDHref: '/experience/',
@@ -72,8 +86,12 @@ function buildPanel({ label, sourceRef }: RoomObjectDef): Omit<PanelContent, 'id
       if (!certificate) break;
       return {
         title: certificate.title,
-        subtitle: `${certificate.issuer} · ${certificate.issued}`,
         paragraphs: [certificate.description],
+        facts: [
+          { label: 'Issuer', value: certificate.issuer },
+          { label: 'Issued', value: certificate.issued },
+        ],
+        sections: [{ heading: 'Skills', items: [...certificate.skills] }],
         tags: [...certificate.skills],
         links: [{ label: 'View credential', href: certificate.url, external: true }],
         twoDHref: '/certificate/',

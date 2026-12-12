@@ -104,6 +104,51 @@ describe('room panel', () => {
     });
   });
 
+  it('renders facts as a definition list, details as named sections and repeated tags only once', () => {
+    const { panel } = panelFixture();
+    const id = 'project-sblt-cup';
+    const data = content[id];
+    panel.open(id);
+    const body = element('room-panel-body');
+    const facts = body.querySelector('dl');
+    expect(facts).not.toBeNull();
+    expect([...facts!.children].map((node) => [node.localName, node.textContent])).toEqual(
+      data.facts!.flatMap(({ label, value }) => [['dt', label], ['dd', value]]),
+    );
+    const stack = body.querySelector('section');
+    expect(stack?.querySelector('h3')?.textContent).toBe('Tech stack');
+    expect([...stack!.querySelectorAll('ul > li')].map((item) => item.textContent)).toEqual(data.sections![0].items);
+    expect(body.querySelector('.room-panel-tags')).toBeNull();
+    expect(element('room-panel-links').querySelector('a')?.textContent).toBe('GitHub');
+
+    panel.open('exp-utc');
+    expect(body.querySelector('section h3')?.textContent).toBe('Description');
+    expect(body.querySelector('.room-panel-tags')).toBeNull();
+    panel.open('duck');
+    expect(body.querySelector('dl, section')).toBeNull();
+    expect(body.querySelector('.room-panel-tags')).not.toBeNull();
+  });
+
+  it('treats fact values and list items as text and resets panel scroll on each open', () => {
+    const raw = '<img src="fixture" onerror="alert(1)">';
+    const panel = createPanel(element('room-root'), {
+      duck: { ...content.duck, facts: [{ label: raw, value: raw }], sections: [{ heading: raw, items: [raw] }] },
+      cv: content.cv,
+    }, { onClose: vi.fn() });
+    cleanups.push(panel.dispose);
+    panel.open('duck');
+    const body = element('room-panel-body');
+    expect(body.querySelector('img')).toBeNull();
+    expect(body.querySelector('dt')?.textContent).toBe(raw);
+    expect(body.querySelector('dd')?.textContent).toBe(raw);
+    expect(body.querySelector('h3')?.textContent).toBe(raw);
+    expect(body.querySelector('section li')?.textContent).toBe(raw);
+    element('room-panel').scrollTop = 400;
+    panel.open('cv');
+    expect(element('room-panel').scrollTop).toBe(0);
+    expect(document.activeElement).toBe(element('room-panel-title'));
+  });
+
   it.each(['Escape', 'Close'])('returns focus to the invoking element on %s', (method) => {
     const { panel, onClose } = panelFixture();
     const opener = element<HTMLButtonElement>('opener');

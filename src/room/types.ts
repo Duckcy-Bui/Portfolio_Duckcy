@@ -17,6 +17,8 @@ export interface PanelContent {
   subtitle?: string;
   paragraphs: string[];
   tags?: string[];
+  facts?: Array<{ label: string; value: string }>;
+  sections?: Array<{ heading: string; items: string[] }>;
   links: PanelLink[];
   twoDHref: string;
   twoDLabel: string;

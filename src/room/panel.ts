@@ -11,6 +11,16 @@ export const THEME_KEYS = [
   ['sunset', 'Than hồng hoàng hôn'],
 ] as const satisfies readonly (readonly [ThemeKey, string])[];
 
+function renderList(doc: Document, texts: string[]): HTMLUListElement {
+  const list = doc.createElement('ul');
+  for (const text of texts) {
+    const item = doc.createElement('li');
+    item.textContent = text;
+    list.append(item);
+  }
+  return list;
+}
+
 function renderBody(body: HTMLElement, panel: PanelContent): void {
   const doc = body.ownerDocument;
   body.replaceChildren();
@@ -20,16 +30,38 @@ function renderBody(body: HTMLElement, panel: PanelContent): void {
     paragraph.textContent = text;
     body.append(paragraph);
   }
-  if (!panel.tags?.length) return;
+  if (panel.facts?.length) {
+    const facts = doc.createElement('dl');
+    facts.className = 'room-panel-facts';
+    for (const { label, value } of panel.facts) {
+      const term = doc.createElement('dt');
+      term.textContent = label;
+      const definition = doc.createElement('dd');
+      definition.textContent = value;
+      facts.append(term, definition);
+    }
+    body.append(facts);
+  }
+  for (const { heading, items } of panel.sections ?? []) {
+    const section = doc.createElement('section');
+    section.className = 'room-panel-section';
+    const title = doc.createElement('h3');
+    title.textContent = heading;
+    section.append(title, renderList(doc, items));
+    body.append(section);
+  }
 
-  const tags = doc.createElement('ul');
+  // Giữ tags cho hiệu ứng nhưng không đọc lại nội dung đã có trong bảng.
+  if (!panel.tags?.length) return;
+  const shown = new Set([
+    ...(panel.facts ?? []).map(({ value }) => value),
+    ...(panel.sections ?? []).flatMap(({ items }) => items),
+  ]);
+  const remaining = panel.tags.filter((tag) => !shown.has(tag));
+  if (!remaining.length) return;
+  const tags = renderList(doc, remaining);
   tags.className = 'room-panel-tags';
   tags.setAttribute('role', 'list');
-  for (const tag of panel.tags) {
-    const item = doc.createElement('li');
-    item.textContent = tag;
-    tags.append(item);
-  }
   body.append(tags);
 }
 
