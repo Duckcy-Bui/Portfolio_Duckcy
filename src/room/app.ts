@@ -1,13 +1,18 @@
-import { Box3, Vector3, WebGLRenderer } from 'three';
+import { WebGLRenderer } from 'three';
+import { bindRoomUi } from './a11y';
 import { createCameraRig } from './camera';
 import { qualityProfile } from './gate';
 import { motionReduced, onMotionChange } from './motion';
-import { applyThemeScene, createScene, disposeScene } from './scene';
+import { createPicker } from './picking';
+import { getObject } from './registry';
+import { applyThemeScene, createScene, disposeScene, highlightRoomObject } from './scene';
+import { createScreenPicker } from './screen-picking';
 import { themeScene } from './theme-scene';
 import type { PanelContent } from './types';
 
 interface RoomTestHook {
   screenPoint(id: string): { x: number; y: number } | null;
+  firstHitAt(x: number, y: number): string | null;
   cameraPose(): { position: [number, number, number]; target: [number, number, number] };
   frames(): number;
 }
@@ -16,7 +21,11 @@ declare global {
   interface Window { __room?: RoomTestHook }
 }
 
-export async function mountRoom(root: HTMLElement, _content: Record<string, PanelContent>): Promise<{ dispose(): void }> {
+export async function mountRoom(
+  root: HTMLElement,
+  content: Record<string, PanelContent>,
+  sharedUi?: ReturnType<typeof bindRoomUi>,
+): Promise<{ dispose(): void }> {
   const doc = root.ownerDocument;
   const win = doc.defaultView;
   const stage = root.querySelector<HTMLElement>('#room-stage');
@@ -67,6 +76,51 @@ export async function mountRoom(root: HTMLElement, _content: Record<string, Pane
     cleanups.push(() => rig.dispose());
     cleanups.push(onMotionChange((reduced) => rig.setReduced(reduced), doc, win));
 
+    const ui = sharedUi ?? bindRoomUi(root, content);
+    if (!sharedUi) cleanups.push(ui.dispose);
+    const label = stage.querySelector<HTMLElement>('#room-hover-label');
+    let hovered: string | null = null;
+    let focused: string | null = null;
+    let highlighted: string | null = null;
+    let restoreHighlight: (() => void) | undefined;
+    const clearHighlight = () => {
+      restoreHighlight?.();
+      restoreHighlight = undefined;
+      highlighted = null;
+      if (label) label.hidden = true;
+    };
+    const updateHighlight = () => {
+      const id = focused ?? hovered;
+      if (id === highlighted) return;
+      clearHighlight();
+      if (!id) return;
+      const object = parts.objects.get(id);
+      if (!object) return;
+      restoreHighlight = highlightRoomObject(object);
+      highlighted = id;
+      if (label) {
+        label.textContent = getObject(id)?.label ?? '';
+        label.hidden = !label.textContent;
+      }
+    };
+    cleanups.push(clearHighlight);
+
+    const flyTo = (id: string | null) => {
+      void rig.flyTo(id).catch((error) => console.warn('room: không đổi được góc nhìn', error));
+    };
+    cleanups.push(ui.connect({
+      onActivate: flyTo,
+      onClose: () => flyTo(null),
+      onFocus: (id) => { focused = id; updateHighlight(); },
+      onBlur: () => { focused = null; updateHighlight(); },
+    }));
+    const pickingRoots = [...parts.objects.values()];
+    cleanups.push(createPicker({
+      canvas, camera, roots: pickingRoots, onSelect: ui.open,
+      onHover: (id) => { hovered = id; updateHighlight(); },
+      onMiss: () => { if (ui.isOpen()) ui.close(); else flyTo(null); },
+    }).dispose);
+
     const resize = () => {
       const width = Math.max(1, stage.clientWidth);
       const height = Math.max(1, stage.clientHeight);
@@ -89,7 +143,11 @@ export async function mountRoom(root: HTMLElement, _content: Record<string, Pane
       cleanups.push(() => observer.disconnect());
       observer.observe(stage);
     }
-    listen(doc, 'portfolio:themechange', () => applyThemeScene(parts, currentTheme()));
+    listen(doc, 'portfolio:themechange', () => {
+      clearHighlight();
+      applyThemeScene(parts, currentTheme());
+      updateHighlight();
+    });
     listen(canvas, 'webglcontextlost', (event) => {
       event.preventDefault();
       dispose();
@@ -126,15 +184,10 @@ export async function mountRoom(root: HTMLElement, _content: Record<string, Pane
     bodyObserver.observe(doc.body, { attributeFilter: ['class'] });
 
     if (new URLSearchParams(win.location.search).has('room-test')) {
+      const testPicker = createScreenPicker(canvas, camera, parts.objects, pickingRoots);
       const hook: RoomTestHook = {
-        screenPoint(id) {
-          const object = parts.objects.get(id);
-          if (!object || disposed) return null;
-          camera.updateMatrixWorld();
-          const point = new Box3().setFromObject(object).getCenter(new Vector3()).project(camera);
-          const rect = canvas.getBoundingClientRect();
-          return { x: rect.left + (point.x + 1) * rect.width / 2, y: rect.top + (1 - point.y) * rect.height / 2 };
-        },
+        screenPoint: (id) => disposed ? null : testPicker.screenPoint(id),
+        firstHitAt: (x, y) => disposed ? null : testPicker.firstHitAt(x, y),
         cameraPose: () => ({ position: camera.position.toArray(), target: rig.controls.target.toArray() }),
         frames: () => frames,
       };

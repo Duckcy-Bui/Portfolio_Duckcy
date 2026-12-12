@@ -1,4 +1,7 @@
+import AxeBuilder from '@axe-core/playwright';
 import { expect, test, type Locator, type Page } from '@playwright/test';
+import { buildRoomContent } from '../../src/room/content';
+import { ROOM_OBJECTS } from '../../src/room/registry';
 
 test.use({
   launchOptions: {
@@ -33,9 +36,128 @@ test('renders the 3D room and keeps all 17 list entries in the DOM', async ({ pa
   await expect(page.locator('#room-root')).toHaveAttribute('data-room-ready', 'true');
   const canvas = page.locator('#room-canvas');
   await expect(canvas).toBeVisible();
+  await expect(canvas).toHaveAttribute('aria-hidden', 'true');
+  await expect(canvas).not.toHaveAttribute('tabindex', /.+/);
   expect((await sampleCanvas(page, canvas)).colours).toBeGreaterThan(3);
   await expect(page.locator('#room-list > li')).toHaveCount(17);
   expect(await page.evaluate(() => Object.hasOwn(window, '__room'))).toBe(false);
+});
+
+async function openTestRoom(page: Page) {
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  await page.goto('/room/?room-test');
+  await expect(page.locator('#room-root')).toHaveAttribute('data-room-ready', 'true');
+}
+
+async function pickObject(page: Page, id: string) {
+  // Ổn định cuộn trước khi tính điểm, kể cả khi focus đang mở rộng danh sách đồ vật.
+  await page.evaluate(() => window.scrollTo({ top: 0, behavior: 'instant' }));
+  await page.locator('#room-canvas').scrollIntoViewIfNeeded();
+  const { point, firstHit } = await page.evaluate((roomId) => {
+    const room = window.__room!;
+    const point = room.screenPoint(roomId);
+    return { point, firstHit: point && room.firstHitAt(point.x, point.y) };
+  }, id);
+  expect(point, id).not.toBeNull();
+  expect(Number.isFinite(point!.x) && Number.isFinite(point!.y), id).toBe(true);
+  expect(firstHit, id).toBe(id);
+  await page.mouse.click(point!.x, point!.y);
+}
+
+type CameraPose = ReturnType<NonNullable<Window['__room']>['cameraPose']>;
+
+function expectPose(actual: CameraPose, expected: CameraPose) {
+  actual.position.forEach((coordinate, index) => expect(coordinate).toBeCloseTo(expected.position[index], 6));
+  actual.target.forEach((coordinate, index) => expect(coordinate).toBeCloseTo(expected.target[index], 6));
+}
+
+test('picks all 17 objects with reduced motion and returns to overview on Escape', async ({ page }) => {
+  await openTestRoom(page);
+  const overview = await page.evaluate(() => window.__room!.cameraPose());
+  const panel = page.locator('#room-panel');
+  const content = buildRoomContent();
+
+  for (const { id, position: [x, y, z], size: [, height] } of ROOM_OBJECTS) {
+    await pickObject(page, id);
+    await expect(panel.getByRole('heading', { name: content[id].title, exact: true })).toBeFocused();
+    await expect(panel.getByRole('link', { name: 'Xem bản 2D' })).toHaveAttribute('href', content[id].twoDHref);
+    const pose = await page.evaluate(() => window.__room!.cameraPose());
+    expect(pose, id).not.toEqual(overview);
+    const target = [x, y + height / 2, z];
+    pose.target.forEach((coordinate, index) => expect(coordinate).toBeCloseTo(target[index], 6));
+    const afterFrame = await page.evaluate(() => new Promise<CameraPose>((resolve) => {
+      requestAnimationFrame(() => resolve(window.__room!.cameraPose()));
+    }));
+    expectPose(afterFrame, pose);
+    await page.keyboard.press('Escape');
+    await expect(panel).toBeHidden();
+    expectPose(await page.evaluate(() => window.__room!.cameraPose()), overview);
+  }
+});
+
+test('supports Tab and Enter and keeps the room still while typing in chat', async ({ page }) => {
+  await openTestRoom(page);
+  await page.getByRole('link', { name: 'Back to the 2D site' }).focus();
+  await page.keyboard.press('Tab');
+  const duck = page.locator('#room-list button[data-room-id="duck"]');
+  await expect(duck).toBeFocused();
+  await expect(page.locator('#room-hover-label')).toHaveText('Duckcy');
+  await page.keyboard.press('Enter');
+  const panel = page.locator('#room-panel');
+  await expect(panel.getByRole('heading', { name: 'Duckcy' })).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(panel).toBeHidden();
+  await expect(duck).toBeFocused();
+
+  await page.keyboard.press('Space');
+  await panel.getByRole('button', { name: 'Chat', exact: true }).click();
+  const input = page.locator('#chatbot-input');
+  await expect(input).toBeFocused();
+  const pose = await page.evaluate(() => window.__room!.cameraPose());
+  await page.keyboard.press('ArrowLeft');
+  await page.keyboard.type('wasd');
+  await expect(input).toHaveValue('wasd');
+  expectPose(await page.evaluate(() => window.__room!.cameraPose()), pose);
+});
+
+test('keeps the arcade panel open and pauses frames during the game', async ({ page }) => {
+  await openTestRoom(page);
+  await pickObject(page, 'arcade');
+  const panel = page.locator('#room-panel');
+  const play = panel.getByRole('button', { name: 'Play Game' });
+  await play.click();
+  await expect(page.locator('body')).toHaveClass(/\bcr-game-open\b/);
+  await expect(panel).toBeVisible();
+  await expect(panel.locator('#room-panel-title')).toHaveText('Cloud Rescue');
+  const close = page.locator('#cloud-rescue-root .cr-close');
+  await expect(close).toBeVisible();
+  const paused = await page.evaluate(() => window.__room!.frames());
+  await page.evaluate(() => new Promise<void>((resolve) => {
+    let count = 0;
+    const step = () => {
+      if (++count >= 8) resolve();
+      else requestAnimationFrame(step);
+    };
+    requestAnimationFrame(step);
+  }));
+  expect(await page.evaluate(() => window.__room!.frames())).toBe(paused);
+
+  await close.click();
+  await expect(page.locator('body')).not.toHaveClass(/\bcr-game-open\b/);
+  await expect(panel).toBeVisible();
+  await expect(play).toBeFocused();
+  await expect.poll(() => page.evaluate(() => window.__room!.frames())).toBeGreaterThan(paused);
+});
+
+test('the 3D room and open theme panel have no serious or critical Axe violations', async ({ page }) => {
+  await openTestRoom(page);
+  await pickObject(page, 'theme-lamp');
+  const panel = page.getByRole('region', { name: 'Change theme' });
+  await expect(panel).toBeVisible();
+  await panel.getByRole('button', { name: 'Đại dương sâu' }).click();
+  await expect(page.locator('html')).toHaveAttribute('data-theme', 'ocean');
+  const { violations } = await new AxeBuilder({ page }).analyze();
+  expect(violations.filter(({ impact }) => impact === 'serious' || impact === 'critical')).toEqual([]);
 });
 
 test('applies the stored theme and updates the scene through the header picker', async ({ page }) => {

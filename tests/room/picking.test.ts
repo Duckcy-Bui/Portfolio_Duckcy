@@ -1,0 +1,147 @@
+import { Box3, Group, Mesh, MeshStandardMaterial, Object3D, PerspectiveCamera, Vector3 } from 'three';
+import { describe, expect, it, vi } from 'vitest';
+import { createCameraRig } from '../../src/room/camera';
+import { createPicker, idFromObject } from '../../src/room/picking';
+import { createScene, disposeScene, highlightRoomObject } from '../../src/room/scene';
+import { themeScene } from '../../src/room/theme-scene';
+
+describe('room picking', () => {
+  it('finds the nearest room id through nested groups', () => {
+    const root = new Group();
+    const group = new Group();
+    const object = new Object3D();
+    root.userData.roomId = 'duck';
+    root.add(group);
+    group.add(object);
+
+    expect(idFromObject(object)).toBe('duck');
+    group.userData.roomId = 'arcade';
+    expect(idFromObject(object)).toBe('arcade');
+    expect(idFromObject(new Object3D())).toBeNull();
+  });
+
+  function setup() {
+    const canvas = document.createElement('canvas');
+    const object = new Object3D();
+    object.userData.roomId = 'duck';
+    const raycast = vi.fn<() => Object3D | null>(() => object);
+    const onSelect = vi.fn();
+    const onHover = vi.fn();
+    const onMiss = vi.fn();
+    const picker = createPicker({
+      canvas, camera: new PerspectiveCamera(), roots: [object], raycast, onSelect, onHover, onMiss,
+    });
+    const pointer = (type: string, x: number, time: number, pointerType = 'mouse') => {
+      const event = new MouseEvent(type, { clientX: x, clientY: 20, button: 0 });
+      Object.defineProperties(event, {
+        pointerId: { value: 1 }, pointerType: { value: pointerType }, timeStamp: { value: time },
+      });
+      canvas.dispatchEvent(event);
+    };
+    return { picker, pointer, onSelect, onHover, onMiss, raycast };
+  }
+
+  it('selects on a short mouse click and a touch tap, even at the inclusive limits', () => {
+    const { picker, pointer, onSelect } = setup();
+    pointer('pointerdown', 20, 0);
+    pointer('pointerup', 25, 250);
+    pointer('pointerdown', 20, 300, 'touch');
+    pointer('pointerup', 20, 350, 'touch');
+
+    expect(onSelect.mock.calls).toEqual([['duck'], ['duck']]);
+    picker.dispose();
+  });
+
+  it('rejects a drag, a drag back to the origin, a long press, and a cancelled tap', () => {
+    const { picker, pointer, onSelect, onMiss } = setup();
+    pointer('pointerdown', 20, 0);
+    pointer('pointerup', 26, 50);
+    pointer('pointerdown', 20, 100);
+    pointer('pointermove', 26, 120);
+    pointer('pointerup', 20, 150);
+    pointer('pointerdown', 20, 200);
+    pointer('pointerup', 20, 451);
+    pointer('pointerdown', 20, 600);
+    pointer('pointercancel', 20, 610);
+    pointer('pointerup', 20, 620);
+
+    expect(onSelect).not.toHaveBeenCalled();
+    expect(onMiss).not.toHaveBeenCalled();
+    picker.dispose();
+  });
+
+  it('reports hover transitions and empty clicks and removes listeners on dispose', () => {
+    const { picker, pointer, onHover, onSelect, onMiss, raycast } = setup();
+    pointer('pointermove', 20, 0);
+    pointer('pointermove', 21, 1);
+    pointer('pointerleave', 21, 2);
+    expect(onHover.mock.calls).toEqual([['duck'], [null]]);
+
+    raycast.mockReturnValue(null);
+    pointer('pointerdown', 20, 20);
+    pointer('pointerup', 20, 30);
+    expect(onMiss).toHaveBeenCalledTimes(1);
+
+    picker.dispose();
+    pointer('pointermove', 20, 40);
+    pointer('pointerdown', 20, 50);
+    pointer('pointerup', 20, 60);
+    expect(onHover).toHaveBeenCalledTimes(2);
+    expect(onMiss).toHaveBeenCalledTimes(1);
+    expect(onSelect).not.toHaveBeenCalled();
+  });
+
+  it.each([352, 1100])('picks every real prop at its projected centre on a %i px wide canvas', (width) => {
+    const { camera, scene, objects } = createScene({ quality: { pixelRatioMax: 1.5, shadows: false }, theme: themeScene('dark') });
+    const canvas = document.createElement('canvas');
+    const rect = new DOMRect(20, 60, width, 550);
+    canvas.getBoundingClientRect = () => rect;
+    canvas.setPointerCapture = () => {};
+    canvas.releasePointerCapture = () => {};
+    const rig = createCameraRig(camera, canvas, true);
+    camera.aspect = rect.width / rect.height;
+    camera.zoom = Math.min(1, camera.aspect);
+    camera.updateProjectionMatrix();
+    camera.updateMatrixWorld();
+    scene.updateMatrixWorld(true);
+    const onSelect = vi.fn();
+    const picker = createPicker({ canvas, camera, roots: [...objects.values()], onSelect, onHover: vi.fn() });
+    try {
+      for (const [id, object] of objects) {
+        const projected = new Box3().setFromObject(object).getCenter(new Vector3()).project(camera);
+        const clientX = Math.round(rect.left + (projected.x + 1) * rect.width / 2);
+        const clientY = Math.round(rect.top + (1 - projected.y) * rect.height / 2);
+        for (const type of ['pointerdown', 'pointerup']) {
+          canvas.dispatchEvent(new MouseEvent(type, { clientX, clientY, button: 0 }));
+        }
+        expect(onSelect, id).toHaveBeenLastCalledWith(id);
+      }
+      expect(onSelect).toHaveBeenCalledTimes(17);
+    } finally {
+      picker.dispose();
+      rig.dispose();
+      disposeScene(scene);
+    }
+  });
+
+  it('restores the original emissive material after highlighting a shared mesh', () => {
+    const material = new MeshStandardMaterial({ color: '#e6aa45' });
+    const selected = new Mesh(undefined, material);
+    const other = new Mesh(undefined, material);
+    const root = new Group().add(selected);
+    const restore = highlightRoomObject(root);
+    const clone = selected.material;
+    const dispose = vi.spyOn(clone, 'dispose');
+
+    expect(clone).not.toBe(material);
+    expect(clone.emissive.getHex()).not.toBe(material.emissive.getHex());
+    expect(other.material).toBe(material);
+    restore();
+    expect(selected.material).toBe(material);
+    expect(material.emissive.getHex()).toBe(0);
+    expect(dispose).toHaveBeenCalledTimes(1);
+    selected.geometry.dispose();
+    other.geometry.dispose();
+    material.dispose();
+  });
+});

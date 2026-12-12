@@ -18,6 +18,10 @@ export function setTheme(value: ThemeKeyLike): void {
   themeSetter?.(value);
 }
 
+export function isThemeReady(documentRef: Document = document): boolean {
+  return themeSetter !== null && activeSites.has(documentRef);
+}
+
 export function readStorage(windowRef: Window, kind: 'localStorage' | 'sessionStorage', key: string): string | null {
   try { return windowRef[kind].getItem(key); } catch { return null; }
 }

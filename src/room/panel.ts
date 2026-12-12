@@ -1,0 +1,159 @@
+import { isThemeReady, setTheme } from '../scripts/site';
+import { getObject } from './registry';
+import type { PanelContent, PanelLink, ThemeKey } from './types';
+
+export const THEME_KEYS = [
+  ['dark', 'Không gian vũ trụ'],
+  ['light', 'Ánh sáng ban ngày'],
+  ['forest', 'Trạm điều khiển trong rừng'],
+  ['ocean', 'Đại dương sâu'],
+  ['sunset', 'Than hồng hoàng hôn'],
+] as const satisfies readonly (readonly [ThemeKey, string])[];
+
+function renderBody(body: HTMLElement, panel: PanelContent): void {
+  const doc = body.ownerDocument;
+  body.replaceChildren();
+  const paragraphs = panel.subtitle ? [panel.subtitle, ...panel.paragraphs] : panel.paragraphs;
+  for (const text of paragraphs) {
+    const paragraph = doc.createElement('p');
+    paragraph.textContent = text;
+    body.append(paragraph);
+  }
+  if (!panel.tags?.length) return;
+
+  const tags = doc.createElement('ul');
+  tags.className = 'room-panel-tags';
+  tags.setAttribute('role', 'list');
+  for (const tag of panel.tags) {
+    const item = doc.createElement('li');
+    item.textContent = tag;
+    tags.append(item);
+  }
+  body.append(tags);
+}
+
+function renderLinks(links: HTMLElement, panel: PanelContent): void {
+  const panelLinks: PanelLink[] = [...panel.links, { label: panel.twoDLabel, href: panel.twoDHref }];
+  links.replaceChildren(...panelLinks.map(({ label, href, external }) => {
+    const link = links.ownerDocument.createElement('a');
+    link.href = href;
+    link.textContent = label;
+    if (external) {
+      link.target = '_blank';
+      link.rel = 'noopener';
+    }
+    return link;
+  }));
+}
+
+interface PanelController {
+  open(id: string, opener?: HTMLElement): void;
+  close(): void;
+  isOpen(): boolean;
+  dispose(): void;
+}
+
+export function createPanel(root: HTMLElement, content: Record<string, PanelContent>, hooks: { onClose(): void }): PanelController {
+  const doc = root.ownerDocument;
+  const panel = root.querySelector<HTMLElement>('#room-panel');
+  const title = panel?.querySelector<HTMLElement>('#room-panel-title');
+  const body = panel?.querySelector<HTMLElement>('#room-panel-body');
+  const links = panel?.querySelector<HTMLElement>('#room-panel-links');
+  const actions = panel?.querySelector<HTMLElement>('#room-panel-actions');
+  const closeButton = panel?.querySelector<HTMLButtonElement>('#room-panel-close');
+  const gameSlot = panel?.querySelector<HTMLElement>('#room-game-slot');
+  if (!panel || !title || !body || !links || !closeButton || !gameSlot) {
+    return { open: () => {}, close: () => {}, isOpen: () => false, dispose: () => {} };
+  }
+
+  let trigger: HTMLElement | undefined;
+  const setExpanded = (expanded: boolean) => {
+    if (trigger?.hasAttribute('data-room-id')) trigger.setAttribute('aria-expanded', String(expanded));
+  };
+  let themeButtons: HTMLButtonElement[] = [];
+  const syncTheme = () => {
+    const ready = isThemeReady(doc);
+    for (const button of themeButtons) {
+      button.disabled = !ready;
+      button.setAttribute('aria-pressed', String(button.dataset.roomTheme === doc.documentElement.dataset.theme));
+    }
+  };
+  // Lần phát sự kiện đầu nằm trong initSite, trước khi setter được gắn.
+  const onThemeChange = () => queueMicrotask(syncTheme);
+  const clearActions = () => {
+    doc.removeEventListener('portfolio:themechange', onThemeChange);
+    themeButtons = [];
+    actions?.replaceChildren();
+  };
+  const makeAction = (label: string, click: () => void) => {
+    const button = doc.createElement('button');
+    button.type = 'button';
+    button.textContent = label;
+    button.addEventListener('click', click);
+    actions?.append(button);
+    return button;
+  };
+  const hide = () => {
+    panel.hidden = true;
+    gameSlot.hidden = true;
+    clearActions();
+    setExpanded(false);
+  };
+  const close = () => {
+    if (panel.hidden) return;
+    hide();
+    const opener = trigger;
+    trigger = undefined;
+    opener?.focus();
+    hooks.onClose();
+  };
+  const onKeyDown = (event: KeyboardEvent) => {
+    if (event.key === 'Escape' && !event.defaultPrevented) {
+      event.preventDefault();
+      close();
+    }
+  };
+  closeButton.addEventListener('click', close);
+  panel.addEventListener('keydown', onKeyDown);
+
+  return {
+    open(id: string, opener?: HTMLElement) {
+      if (!Object.hasOwn(content, id)) return;
+      const data = content[id];
+      const kind = getObject(id)?.kind;
+      clearActions();
+      setExpanded(false);
+      const active = doc.activeElement;
+      trigger = opener ?? (active instanceof HTMLElement && !panel.contains(active) ? active : trigger);
+      setExpanded(true);
+      title.textContent = data.title;
+      renderBody(body, data);
+      renderLinks(links, data);
+      gameSlot.hidden = kind !== 'game';
+      if (actions && kind === 'duck') makeAction('Chat', () => doc.getElementById('chatbot-fab')?.click());
+      if (actions && kind === 'theme') {
+        themeButtons = THEME_KEYS.map(([key, label]) => {
+          const button = makeAction(label, () => {
+            if (isThemeReady(doc)) setTheme(key);
+            else syncTheme();
+          });
+          button.dataset.roomTheme = key;
+          return button;
+        });
+        doc.addEventListener('portfolio:themechange', onThemeChange);
+        syncTheme();
+      }
+      panel.hidden = false;
+      panel.scrollTop = 0;
+      title.focus();
+    },
+    close,
+    isOpen: () => !panel.hidden,
+    dispose() {
+      hide();
+      trigger = undefined;
+      closeButton.removeEventListener('click', close);
+      panel.removeEventListener('keydown', onKeyDown);
+    },
+  };
+}

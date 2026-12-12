@@ -1,0 +1,154 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { initSite, setTheme } from '../../src/scripts/site';
+import { bindRoomUi } from '../../src/room/a11y';
+import { buildRoomContent } from '../../src/room/content';
+import { createPanel, THEME_KEYS } from '../../src/room/panel';
+import { ROOM_OBJECTS } from '../../src/room/registry';
+
+vi.mock('../../src/scripts/site', async (original) => ({
+  ...await original<typeof import('../../src/scripts/site')>(),
+  setTheme: vi.fn(),
+}));
+
+const expectedThemes = [
+  ['dark', 'Không gian vũ trụ'],
+  ['light', 'Ánh sáng ban ngày'],
+  ['forest', 'Trạm điều khiển trong rừng'],
+  ['ocean', 'Đại dương sâu'],
+  ['sunset', 'Than hồng hoàng hôn'],
+] as const;
+const cleanups: Array<() => void> = [];
+const element = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
+const content = buildRoomContent();
+
+beforeEach(() => {
+  document.body.innerHTML = `
+    <button type="button" id="chatbot-fab">Open chat</button>
+    <div id="room-root">
+      <button type="button" id="opener">Object</button>
+      <aside id="room-panel" role="region" aria-labelledby="room-panel-title" hidden>
+        <h2 id="room-panel-title" tabindex="-1"></h2>
+        <button type="button" id="room-panel-close">Close</button>
+        <div id="room-panel-body"></div>
+        <div id="room-panel-links"></div>
+        <div id="room-panel-actions"></div>
+        <div id="room-game-slot" hidden><button type="button">Play Game</button></div>
+      </aside>
+    </div>`;
+});
+
+afterEach(() => {
+  cleanups.splice(0).reverse().forEach((cleanup) => cleanup());
+  vi.clearAllMocks();
+});
+
+function panelFixture() {
+  const onClose = vi.fn();
+  const panel = createPanel(element('room-root'), content, { onClose });
+  cleanups.push(panel.dispose);
+  return { panel, onClose };
+}
+
+describe('room panel', () => {
+  it.each(ROOM_OBJECTS)('shows the allow-listed content and 2D link for $id', ({ id }) => {
+    const { panel } = panelFixture();
+    const data = content[id];
+    panel.open(id);
+
+    expect(panel.isOpen()).toBe(true);
+    expect(element('room-panel-title').textContent).toBe(data.title);
+    expect(element('room-panel-body').textContent).toContain(data.subtitle ?? '');
+    for (const text of [...data.paragraphs, ...(data.tags ?? [])]) {
+      expect(element('room-panel-body').textContent).toContain(text);
+    }
+    const anchors = [...element('room-panel-links').querySelectorAll('a')];
+    expect(anchors.at(-1)?.getAttribute('href')).toBe(data.twoDHref);
+    expect(anchors.at(-1)?.textContent).toBe('Xem bản 2D');
+    data.links.forEach((link, index) => {
+      if (link.external) {
+        expect(anchors[index].target).toBe('_blank');
+        expect(anchors[index].rel).toBe('noopener');
+      }
+    });
+  });
+
+  it.each(['Escape', 'Close'])('returns focus to the invoking element on %s', (method) => {
+    const { panel, onClose } = panelFixture();
+    const opener = element<HTMLButtonElement>('opener');
+    opener.focus();
+    panel.open('duck');
+    const heading = element('room-panel-title');
+    expect(document.activeElement).toBe(heading);
+
+    if (method === 'Escape') heading.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    else element('room-panel-close').click();
+
+    expect(panel.isOpen()).toBe(false);
+    expect(document.activeElement).toBe(opener);
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('opens chat from Duckcy and only shows the static game slot for the arcade', () => {
+    const { panel } = panelFixture();
+    const launchChat = vi.spyOn(element('chatbot-fab'), 'click');
+    panel.open('duck');
+    const chatButton = element('room-panel-actions').querySelector('button');
+    expect(chatButton?.textContent).toBe('Chat');
+    chatButton?.click();
+    expect(launchChat).toHaveBeenCalledTimes(1);
+    expect(element('room-game-slot').hidden).toBe(true);
+
+    const game = element('room-game-slot').firstElementChild;
+    panel.open('arcade');
+    expect(element('room-game-slot').hidden).toBe(false);
+    expect(element('room-game-slot').firstElementChild).toBe(game);
+    expect(element('room-panel-actions').children).toHaveLength(0);
+    panel.open('contact');
+    expect(element('room-game-slot').hidden).toBe(true);
+  });
+
+  it('pins the theme keys and labels and waits for initSite before calling the setter', async () => {
+    expect(THEME_KEYS).toEqual(expectedThemes);
+    const { panel } = panelFixture();
+    panel.open('theme-lamp');
+    const themes = [...element('room-panel-actions').querySelectorAll('button')];
+    expect(themes.map((button) => [button.dataset.roomTheme, button.textContent])).toEqual(expectedThemes);
+    expect(themes.every((button) => button.disabled)).toBe(true);
+    themes[0].dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    expect(setTheme).not.toHaveBeenCalled();
+
+    cleanups.push(initSite());
+    await Promise.resolve();
+    expect(themes.every((button) => !button.disabled)).toBe(true);
+    themes.forEach((button) => button.click());
+    expect(vi.mocked(setTheme).mock.calls).toEqual(expectedThemes.map(([key]) => [key]));
+  });
+
+  it('keeps list fallback working when scene focus and activation hooks disconnect', () => {
+    element('room-root').insertAdjacentHTML('afterbegin', `
+      <ul id="room-list"><li><button id="duck-opener" type="button" data-room-id="duck" disabled>Duckcy</button></li></ul>`);
+    const ui = bindRoomUi(element('room-root'), content);
+    cleanups.push(ui.dispose);
+    const hooks = { onActivate: vi.fn(), onFocus: vi.fn(), onBlur: vi.fn(), onClose: vi.fn() };
+    const disconnect = ui.connect(hooks);
+    const button = element<HTMLButtonElement>('duck-opener');
+    expect(button.disabled).toBe(false);
+
+    button.focus();
+    expect(hooks.onFocus).toHaveBeenCalledWith('duck');
+    button.click();
+    expect(hooks.onActivate).toHaveBeenCalledTimes(1);
+    expect(hooks.onBlur).toHaveBeenCalledTimes(1);
+    expect(document.activeElement).toBe(element('room-panel-title'));
+    ui.close();
+    expect(hooks.onClose).toHaveBeenCalledTimes(1);
+    expect(document.activeElement).toBe(button);
+
+    disconnect();
+    button.click();
+    expect(ui.isOpen()).toBe(true);
+    ui.close();
+    expect(hooks.onActivate).toHaveBeenCalledTimes(1);
+    expect(hooks.onClose).toHaveBeenCalledTimes(1);
+  });
+});

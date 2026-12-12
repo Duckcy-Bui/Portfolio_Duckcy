@@ -1,7 +1,9 @@
-import { BufferGeometry, Color, Material, Mesh, MeshStandardMaterial, Texture, type Camera, type Scene } from 'three';
+import { Box3, BufferGeometry, Color, Material, Mesh, MeshStandardMaterial, Raycaster, Texture, Vector2, Vector3, type Camera, type Scene } from 'three';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mountRoom } from '../../src/room/app';
 import * as roomCamera from '../../src/room/camera';
+import { idFromObject } from '../../src/room/picking';
+import { ROOM_OBJECTS } from '../../src/room/registry';
 
 const renderer = vi.hoisted(() => ({
   construct: vi.fn(),
@@ -35,6 +37,14 @@ describe('mountRoom', () => {
   let root: HTMLElement;
   let canvas: HTMLCanvasElement;
   let hidden: boolean;
+
+  function sizeCanvas(width: number, height: number) {
+    const stage = root.querySelector('#room-stage')!;
+    Object.defineProperties(stage, { clientWidth: { value: width }, clientHeight: { value: height } });
+    const rect = new DOMRect(0, 0, width, height);
+    vi.spyOn(canvas, 'getBoundingClientRect').mockReturnValue(rect);
+    return rect;
+  }
 
   beforeEach(() => {
     renderer.construct.mockReset();
@@ -79,6 +89,7 @@ describe('mountRoom', () => {
 
   it('pauses for either blocker, resumes after both clear, and cleans up on context loss', async () => {
     history.replaceState(null, '', '/room/?room-test');
+    sizeCanvas(412, 915);
     cleanups.push((await mountRoom(root, {})).dispose);
     const hook = window.__room!;
     expect(hook.frames()).toBe(1);
@@ -113,6 +124,47 @@ describe('mountRoom', () => {
     expect(window).not.toHaveProperty('__room');
     document.dispatchEvent(new Event('visibilitychange'));
     expect(renderer.setAnimationLoop).toHaveBeenLastCalledWith(null);
+  });
+
+  it.each([[1440, 1000], [412, 915]])('projects a hittable screen point for every object on a %i × %i canvas', async (width, height) => {
+    history.replaceState(null, '', '/room/?room-test');
+    const rect = sizeCanvas(width, height);
+    cleanups.push((await mountRoom(root, {})).dispose);
+    const [scene, camera] = renderer.render.mock.lastCall!;
+    const hook = window.__room!;
+    scene.updateMatrixWorld(true);
+    camera.updateMatrixWorld(true);
+    const roots = ROOM_OBJECTS.map(({ id }) => scene.getObjectByName(id)!);
+    const ray = new Raycaster();
+    const firstHit = (x: number, y: number) => {
+      const point = new Vector2((x - rect.left) / width * 2 - 1, 1 - (y - rect.top) / height * 2);
+      ray.setFromCamera(point, camera);
+      const hit = ray.intersectObjects(roots, true)[0]?.object;
+      return hit ? idFromObject(hit) : null;
+    };
+
+    const failuresForView = () => ROOM_OBJECTS.flatMap(({ id }) => {
+      const point = hook.screenPoint(id);
+      if (!point) return [{ id, hit: null }];
+      const hit = firstHit(point.x, point.y);
+      const pixelHit = firstHit(Math.floor(point.x), Math.floor(point.y));
+      const roundedHit = firstHit(Math.round(point.x), Math.round(point.y));
+      const hookHit = hook.firstHitAt(point.x, point.y);
+      return hit === id && pixelHit === id && roundedHit === id && hookHit === id
+        ? [] : [{ id, hit, pixelHit, roundedHit, hookHit }];
+    });
+    const duckCentre = new Box3().setFromObject(scene.getObjectByName('duck')!).getCenter(new Vector3()).project(camera);
+    expect(hook.screenPoint('duck')).toEqual({ x: (duckCentre.x + 1) * width / 2, y: (1 - duckCentre.y) * height / 2 });
+    expect(failuresForView(), 'overview').toEqual([]);
+
+    camera.position.set(-2.8 * Math.sin(Math.PI / 3), 6.8, 1.4);
+    camera.lookAt(0, 0.25, 0);
+    camera.updateMatrixWorld(true);
+    expect(failuresForView(), 'oblique view with overlapping props').toEqual([]);
+
+    camera.rotateY(Math.PI);
+    camera.updateMatrixWorld(true);
+    expect(hook.screenPoint('duck')).toBeNull();
   });
 
   it('disposes the renderer and its resources before rejecting a failed first render', async () => {

@@ -97,6 +97,32 @@ export function applyThemeScene(parts: SceneParts, theme: ThemeScene): void {
   parts.rug.color.set(theme.floor).lerp(parts.pane.emissive, 0.28);
 }
 
+export function highlightRoomObject(object: Group): () => void {
+  const originals = new Map<Mesh, Mesh['material']>();
+  const highlights = new Map<MeshStandardMaterial, MeshStandardMaterial>();
+  const highlight = (material: Material) => {
+    if (!(material instanceof MeshStandardMaterial)) return material;
+    let copy = highlights.get(material);
+    if (!copy) {
+      copy = material.clone();
+      copy.emissive.lerp(material.color, 0.45);
+      copy.emissiveIntensity = Math.max(copy.emissiveIntensity, 0.75);
+      highlights.set(material, copy);
+    }
+    return copy;
+  };
+
+  object.traverse((mesh) => {
+    if (!(mesh instanceof Mesh)) return;
+    originals.set(mesh, mesh.material);
+    mesh.material = Array.isArray(mesh.material) ? mesh.material.map(highlight) : highlight(mesh.material);
+  });
+  return () => {
+    originals.forEach((material, mesh) => { mesh.material = material; });
+    highlights.forEach((material) => material.dispose());
+  };
+}
+
 export function disposeScene(scene: Scene): void {
   const geometries = new Set<BufferGeometry>();
   const materials = new Set<Material>();
