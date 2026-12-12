@@ -225,7 +225,7 @@ export function jsonStrings(value) {
   const pending = [value];
   while (pending.length) {
     const item = pending.pop();
-    if (typeof item === 'string') strings.push(item);
+    if (typeof item === 'string' || (typeof item === 'number' && Number.isFinite(item))) strings.push(String(item));
     else if (item && typeof item === 'object') {
       if (Array.isArray(item)) for (const entry of item) pending.push(entry);
       else for (const [key, entry] of Object.entries(item)) pending.push(key, entry);

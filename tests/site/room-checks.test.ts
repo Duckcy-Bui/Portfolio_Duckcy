@@ -402,6 +402,38 @@ it.each([
   expect(report.failures.some(({ message }) => message.includes(diagnostic))).toBe(true);
 });
 
+it('collects JSON keys, strings and finite numbers', () => {
+  const json = JSON.parse('{"label":"public","values":[-2.5,42,1e999,null,true,false]}');
+  expect(jsonStrings(json).sort()).toEqual(['-2.5', '42', 'label', 'public', 'values'].sort());
+});
+
+it.each([
+  ['GLB numeric value', 'room/number.glb', roomGlb({
+    asset: { version: '2.0', extras: { nested: [{ count: Number(profile.telephone) }] } },
+  })],
+  ['GLB key name', 'room/key.glb', roomGlb({
+    asset: { version: '2.0', extras: { [profile.telephone]: true } },
+  })],
+  // Literal chỉ làm tròn thành số tổng hợp sau khi parse sidecar.
+  ['sidecar numeric value', 'room/number.json', '{"count":' + (Number(profile.telephone) - 1) + '.999999999999}'],
+] as const)('rejects a private %s and reports only the field name', async (_label, path, body) => {
+  const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+  const logs = vi.spyOn(console, 'log').mockImplementation(() => {});
+  const options = await fixture({ [path]: body });
+  const report = await verifySite(options);
+  expect(report.passed).toBe(false);
+  expect(report.failures).toEqual([{ page: roomRoute, message: 'Private profile field: telephone' }]);
+  const outputs = [JSON.stringify(report), await readFile(options.output, 'utf8'), JSON.stringify(errors.mock.calls), JSON.stringify(logs.mock.calls)];
+  expect(outputs.some((output) => containsPrivateOutput(output, [profile.telephone]))).toBe(false);
+});
+
+it('accepts public numeric values from GLB transforms and accessors', async () => {
+  const report = await verifySite(await fixture({
+    'room/public.glb': roomGlb({ asset: { version: '2.0', extras: { triangleCount: 4 } } }),
+  }));
+  expect(report.passed).toBe(true);
+});
+
 it('only exempts the inherited Astro chatbot entry shared by the room and home', async () => {
   const name = '_astro/Chatbot.astro_astro_type_script_index_0_lang.fixture.js';
   const source = 'const ids = ["chatbot-fab","chatbot-messages","chatbot-input"]; const place = ' + JSON.stringify(profile.location);

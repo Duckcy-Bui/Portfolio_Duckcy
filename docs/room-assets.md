@@ -61,4 +61,11 @@ Bộ tài sản có 33 texture WebP, trong đó 16 texture ở 1024 px. Dung lư
 
 Các pane nhận màu theme thuộc cảnh cố định. GLB đèn không cần mang node pane. CLI kiểm tối đa 8.000 tam giác trên định nghĩa mesh và cạnh texture 1.024 px sau tối ưu. Loader cắt tải từng tệp ở 3.000.000 byte. Verify lặp kiểm byte và texture trên từng GLB phát hành, đếm tam giác theo số instance, yêu cầu transform hữu hạn và tối đa 64 node. GLB hiện tại lớn nhất có 30 node. Verify cũng kiểm tổng GLB 8.000.000 byte và tổng JS riêng của phòng 250.000 byte gzip.
 
-Giới hạn cấp phát giải nén meshopt và accessor trước parser được hoãn vì cần kiểm riêng kích thước đầu ra giải nén trước khi Three.js cấp phát. Cap hiện tại giới hạn byte truyền. Khi đưa tài sản mới vào, kiểm cả lỗi giải mã texture, xác nhận thu hồi blob URL và kiểm đường loader không báo model đã tải nếu texture bắt buộc giải mã lỗi.
+Khi đưa tài sản mới vào, kiểm cả lỗi giải mã texture, xác nhận thu hồi blob URL và kiểm đường loader không báo model đã tải nếu texture bắt buộc giải mã lỗi.
+
+## Known gaps of the release gates
+
+- **N1.** Ngoại lệ Chatbot dựa vào tên chunk, các marker và khả năng được nạp từ Home. Xác minh nguồn gốc cần đối chiếu với một baseline của entry kế thừa.
+- **N2.** QA có thể chấp nhận lượt Playwright chỉ chạy một phần qua regex vị trí vì bộ nhận diện filter chưa bao quát cú pháp này. QA đối chiếu digest của hai bản dựng nhưng chưa so commit trong browser binding với commit nguồn của QA.
+- **N3.** QA có thể chấp nhận ba bản sao của một raw Lighthouse vì kiểm tính riêng biệt theo đường dẫn thực.
+- **Preflight giải nén và accessor.** Kiểm này được hoãn vì cần tính riêng kích thước đầu ra trước khi Three.js cấp phát. Cap hiện tại giới hạn byte truyền.
