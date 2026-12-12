@@ -8,8 +8,15 @@ const THEMES = [
   { key: 'forest', className: 'theme-forest', label: 'Forest Terminal' },
   { key: 'ocean', className: 'theme-ocean', label: 'Deep Ocean' },
   { key: 'sunset', className: 'theme-sunset', label: 'Sunset Ember' },
-];
+] as const;
+type ThemeKeyLike = (typeof THEMES)[number]['key'];
+
 const activeSites = new WeakMap<Document, Cleanup>();
+let themeSetter: ((value: string) => void) | null = null;
+
+export function setTheme(value: ThemeKeyLike): void {
+  themeSetter?.(value);
+}
 
 export function readStorage(windowRef: Window, kind: 'localStorage' | 'sessionStorage', key: string): string | null {
   try { return windowRef[kind].getItem(key); } catch { return null; }
@@ -53,6 +60,10 @@ export function initSite(documentRef: Document = document): Cleanup {
       item.setAttribute('aria-checked', String(selected));
     });
     documentRef.dispatchEvent(new CustomEvent('portfolio:themechange', { detail: { theme: theme.key } }));
+  };
+  const applyAndStoreTheme = (value: string) => {
+    applyTheme(value);
+    writeStorage(windowRef, 'localStorage', 'portfolio-theme', value);
   };
   applyTheme(readStorage(windowRef, 'localStorage', 'portfolio-theme'));
   if (themeSelect) listen(themeSelect, 'change', () => {
@@ -109,8 +120,7 @@ export function initSite(documentRef: Document = document): Cleanup {
   const themeBrand = documentRef.querySelector<HTMLElement>('#theme-brand');
   if (themePill && themePicker && themeBrand) bindMenu(themePill, themePicker, themeBrand);
   documentRef.querySelectorAll<HTMLButtonElement>('.theme-picker-item').forEach((button) => listen(button, 'click', () => {
-    const theme = button.dataset.themeKey ?? 'dark';
-    applyTheme(theme); writeStorage(windowRef, 'localStorage', 'portfolio-theme', theme);
+    applyAndStoreTheme(button.dataset.themeKey ?? 'dark');
   }));
   const themeCycle = documentRef.querySelector<HTMLButtonElement>('#theme-toggle');
   if (themeCycle) listen(themeCycle, 'click', () => {
@@ -197,9 +207,11 @@ export function initSite(documentRef: Document = document): Cleanup {
   const cleanup = () => {
     if (disposed) return;
     disposed = true;
+    if (themeSetter === applyAndStoreTheme) themeSetter = null;
     cleanups.reverse().forEach((dispose) => dispose());
     if (activeSites.get(documentRef) === cleanup) activeSites.delete(documentRef);
   };
   activeSites.set(documentRef, cleanup);
+  themeSetter = applyAndStoreTheme;
   return cleanup;
 }
