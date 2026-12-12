@@ -43,7 +43,8 @@ export async function startRoom(load: LoadRoomApp = () => import('./app')): Prom
     startingRoom = true;
     root.classList.add('room--3d');
     stage.hidden = false;
-    if (progress) {
+    const hooksBuild = import.meta.env.ROOM_TEST_HOOKS ?? (import.meta.env.MODE === 'test');
+    if (progress && (!env.softwareRenderer || hooksBuild)) {
       progress.removeAttribute('value');
       progress.hidden = false;
     }

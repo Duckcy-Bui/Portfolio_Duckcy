@@ -65,6 +65,10 @@ Playwright adds `--ignore-lock` to the preview command so Astro 7 stays in the f
 | `/contact/` | Contact links and an email draft form |
 | `/404.html` | Custom missing-page response |
 
+The release room keeps its interactive stand-ins on software renderers and skips GLB requests and model progress on this tier. Hardware renderers still load the 17 GLBs, as does the hooks build on SwiftShader for browser coverage. In the controller's cold mobile Lighthouse comparison, loading real models on SwiftShader scored 63–68 and added about 500–600 ms of total blocking time. The same build with the GLBs removed scored 91–93. The owner measures the cost of real models on their Galaxy A06.
+
+The room ships 33 WebP textures, including 16 at 1024 px. Decoded textures with mipmaps use an estimated 100 MB of GPU memory. If the phone struggles, the first step is to re-export the textures at 512 px.
+
 The canonical form includes a trailing slash, for example `https://duckcy.me/certificate/`. The build creates `certificate/index.html`. Hosting normalization should accept `/certificate` too; verify that behavior directly on GitHub Pages after deployment.
 
 Astro's local preview strictly enforces `trailingSlash: 'always'` and returns 404 for `/certificate` without its slash. The local tests use canonical paths and validate the real directory files; GitHub Pages' slash normalization is a separate live hosting check.

@@ -53,6 +53,12 @@ Nếu vượt số tam giác, giảm lưới ở bản nguồn rồi xuất lạ
 
 `npm run build` tạo bản phát hành trong `dist`. Playwright tự chạy `npm run build:e2e` để dựng bản có hook trong `dist-e2e`. Hai bản preview ở cổng 4322 và 4321 tương ứng. Project release kiểm các biến thể URL trên đúng `dist`. Lighthouse chỉ đo `dist` ở cổng 4323 và vẫn chạy intro theo quy tắc lần ghé đầu. QA đối chiếu digest của cả hai bản. Mục tiêu hiện khung đầu trong 6 giây được nghiệm thu trên điện thoại thật.
 
+Bản phát hành giữ 17 hình giữ chỗ tương tác ở tầng render phần mềm. Tầng này không phát request GLB, không nạp parser và không hiện tiến trình mô hình. Tầng GPU phần cứng vẫn tải GLB. Bản hooks trong `dist-e2e` cũng tải đủ GLB trên SwiftShader để giữ phạm vi kiểm thử mô hình thật.
+
+Trong phép đo Lighthouse cold mobile của controller trên SwiftShader, phòng đạt 63–68 điểm với GLB thật và 91–93 điểm khi bỏ GLB, khi đó TBT khoảng 120 ms. Việc tải và xử lý 17 GLB thêm khoảng 500–600 ms TBT. Các thử nghiệm texture 256 px, bỏ texture và parse tuần tự chỉ đạt 73–78 quanh ngưỡng 75. Chi phí mô hình thật trên GPU được đo riêng trên Galaxy A06 của chủ dự án.
+
+Bộ tài sản có 33 texture WebP, trong đó 16 texture ở 1024 px. Dung lượng GPU sau giải mã và tạo mipmap ước khoảng 100 MB. Nếu điện thoại gặp khó khăn, bước đầu tiên là xuất lại texture ở 512 px.
+
 Các pane nhận màu theme thuộc cảnh cố định. GLB đèn không cần mang node pane. CLI kiểm tối đa 8.000 tam giác trên định nghĩa mesh và cạnh texture 1.024 px sau tối ưu. Loader cắt tải từng tệp ở 3.000.000 byte. Verify lặp kiểm byte và texture trên từng GLB phát hành, đếm tam giác theo số instance, yêu cầu transform hữu hạn và tối đa 64 node. GLB hiện tại lớn nhất có 30 node. Verify cũng kiểm tổng GLB 8.000.000 byte và tổng JS riêng của phòng 250.000 byte gzip.
 
 Giới hạn cấp phát giải nén meshopt và accessor trước parser được hoãn vì cần kiểm riêng kích thước đầu ra giải nén trước khi Three.js cấp phát. Cap hiện tại giới hạn byte truyền. Khi đưa tài sản mới vào, kiểm cả lỗi giải mã texture, xác nhận thu hồi blob URL và kiểm đường loader không báo model đã tải nếu texture bắt buộc giải mã lỗi.

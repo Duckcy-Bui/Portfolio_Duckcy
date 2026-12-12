@@ -53,7 +53,10 @@ describe('startRoom', () => {
     vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null);
   });
 
-  afterEach(() => vi.restoreAllMocks());
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+  });
 
   it('binds the list before the probe and never imports the app in list mode', async () => {
     let enabledAtProbe = false;
@@ -144,6 +147,27 @@ describe('startRoom', () => {
     } finally {
       late.resolve({ mountRoom });
       vi.useRealTimers();
+    }
+  });
+
+  it('keeps software release model progress hidden during the lazy app import', async () => {
+    vi.stubEnv('MODE', 'production');
+    const context = {
+      getExtension: (name: string) => name === 'WEBGL_debug_renderer_info' ? { UNMASKED_RENDERER_WEBGL: 0x9246 } : null,
+      getParameter: () => 'ANGLE (Google, SwiftShader Device (Subzero))',
+    } as unknown as WebGL2RenderingContext;
+    vi.mocked(HTMLCanvasElement.prototype.getContext).mockReturnValue(context);
+    const imported = Promise.withResolvers<{ mountRoom: typeof mountRoom }>();
+    mountRoom.mockResolvedValue({ dispose: vi.fn() });
+    const opening = startRoom(() => imported.promise);
+    try {
+      expect(room.stage.hidden).toBe(false);
+      expect(room.progress.hidden).toBe(true);
+      expect(room.progress.getAttribute('aria-busy')).not.toBe('true');
+      expect(mountRoom).not.toHaveBeenCalled();
+    } finally {
+      imported.resolve({ mountRoom });
+      await opening;
     }
   });
 

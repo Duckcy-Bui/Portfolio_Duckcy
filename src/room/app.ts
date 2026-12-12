@@ -41,6 +41,7 @@ export async function mountRoom(
   const canvas = stage?.querySelector<HTMLCanvasElement>('#room-canvas');
   if (!win || !stage || !canvas) throw new Error('Room canvas is missing.');
   const hooksBuild = import.meta.env.ROOM_TEST_HOOKS ?? (import.meta.env.MODE === 'test');
+  const shouldLoadModels = !softwareRenderer || hooksBuild;
   const params = hooksBuild ? new URLSearchParams(win.location.search) : undefined;
 
   const cleanups: Array<() => void> = [];
@@ -206,11 +207,13 @@ export async function mountRoom(
     cleanups.push(clearHighlight);
 
     const progress = root.querySelector<HTMLProgressElement>('#room-loading progress');
-    cleanups.push(() => {
+    const hideModelProgress = () => {
       if (!progress) return;
       progress.hidden = true;
       progress.setAttribute('aria-busy', 'false');
-    });
+    };
+    if (!shouldLoadModels) hideModelProgress();
+    cleanups.push(hideModelProgress);
     const pickingRoots = [...parts.objects.values(), ...parts.occluders];
     const hitTest = createRoomHitTest(camera, pickingRoots);
     const modelIds = ROOM_OBJECTS.map(({ id }) => id);
@@ -388,7 +391,7 @@ export async function mountRoom(
       render.render(scene, camera);
       if (++frames === 1) {
         root.dataset.roomReady = 'true';
-        void loadRoomModels(urlsById);
+        if (shouldLoadModels) void loadRoomModels(urlsById);
       }
     };
     function onFrame(now?: number) {

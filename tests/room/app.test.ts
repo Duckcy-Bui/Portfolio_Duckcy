@@ -4,6 +4,7 @@ import { mountRoom } from '../../src/room/app';
 import * as roomCamera from '../../src/room/camera';
 import { buildRoomContent } from '../../src/room/content';
 import * as duckAnimation from '../../src/room/duck';
+import * as roomLoader from '../../src/room/loader';
 import type { ParseModel } from '../../src/room/loader';
 import { MODEL_URLS } from '../../src/room/models';
 import { idFromObject } from '../../src/room/picking';
@@ -154,6 +155,7 @@ describe('mountRoom', () => {
     delete document.documentElement.dataset.motionPreference;
     delete document.documentElement.dataset.motionState;
     vi.restoreAllMocks();
+    vi.unstubAllEnvs();
     vi.unstubAllGlobals();
     localStorage.removeItem(introKey);
   });
@@ -1321,6 +1323,43 @@ describe('mountRoom', () => {
     const finalDisposals = [big.geometry, small.geometry, big.material].map((part) => vi.spyOn(part, 'dispose'));
     cleanups.pop()!();
     for (const dispose of [...finalDisposals, modelTextureDispose]) expect(dispose).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    { tier: 'software release', software: true, hooks: false, loads: false },
+    { tier: 'hardware release', software: false, hooks: false, loads: true },
+    { tier: 'software hooks', software: true, hooks: true, loads: true },
+  ])('uses the automatic model policy for $tier', async ({ software, hooks, loads }) => {
+    vi.stubEnv('MODE', hooks ? 'test' : 'production');
+    const urls = Object.fromEntries(ROOM_OBJECTS.map(({ id }) => [id, '/models/' + id + '.glb']));
+    for (const { id, model } of ROOM_OBJECTS) {
+      MODEL_URLS[model] = urls[id];
+      cleanups.push(() => { delete MODEL_URLS[model]; });
+    }
+    const load = vi.spyOn(roomLoader, 'loadModels');
+    parseGlb.mockImplementation((_bytes, _path, ready) => {
+      ready({ scene: new Group().add(new Mesh(new BoxGeometry(), new MeshStandardMaterial())), animations: [] });
+    });
+    root.insertAdjacentHTML('afterbegin', '<div id="room-loading"><progress aria-busy="true"></progress></div>');
+    const progress = root.querySelector('progress')!;
+    const { button, panel } = addIntroPickerUi();
+    cleanups.push((await mountRoom(root, buildRoomContent(), undefined, software)).dispose);
+    expect(root.dataset.roomReady).toBe('true');
+    button.click();
+    expect(panel.hidden).toBe(false);
+    expect(root.querySelector('#room-panel-title')?.textContent).toBe('Duckcy');
+    await load.mock.results[0]?.value;
+
+    if (loads) {
+      expect(load).toHaveBeenCalledExactlyOnceWith(ROOM_OBJECTS.map(({ id }) => id), urls, expect.any(Object));
+      expect(vi.mocked(fetch).mock.calls.map(([url]) => url).sort()).toEqual(Object.values(urls).sort());
+    } else {
+      expect(load).not.toHaveBeenCalled();
+      expect(fetch).not.toHaveBeenCalled();
+      expect(parseGlb).not.toHaveBeenCalled();
+    }
+    expect(progress.hidden).toBe(true);
+    expect(progress.getAttribute('aria-busy')).toBe('false');
   });
 
   it('loads the registered URL only after drawing the first placeholder frame', async () => {
