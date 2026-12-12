@@ -12,6 +12,8 @@ import { roomGlb } from '../e2e/fixtures/room-glb';
 import { animatedDuckGlb } from './duck-glb';
 
 const introKey = 'room-intro-seen';
+vi.mock('../../src/room/models', () => ({ MODEL_URLS: {} }));
+
 const renderer = vi.hoisted(() => ({
   construct: vi.fn(),
   dispose: vi.fn(),
@@ -75,6 +77,21 @@ describe('mountRoom', () => {
   function addDuckButton() {
     root.insertAdjacentHTML('beforeend', '<ul id="room-list"><li><button data-room-id="duck">Duckcy</button></li></ul>');
     return root.querySelector<HTMLButtonElement>('[data-room-id="duck"]')!;
+  }
+
+  function addIntroPickerUi() {
+    canvas.insertAdjacentHTML('afterend', '<div id="room-hover-label" hidden></div>');
+    root.insertAdjacentHTML('beforeend', `
+      <aside id="room-panel" hidden><h2 id="room-panel-title" tabindex="-1"></h2>
+        <button id="room-panel-close" type="button">Close</button><div id="room-panel-body"></div>
+        <div id="room-panel-links"></div><div id="room-game-slot" hidden></div>
+      </aside>`);
+    return { panel: root.querySelector<HTMLElement>('#room-panel')!, button: addDuckButton() };
+  }
+
+  function enableIntro() {
+    history.replaceState(null, '', '/room/?room-test&room-intro');
+    localStorage.removeItem(introKey);
   }
 
   function chatLog(busy: boolean) {
@@ -253,6 +270,92 @@ describe('mountRoom', () => {
     expect(root.querySelector('#room-intro-skip')).toBeNull();
     if (method === 'pointer') expect(hook.cameraPose()).toEqual(controlsPose);
     else expect(hook.cameraPose().position[1]).toBeCloseTo(6.8);
+  });
+
+  it('keeps app tests independent of models on disk', async () => {
+    expect(Object.keys(MODEL_URLS)).toEqual([]);
+    history.replaceState(null, '', '/room/?room-test');
+    cleanups.push((await mountRoom(root, {})).dispose);
+    expect(await window.__room!.loadModels({})).toEqual({ loaded: [], failed: [] });
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it('suppresses a lid tap and hover during the intro, then lets the next tap pick Duckcy', async () => {
+    fakeFrames();
+    enableIntro();
+    const rect = sizeCanvas(1200, 720);
+    const { panel } = addIntroPickerUi();
+    canvas.setPointerCapture = () => {};
+    canvas.releasePointerCapture = () => {};
+    renderer.render.mockImplementation((scene) => scene.updateMatrixWorld(true));
+    cleanups.push((await mountRoom(root, buildRoomContent())).dispose);
+    const hook = window.__room!;
+    const [scene, camera] = renderer.render.mock.lastCall!;
+    const point = hook.screenPoint('duck')!;
+    expect(point).not.toBeNull();
+    const ray = new Raycaster();
+    ray.setFromCamera(new Vector2(point.x / rect.width * 2 - 1, 1 - point.y / rect.height * 2), camera);
+    const lid = scene.getObjectByName('room-intro-lid')!;
+    expect(ray.intersectObjects(scene.children, true)[0]?.object.parent).toBe(lid);
+    const pointer = (type: string, position: { x: number; y: number }) => {
+      const event = new MouseEvent(type, { clientX: position.x, clientY: position.y, button: 0, bubbles: true });
+      Object.defineProperty(event, 'pointerId', { value: 1 });
+      canvas.dispatchEvent(event);
+    };
+    const tap = (position: { x: number; y: number }) => {
+      pointer('pointerdown', position);
+      pointer('pointerup', position);
+      canvas.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    };
+    expect.soft(hook.firstHitAt(point.x, point.y)).toBeNull();
+    pointer('pointermove', point);
+    expect.soft(root.querySelector<HTMLElement>('#room-hover-label')!.hidden).toBe(true);
+    tap(point);
+    expect(root.querySelector('#room-intro-skip')).toBeNull();
+    expect.soft(panel.hidden).toBe(true);
+
+    scene.updateMatrixWorld(true);
+    tap(hook.screenPoint('duck')!);
+    expect(panel.hidden).toBe(false);
+    expect(panel.querySelector('h2')!.textContent).toBe('Duckcy');
+  });
+
+  it('still activates the DOM list and starts the selected camera flight during the intro', async () => {
+    const { advance } = fakeFrames();
+    enableIntro();
+    const { panel, button } = addIntroPickerUi();
+    cleanups.push((await mountRoom(root, buildRoomContent())).dispose);
+    const hook = window.__room!;
+    const before = hook.cameraPose();
+    button.click();
+    expect(root.querySelector('#room-intro-skip')).toBeNull();
+    expect(panel.hidden).toBe(false);
+    expect(panel.querySelector('h2')!.textContent).toBe('Duckcy');
+    advance(700);
+    expect(hook.cameraPose().position).not.toEqual(before.position);
+    expect(hook.cameraPose().target).toEqual([0, expect.closeTo(0.5), 0]);
+  });
+
+  it.each([
+    ['preventDefault', '<button id="escape-owner">Owner</button>'],
+    ['input that handles Escape', '<input id="escape-owner">'],
+    ['chat input', '<textarea id="escape-owner"></textarea>'],
+    ['contenteditable', '<div contenteditable><span id="escape-owner">Edit</span></div>'],
+    ['header dropdown', '<header class="site-header"><button aria-expanded="true"></button></header><button id="escape-owner">Owner</button>'],
+    ['mobile menu', '<button data-nav-toggle aria-expanded="true"></button><button id="escape-owner">Owner</button>'],
+    ['theme menu', '<button id="theme-pill-btn" aria-expanded="true"></button><button id="escape-owner">Owner</button>'],
+    ['open native dialog', '<dialog open><button id="escape-owner">Owner</button></dialog>'],
+    ['open ARIA dialog', '<div role="dialog"><button id="escape-owner">Owner</button></div>'],
+  ])('leaves Escape to %s while the intro stays active', async (mode, markup) => {
+    enableIntro();
+    cleanups.push((await mountRoom(root, {})).dispose);
+    document.body.insertAdjacentHTML('beforeend', markup);
+    const owner = document.getElementById('escape-owner')!;
+    if (mode === 'preventDefault' || mode === 'input that handles Escape') {
+      owner.addEventListener('keydown', (event) => event.preventDefault());
+    }
+    owner.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    expect(root.querySelector('#room-intro-skip')).not.toBeNull();
   });
 
   it('idles on software and wakes only for hover changes, a snapped pick, theme, resize and resume', async () => {

@@ -61,13 +61,14 @@ interface PickerOptions {
   camera: PickingCamera;
   roots: Object3D[];
   hitTest?: ReturnType<typeof createRoomHitTest>;
+  canPick?(event: PointerEvent): boolean;
   onHover(id: string | null): void;
   onSelect(id: string): void;
   onMiss?(): void;
   raycast?(event: PointerEvent): Object3D | null;
 }
 
-export function createPicker({ canvas, camera, roots, hitTest, onHover, onSelect, onMiss, raycast }: PickerOptions): { dispose(): void } {
+export function createPicker({ canvas, camera, roots, hitTest, canPick = () => true, onHover, onSelect, onMiss, raycast }: PickerOptions): { dispose(): void } {
   const firstHit = hitTest ?? createRoomHitTest(camera, roots);
   const pick = (event: PointerEvent) => {
     if (!raycast) return firstHit(canvas.getBoundingClientRect(), event.clientX, event.clientY);
@@ -90,11 +91,11 @@ export function createPicker({ canvas, camera, roots, hitTest, onHover, onSelect
       down = undefined;
       return;
     }
-    if (event.button === 0 && event.isPrimary !== false) down = event;
+    if (event.button === 0 && event.isPrimary !== false && canPick(event)) down = event;
   };
   const onMove = (event: PointerEvent) => {
     if (down && down.pointerId === event.pointerId && distance(down, event) > 5) down = undefined;
-    if (event.pointerType !== 'touch') hover(pick(event));
+    if (event.pointerType !== 'touch') hover(canPick(event) ? pick(event) : null);
   };
   const onUp = (event: PointerEvent) => {
     const onlyPointer = activePointers.size === 1 && activePointers.has(event.pointerId);
@@ -102,7 +103,7 @@ export function createPicker({ canvas, camera, roots, hitTest, onHover, onSelect
     if (!down || down.pointerId !== event.pointerId) return;
     const start = down;
     down = undefined;
-    if (!onlyPointer || event.timeStamp - start.timeStamp > 250 || distance(start, event) > 5) return;
+    if (!onlyPointer || event.timeStamp - start.timeStamp > 250 || distance(start, event) > 5 || !canPick(event)) return;
     const id = pick(event);
     if (id !== null) onSelect(id);
     else onMiss?.();

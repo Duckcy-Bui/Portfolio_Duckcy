@@ -1,12 +1,101 @@
-import { Mesh, type Group } from 'three';
+import { spawnSync } from 'node:child_process';
+import { closeSync, existsSync, mkdtempSync, openSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { Group, Mesh } from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { afterEach, expect, it, vi } from 'vitest';
-import { loadModels } from '../../src/room/loader';
+import { loadModels, type ParseModel } from '../../src/room/loader';
+import { ROOM_OBJECTS } from '../../src/room/registry';
 import { disposeObject } from '../../src/room/resources';
 import { roomGlb } from '../e2e/fixtures/room-glb';
 
 const origin = 'https://room-network-test.invalid';
 const reply = (model = roomGlb()) => new Response(Uint8Array.from(model));
+const meshopt = 'EXT_meshopt_compression';
+const fallbackBuffer = { byteLength: 72, extensions: { [meshopt]: { fallback: true } } };
+const plainBuffer = { byteLength: 72 };
+
+function meshoptGlb() {
+  return roomGlb({
+    extensionsUsed: [meshopt], extensionsRequired: [meshopt],
+    buffers: [plainBuffer, fallbackBuffer],
+    bufferViews: [
+      { buffer: 1, byteLength: 48, byteStride: 12, extensions: {
+        [meshopt]: { buffer: 0, byteOffset: 0, byteLength: 48, byteStride: 12, count: 4, mode: 'ATTRIBUTES' },
+      } },
+      { buffer: 1, byteOffset: 48, byteLength: 24, extensions: {
+        [meshopt]: { buffer: 0, byteOffset: 48, byteLength: 24, byteStride: 2, count: 12, mode: 'TRIANGLES' },
+      } },
+    ],
+  });
+}
+
+function committedModelPaths() {
+  const temp = mkdtempSync(join(tmpdir(), 'room-committed-models-'));
+  const index = join(temp, 'paths');
+  const fd = openSync(index, 'w');
+  try {
+    const result = spawnSync('git', ['ls-tree', '-r', '--name-only', 'HEAD', '--', 'src/room/models'], {
+      stdio: ['ignore', fd, 'ignore'],
+    });
+    return new Set(result.status === 0 ? readFileSync(index, 'utf8').split('\n') : []);
+  } finally {
+    closeSync(fd);
+    rmSync(temp, { recursive: true, force: true });
+  }
+}
+
+const parseStub = () => vi.fn<ParseModel>((_bytes, _path, ready) => ready({ scene: new Group(), animations: [] }));
+
+it('passes the self-contained meshopt fallback buffer through to the parser', async () => {
+  const parse = parseStub();
+  const onModel = vi.fn();
+  const result = await loadModels(['duck'], { duck: '/meshopt.glb' }, {
+    fetch: async () => reply(meshoptGlb()), parse, onModel, onProgress: vi.fn(),
+  });
+  expect(result).toEqual({ loaded: ['duck'], failed: [] });
+  expect(parse).toHaveBeenCalledTimes(1);
+  expect(onModel).toHaveBeenCalledTimes(1);
+});
+
+it.each([
+  ['missing fallback', [plainBuffer, plainBuffer], [], 'load-error'],
+  ['false fallback', [plainBuffer, { byteLength: 72, extensions: { [meshopt]: { fallback: false } } }], [], 'load-error'],
+  ['truthy non-boolean fallback', [plainBuffer, { byteLength: 72, extensions: { [meshopt]: { fallback: 'true' } } }], [], 'load-error'],
+  ['only buffer zero flagged', [fallbackBuffer, plainBuffer], [], 'load-error'],
+  ['external buffer zero', [{ ...fallbackBuffer, uri: '/fake.bin' }], [], 'external-uri'],
+  ['external fallback buffer', [plainBuffer, { ...fallbackBuffer, uri: '/fake.bin' }], [], 'external-uri'],
+  ['external WebP image', [plainBuffer, fallbackBuffer], [{ uri: '/fake.webp' }], 'external-uri'],
+] as const)('rejects %s before any parser call', async (_case, buffers, images, reason) => {
+  const parse = parseStub();
+  const onModel = vi.fn();
+  const result = await loadModels(['duck'], { duck: '/fallback.glb' }, {
+    fetch: async () => reply(roomGlb({ buffers, images })), parse, onModel, onProgress: vi.fn(),
+  });
+  expect(result).toEqual({ loaded: [], failed: [{ id: 'duck', reason }] });
+  expect(parse).not.toHaveBeenCalled();
+  expect(onModel).not.toHaveBeenCalled();
+});
+
+it('reaches parse for all registry ids with committed GLBs or a meshopt fixture', async () => {
+  const committed = committedModelPaths();
+  const fallback = meshoptGlb();
+  const ids = ROOM_OBJECTS.map(({ id }) => id);
+  const urls = Object.fromEntries(ROOM_OBJECTS.map(({ id, model }) => [id, `/src/room/models/${model}.glb`]));
+  const parse = parseStub();
+  const onModel = vi.fn();
+  const result = await loadModels(ids, urls, {
+    fetch: async (url) => {
+      const path = String(url).slice(1);
+      return reply(committed.has(path) && existsSync(path) ? readFileSync(path) : fallback);
+    },
+    parse, onModel, onProgress: vi.fn(),
+  });
+  expect(result).toEqual({ loaded: ids, failed: [] });
+  expect(parse).toHaveBeenCalledTimes(ids.length);
+  expect(onModel.mock.calls.map(([id]) => id).sort()).toEqual([...ids].sort());
+});
 
 afterEach(() => {
   vi.useRealTimers();

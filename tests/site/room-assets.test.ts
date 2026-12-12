@@ -1,7 +1,7 @@
 import { spawnSync } from 'node:child_process';
-import { closeSync, mkdtempSync, openSync, readFileSync, rmSync } from 'node:fs';
+import { closeSync, copyFileSync, linkSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { delimiter, join, resolve } from 'node:path';
 import { Buffer } from 'node:buffer';
 import { describe, expect, it } from 'vitest';
 import { checkBudget, parseGlbStats } from '../../scripts/room-assets.mjs';
@@ -73,19 +73,57 @@ function textured(bytes: Buffer, mime: string) {
   }, Buffer.concat([Buffer.alloc(4), bytes]));
 }
 
-function dryRun(...args: string[]) {
-  const temp = mkdtempSync(join(tmpdir(), 'room-assets-test-'));
+function runCli(temp: string, script: string, args: string[], env = process.env) {
   const log = join(temp, 'command.log');
   const fd = openSync(log, 'w');
   try {
-    const result = spawnSync(process.execPath, [resolve('scripts/room-assets.mjs'), ...args, '--dry-run'], {
-      stdio: ['ignore', fd, fd],
+    const result = spawnSync(process.execPath, [script, ...args], {
+      env, stdio: ['ignore', fd, fd],
     });
     return { status: result.status, output: readFileSync(log, 'utf8') };
   } finally {
     closeSync(fd);
+  }
+}
+
+function withTemp<T>(run: (temp: string) => T): T {
+  const temp = mkdtempSync(join(tmpdir(), 'room-assets-test-'));
+  try {
+    return run(temp);
+  } finally {
     rmSync(temp, { recursive: true, force: true });
   }
+}
+
+function dryRun(...args: string[]) {
+  return withTemp((temp) => runCli(temp, resolve('scripts/room-assets.mjs'), [...args, '--dry-run']));
+}
+
+function fakeProject<T>(test: (project: {
+  models: string; raw: string; outside: string; run(input: string, output: string): ReturnType<typeof runCli>;
+  source: Buffer; optimized: Buffer;
+}) => T) {
+  return withTemp((temp) => {
+    const script = join(temp, 'scripts/room-assets.mjs');
+    const models = join(temp, 'src/room/models');
+    const raw = join(temp, 'raw');
+    const outside = join(temp, 'other');
+    const bin = join(temp, 'bin');
+    for (const path of ['scripts', models, raw, outside, bin].map((path) => resolve(temp, path))) {
+      mkdirSync(path, { recursive: true });
+    }
+    copyFileSync(resolve('scripts/room-assets.mjs'), script);
+    copyFileSync(resolve('src/room/registry.ts'), join(temp, 'src/room/registry.ts'));
+    const source = glb({ extras: { phase: 'raw' } });
+    const optimized = glb({ extras: { phase: 'optimized' } });
+    const fixturePath = join(temp, 'optimizer-fixture.glb');
+    writeFileSync(fixturePath, optimized);
+    writeFileSync(join(raw, 'duck.glb'), source);
+    writeFileSync(join(bin, 'npx'), '#!/bin/sh\ncp -- "$ROOM_ASSET_FIXTURE" "$5"\n', { mode: 0o755 });
+    const env = { ...process.env, PATH: bin + delimiter + process.env.PATH, ROOM_ASSET_FIXTURE: fixturePath };
+    const run = (input: string, output: string) => runCli(temp, script, [input, '--out', output], env);
+    return test({ models, raw, outside, run, source, optimized });
+  });
 }
 
 describe('GLB asset budgets', () => {
@@ -126,11 +164,17 @@ describe('GLB asset budgets', () => {
       .toThrow(/texture.*dimensions/i);
     expect(() => parseGlbStats(glb({}).subarray(0, 22))).toThrow(/GLB/i);
   });
+
+  it('decodes percent escapes in an embedded base64 JPEG before reading dimensions', () => {
+    const uri = 'data:image/jpeg;base64,' + encodeURIComponent(jpeg(640, 912).toString('base64'));
+    expect(parseGlbStats(glb({ images: [{ uri }], textures: [{ source: 0 }] })))
+      .toEqual({ triangles: 0, maxTexture: 912 });
+  });
 });
 
 describe('room-assets CLI', () => {
   it('prints the pinned command without either input or destination paths on dry-run', () => {
-    const result = dryRun('/tmp/synthetic-raw/duck-export.glb', '--out', '/tmp/synthetic-output/duck.glb');
+    const result = dryRun('/tmp/synthetic-raw/duck-export.glb', '--out', 'src/room/models/duck.glb');
     expect(result.status).toBe(0);
     expect(result.output.trim()).toBe('npx --yes @gltf-transform/cli@4.5.1 optimize <input.glb> <output.glb> --compress meshopt --texture-compress webp --texture-size 1024');
     expect(dryRun('/tmp/synthetic-raw/duck.glb').status).toBe(0);
@@ -140,5 +184,48 @@ describe('room-assets CLI', () => {
     expect(dryRun('/tmp/synthetic-raw/unknown.glb').status).toBe(1);
     expect(dryRun('/tmp/synthetic-raw/duck.glb', '--out', '/tmp/not-in-registry.glb').status).toBe(1);
     expect(dryRun('/tmp/synthetic-raw/duck.glb', '/tmp/duck.glb').status).toBe(1);
+  });
+
+  it('refuses an output in another directory or in a symlink to the input directory', () => {
+    fakeProject(({ raw, outside, run, source }) => {
+      const input = join(raw, 'duck.glb');
+      const alias = join(outside, 'alias');
+      symlinkSync(raw, alias, 'dir');
+      expect.soft(run(input, join(outside, 'duck.glb')).status).toBe(1);
+      expect.soft(run(input, join(alias, 'duck.glb')).status).toBe(1);
+      expect(readFileSync(input)).toEqual(source);
+    });
+  });
+
+  it('refuses a source hard link inside the allowed models directory', () => {
+    fakeProject(({ models, raw, run, source }) => {
+      const input = join(raw, 'duck.glb');
+      const output = join(models, 'duck.glb');
+      linkSync(input, output);
+      expect(run(input, output).status).toBe(1);
+      expect(readFileSync(output)).toEqual(source);
+    });
+  });
+
+  it('runs the optimizer into the models directory by real path, including through an alias', () => {
+    fakeProject(({ models, raw, outside, run, source, optimized }) => {
+      const input = join(raw, 'duck.glb');
+      const alias = join(outside, 'models');
+      symlinkSync(models, alias, 'dir');
+      const direct = run(input, join(models, 'cv.glb'));
+      expect(direct.status).toBe(0);
+      expect(readFileSync(join(models, 'cv.glb'))).toEqual(optimized);
+      const aliased = run(input, join(alias, 'duck.glb'));
+      expect(aliased.status).toBe(0);
+      expect(aliased.output).not.toContain(raw);
+      expect(readFileSync(join(models, 'duck.glb'))).toEqual(optimized);
+      expect(readFileSync(input)).toEqual(source);
+    });
+  });
+
+  it('lists the room fallback, lazy loading and workflow in one README row', () => {
+    const roomRows = readFileSync('README.md', 'utf8').match(/^\| `\/room\/` \|.*$/gm);
+    expect(roomRows).toHaveLength(1);
+    expect(roomRows![0]).toMatch(/fallback.*on demand.*docs\/room-assets\.md/);
   });
 });

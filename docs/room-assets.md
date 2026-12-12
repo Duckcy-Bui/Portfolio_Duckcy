@@ -14,7 +14,7 @@ node scripts/room-assets.mjs ~/work/portfolio-room-assets/duck.glb
 node scripts/room-assets.mjs ~/work/portfolio-room-assets/duck-export.glb --out src/room/models/duck.glb
 ```
 
-Mặc định kết quả nằm ở `src/room/models/<id>.glb`. `--out` cho phép đặt đích khác, với tên tệp vẫn là một ID hợp lệ. `--dry-run` hiển thị lệnh với ký hiệu thay cho các đường dẫn và không gọi `npx`. Lần chạy thật gọi `npx --yes @gltf-transform/cli@4.5.1 optimize` với meshopt, WebP và giới hạn kích thước texture 1024 px. Script kiểm tệp tạm sau khi nén và chỉ thay tệp đích nếu kết quả đạt ngân sách.
+Mặc định kết quả nằm ở `src/room/models/<id>.glb`. Dùng `--out` để chọn ID hợp lệ khác trong cùng thư mục. Script đối chiếu thư mục đích theo đường dẫn thực và từ chối nếu đích trỏ tới tệp nguồn. `--dry-run` hiển thị lệnh với ký hiệu thay cho các đường dẫn và không gọi `npx`. Lần chạy thật gọi `npx --yes @gltf-transform/cli@4.5.1 optimize` với meshopt, WebP và giới hạn kích thước texture 1024 px. Script kiểm tệp tạm sau khi nén và chỉ thay tệp đích nếu kết quả đạt ngân sách.
 
 | Phạm vi | Giới hạn |
 | --- | --- |

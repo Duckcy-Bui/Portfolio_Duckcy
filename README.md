@@ -53,14 +53,13 @@ Playwright adds `--ignore-lock` to the preview command so Astro 7 stays in the f
 | Route | Content |
 | --- | --- |
 | `/` | Original hero, YAML profile, animated avatar, CV/contact/game actions and room tour link |
-| `/room/` | Interactive 3D portfolio room with a list fallback and JavaScript loaded on demand |
+| `/room/` | Interactive 3D portfolio room with an accessible list fallback and JavaScript loaded on demand ([asset workflow](docs/room-assets.md)) |
 | `/about/` | Original Overview, Education and Testimonials tab layout |
 | `/skills/` | Original Core and Also skill groups with independent accessible tabs |
 | `/projects/` | Original project showcase cards, search and stack category filters |
 | `/projects/sblt-cup/` | SBLT CUP details |
 | `/projects/classes369/` | Classes369 details |
 | `/projects/investor-ai/` | Investor AI details |
-| `/room/` | Interactive 3D portfolio room with an accessible object list ([asset workflow](docs/room-assets.md)) |
 | `/experience/` | Work, education and community experience |
 | `/certificate/` | Published certificate and official credential link |
 | `/contact/` | Contact links and an email draft form |

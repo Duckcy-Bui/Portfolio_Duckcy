@@ -111,14 +111,16 @@ function hasExternalUri(buffer: ArrayBuffer): boolean {
     }
   }
 
-  // Meshy xuất GLB tự chứa. Parser chỉ nhận buffer nhúng hoặc URI data:.
+  // GLB tự chứa có thể khai báo buffer giữ chỗ cho các view đã nén meshopt.
   const { buffers = [], images = [] } = JSON.parse(new TextDecoder().decode(json)) as {
-    buffers?: { uri?: unknown }[];
+    buffers?: { uri?: unknown; extensions?: { EXT_meshopt_compression?: { fallback?: unknown } } }[];
     images?: { uri?: unknown }[];
   };
   const external = ({ uri }: { uri?: unknown }) => uri !== undefined && (typeof uri !== 'string' || !/^data:[^,]*,/i.test(uri));
   if (buffers.some(external) || images.some(external)) return true;
-  if (buffers.some(({ uri }, index) => uri === undefined && (!binary || index !== 0))) throw new Error('Missing buffer URI.');
+  if (buffers.some(({ uri, extensions }, index) => uri === undefined && (
+    !binary || (index !== 0 && extensions?.EXT_meshopt_compression?.fallback !== true)
+  ))) throw new Error('Missing buffer URI.');
   return false;
 }
 

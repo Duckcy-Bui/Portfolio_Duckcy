@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { spawnSync } from 'node:child_process';
-import { mkdir, mkdtemp, readFile, realpath, rename, rm } from 'node:fs/promises';
+import { realpathSync, statSync } from 'node:fs';
+import { mkdtemp, readFile, rename, rm } from 'node:fs/promises';
 import { basename, dirname, extname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL, URL } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -114,8 +115,8 @@ function embeddedBytes(uri) {
   if (typeof uri !== 'string') return;
   const data = /^data:([^,]*),(.*)$/is.exec(uri);
   if (!data) return;
-  if (/;base64$/i.test(data[1])) return Buffer.from(data[2], 'base64');
-  return Buffer.from(data[2].replace(/%([\da-f]{2})/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16))), 'latin1');
+  const payload = data[2].replace(/%([\da-f]{2})/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
+  return Buffer.from(payload, /;base64$/i.test(data[1]) ? 'base64' : 'latin1');
 }
 
 function maxTextureEdge({ images = [], textures = [], buffers = [], bufferViews = [] }, bin) {
@@ -171,7 +172,7 @@ function optimizeArgs(input, output) {
 }
 
 async function main(args) {
-  const usage = 'Usage: node scripts/room-assets.mjs <input.glb> [--out <id>.glb] [--dry-run]';
+  const usage = 'Usage: node scripts/room-assets.mjs <input.glb> [--out src/room/models/<id>.glb] [--dry-run]';
   let options;
   try {
     options = parseArgs({ args, allowPositionals: true, options: {
@@ -189,18 +190,22 @@ async function main(args) {
   if (extension !== '.glb' || !getObject(basename(filename, extension))) {
     throw new Error('Output must be named <room registry id>.glb.');
   }
-  const output = values.out === undefined ? join(models, filename) : resolve(values.out);
-  if (output === input) throw new Error('Input and output must be different files.');
-  const directory = dirname(output);
-  if (values.out === undefined && await realpath(directory) !== models) {
-    throw new Error('Default output must stay in src/room/models/. Use --out to choose a different directory.');
+  const requestedOutput = values.out === undefined ? join(models, filename) : resolve(values.out);
+  const directory = realpathSync(dirname(requestedOutput));
+  if (directory !== realpathSync(models)) {
+    throw new Error('Output must stay in src/room/models/.');
+  }
+  const output = join(directory, filename);
+  const sourceStat = statSync(input, { bigint: true, throwIfNoEntry: false });
+  const outputStat = statSync(output, { bigint: true, throwIfNoEntry: false });
+  if (output === input || (sourceStat && outputStat && sourceStat.dev === outputStat.dev && sourceStat.ino === outputStat.ino)) {
+    throw new Error('Input and output must be different files.');
   }
   if (values['dry-run']) {
     console.log(['npx', ...optimizeArgs('<input.glb>', '<output.glb>')].join(' '));
     return;
   }
 
-  await mkdir(directory, { recursive: true });
   const temporary = await mkdtemp(join(directory, '.room-assets-'));
   try {
     // Chỉ thay đích sau khi tệp nén đạt ngân sách.

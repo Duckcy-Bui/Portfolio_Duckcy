@@ -245,8 +245,10 @@ export async function mountRoom(
       onFocus: (id) => { focused = id; updateHighlight(); requestFrame(); },
       onBlur: () => { focused = null; updateHighlight(); requestFrame(); },
     }));
+    const introPointerDowns = new WeakSet<Event>();
     cleanups.push(createPicker({
       canvas, camera, roots: pickingRoots, hitTest, onSelect: ui.open,
+      canPick: (event) => !intro && !introPointerDowns.has(event),
       onHover: (id) => { hovered = id; updateHighlight(); requestFrame(); },
       onMiss: () => { if (ui.isOpen()) ui.close(); else flyTo(null); },
     }).dispose);
@@ -284,11 +286,22 @@ export async function mountRoom(
       event.preventDefault();
       dispose();
     });
-    const interruptIntro = () => stopIntro(false);
-    listen(canvas, 'pointerdown', interruptIntro, true);
-    listen(canvas, 'wheel', interruptIntro, true);
+    listen(canvas, 'pointerdown', (event) => {
+      // Vẫn để OrbitControls nhận sự kiện, nhưng không bắt đầu lượt chọn từ cú chạm nắp hộp.
+      if (intro) introPointerDowns.add(event);
+      stopIntro(false);
+    }, true);
+    listen(canvas, 'wheel', () => stopIntro(false), true);
     listen(doc, 'keydown', (event) => {
-      if ((event as KeyboardEvent).key === 'Escape') stopIntro();
+      if (!intro || (event as KeyboardEvent).key !== 'Escape' || event.defaultPrevented) return;
+      if (event.target instanceof win.Element && event.target.closest('input, textarea, select, [contenteditable]')) return;
+      // Menu có thể xử lý Escape sau listener này, nên kiểm cả trạng thái mở.
+      if (doc.body.classList.contains('nav-open') || doc.querySelector(
+        '.site-header [aria-expanded="true"], :is(#theme-pill-btn, [data-nav-toggle], [data-nav-dropdown])[aria-expanded="true"]',
+      )) return;
+      const dialogs = doc.querySelectorAll('dialog[open], [role="dialog"]:not(dialog)');
+      if ([...dialogs].some((dialog) => !dialog.closest('[hidden], [aria-hidden="true"], [inert]'))) return;
+      stopIntro();
     });
 
     let sinceChatCheck = 0;
@@ -360,7 +373,7 @@ export async function mountRoom(
       const testPicker = createScreenPicker(canvas, camera, parts.objects, pickingRoots, hitTest);
       const hook: RoomTestHook = {
         screenPoint: (id) => disposed ? null : testPicker.screenPoint(id),
-        firstHitAt: (x, y) => disposed ? null : testPicker.firstHitAt(x, y),
+        firstHitAt: (x, y) => disposed || intro ? null : testPicker.firstHitAt(x, y),
         cameraPose: () => ({ position: camera.position.toArray(), target: rig.controls.target.toArray() }),
         frames: () => frames,
         loadModels: loadRoomModels,
