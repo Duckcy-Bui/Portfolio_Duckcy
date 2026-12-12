@@ -16,6 +16,8 @@ node scripts/room-assets.mjs ~/work/portfolio-room-assets/duck-export.glb --out 
 
 Mặc định kết quả nằm ở `src/room/models/<id>.glb`. Dùng `--out` để chọn ID hợp lệ khác trong cùng thư mục. Script đối chiếu thư mục đích theo đường dẫn thực và từ chối nếu đích trỏ tới tệp nguồn. `--dry-run` hiển thị lệnh với ký hiệu thay cho các đường dẫn và không gọi `npx`. Lần chạy thật gọi `npx --yes @gltf-transform/cli@4.5.1 optimize` với meshopt, WebP và giới hạn kích thước texture 1024 px. Script kiểm tệp tạm sau khi nén và chỉ thay tệp đích nếu kết quả đạt ngân sách.
 
+Phòng nạp tệp có buffer fallback EXT meshopt khi `extensionsRequired` chứa `EXT_meshopt_compression`. Loader từ chối buffer fallback chỉ khai báo KHR meshopt.
+
 | Phạm vi | Giới hạn |
 | --- | --- |
 | Mỗi mô hình | Tối đa 8.000 tam giác |

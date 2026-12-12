@@ -23,13 +23,14 @@ const compression = { buffer: 0, byteOffset: 72, byteLength: compressedPositions
 
 function meshoptGlb(
   positions: Record<string, unknown> = { ...positionView, extensions: { [meshopt]: compression } },
-  inlineData = false,
+  { inlineData = false, required = true, placeholder = true } = {},
 ) {
   const binaryLength = 72 + (inlineData ? 0 : compressedPositions.length);
-  const buffers = [{ byteLength: binaryLength }, fallbackBuffer];
+  const buffers = [{ byteLength: binaryLength }];
+  if (placeholder) buffers.push(fallbackBuffer);
   const source = { byteLength: compressedPositions.length, uri: `data:application/octet-stream;base64,${compressedPositions.toString('base64')}` };
   const base = roomGlb({
-    extensionsUsed: [meshopt], extensionsRequired: [meshopt],
+    extensionsUsed: [meshopt], extensionsRequired: required ? [meshopt] : undefined,
     buffers: inlineData ? [...buffers, source] : buffers,
     bufferViews: [positions, { buffer: 0, byteOffset: 48, byteLength: 24 }],
   });
@@ -113,13 +114,17 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-async function loadWithRealParser(glb: Buffer) {
+async function loadWithRealParser(glb: Buffer, decoderSupported = true) {
   const load = FileLoader.prototype.load;
   const requests = vi.spyOn(FileLoader.prototype, 'load').mockImplementation(function (this: FileLoader, url, done, progress, error) {
     if (url.startsWith('data:')) return load.call(this, url, done, progress, error);
     queueMicrotask(() => error?.(new Error('Unexpected non-data request from GLTFLoader')));
   });
-  const parse = vi.spyOn(GLTFLoader.prototype, 'parse');
+  const nativeParse = GLTFLoader.prototype.parse;
+  const parse = vi.spyOn(GLTFLoader.prototype, 'parse').mockImplementation(function (this: GLTFLoader, ...args) {
+    if (!decoderSupported && this.meshoptDecoder) this.setMeshoptDecoder({ ...this.meshoptDecoder, supported: false });
+    return nativeParse.apply(this, args);
+  });
   const report = await loadModels(['duck'], { duck: '/meshopt-fixture.glb' }, {
     fetch: async () => reply(glb),
     onModel: (_id, scene) => disposeObject(scene),
@@ -162,11 +167,34 @@ it.each(['BIN', 'data URI'] as const)('loads a placeholder-backed meshopt view s
   const positions = { ...positionView, extensions: {
     [meshopt]: inlineData ? { ...compression, buffer: 2, byteOffset: 0 } : compression,
   } };
-  const { parse, requests, report } = await loadWithRealParser(meshoptGlb(positions, inlineData));
+  const { parse, requests, report } = await loadWithRealParser(meshoptGlb(positions, { inlineData }));
   expect(report).toEqual({ loaded: ['duck'], failed: [] });
   expect(parse).toHaveBeenCalledOnce();
   expect(requests.mock.calls.map(([url]) => url))
     .toEqual(inlineData ? [expect.stringMatching(/^data:application\/octet-stream;base64,/)] : []);
+});
+
+it('rejects optional meshopt on a placeholder before invoking the parser or FileLoader without a decoder', async () => {
+  const { parse, requests, report } = await loadWithRealParser(meshoptGlb(undefined, { required: false }), false);
+  expect(report).toEqual({ loaded: [], failed: [{ id: 'duck', reason: 'load-error' }] });
+  expect.soft(requests.mock.calls.map(([url]) => url)).toEqual([]);
+  expect(parse.mock.calls.length).toBe(0);
+});
+
+it('lets the parser reject required meshopt on a placeholder without a decoder', async () => {
+  const { parse, requests, report } = await loadWithRealParser(meshoptGlb(), false);
+  expect(report).toEqual({ loaded: [], failed: [{ id: 'duck', reason: 'load-error' }] });
+  expect(requests).not.toHaveBeenCalled();
+  expect(parse).toHaveBeenCalledOnce();
+});
+
+it('uses the real core buffer for optional meshopt without a decoder', async () => {
+  const positions = { ...positionView, buffer: 0, extensions: { [meshopt]: compression } };
+  const glb = meshoptGlb(positions, { required: false, placeholder: false });
+  const { parse, requests, report } = await loadWithRealParser(glb, false);
+  expect(report).toEqual({ loaded: ['duck'], failed: [] });
+  expect(requests).not.toHaveBeenCalled();
+  expect(parse).toHaveBeenCalledOnce();
 });
 
 it('cancels one load of a URL without cancelling another load of the same URL', async () => {

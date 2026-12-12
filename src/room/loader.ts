@@ -115,9 +115,10 @@ function hasExternalUri(buffer: ArrayBuffer): boolean {
   }
 
   // GLB tự chứa có thể khai báo buffer giữ chỗ cho các view đã nén meshopt.
-  const { buffers = [], images = [], bufferViews = [] } = JSON.parse(new TextDecoder().decode(json)) as {
+  const { buffers = [], images = [], bufferViews = [], extensionsRequired } = JSON.parse(new TextDecoder().decode(json)) as {
     buffers?: { uri?: unknown; extensions?: { EXT_meshopt_compression?: { fallback?: unknown } } }[];
     images?: { uri?: unknown }[];
+    extensionsRequired?: unknown;
     bufferViews?: { buffer?: unknown; extensions?: {
       EXT_meshopt_compression?: { buffer?: unknown };
       KHR_meshopt_compression?: { buffer?: unknown };
@@ -135,16 +136,19 @@ function hasExternalUri(buffer: ArrayBuffer): boolean {
     }
     return index;
   };
+  const hasBytes = (index: number) => buffers[index].uri !== undefined || (index === 0 && hasBinChunk);
   const requireBytes = (index: number) => {
-    if (buffers[index].uri === undefined && (index !== 0 || !hasBinChunk)) {
-      throw new Error('Buffer view references a buffer without data.');
-    }
+    if (!hasBytes(index)) throw new Error('Buffer view references a buffer without data.');
   };
+  const requiresExtMeshopt = Array.isArray(extensionsRequired) && extensionsRequired.includes('EXT_meshopt_compression');
   for (const { buffer, extensions } of bufferViews) {
     const index = bufferIndex(buffer);
     const meshopt = extensions?.EXT_meshopt_compression;
-    // Chỉ dùng buffer giữ chỗ ở khai báo view EXT, không dùng làm nguồn byte.
-    requireBytes(meshopt === undefined ? index : bufferIndex(meshopt?.buffer));
+    // Buffer giữ chỗ chỉ dùng với EXT bắt buộc, để decoder thiếu không khiến parser đọc buffer gốc.
+    if (!hasBytes(index) && (meshopt === undefined || !requiresExtMeshopt)) {
+      throw new Error('A buffer view without local bytes requires EXT_meshopt_compression.');
+    }
+    if (meshopt !== undefined) requireBytes(bufferIndex(meshopt?.buffer));
     const khrMeshopt = extensions?.KHR_meshopt_compression;
     if (khrMeshopt !== undefined) requireBytes(bufferIndex(khrMeshopt?.buffer));
   }
