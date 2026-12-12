@@ -1,6 +1,8 @@
 import { decideMode, detectEnv } from './gate';
 import type { PanelContent, PanelLink } from './types';
 
+let mountedRoom: { dispose(): void } | undefined;
+
 function renderPanelBody(body: HTMLElement, panel: PanelContent): void {
   const doc = body.ownerDocument;
   body.replaceChildren();
@@ -79,6 +81,7 @@ function bindRoomList(root: HTMLElement, content: Record<string, PanelContent>):
 }
 
 export async function startRoom(): Promise<void> {
+  if (mountedRoom) return;
   const root = document.getElementById('room-root');
   const dataScript = document.getElementById('room-data');
   if (!root || !dataScript) return;
@@ -94,10 +97,11 @@ export async function startRoom(): Promise<void> {
     stage.hidden = false;
     if (progress) progress.hidden = false;
     const { mountRoom } = await import('./app');
-    await mountRoom(root, data);
-  } catch {
+    mountedRoom = await mountRoom(root, data);
+  } catch (error) {
     root.classList.remove('room--3d');
     if (stage) stage.hidden = true;
+    console.warn('room: 3D không khởi động được', error instanceof Error ? error.message : String(error));
   } finally {
     if (progress) progress.hidden = true;
   }

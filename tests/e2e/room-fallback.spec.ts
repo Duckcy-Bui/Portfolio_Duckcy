@@ -1,6 +1,8 @@
 import AxeBuilder from '@axe-core/playwright';
 import { expect, test, type Page, type Response } from '@playwright/test';
 
+const appChunk = /\/_astro\/app\./;
+
 async function expectRoomList(page: Page) {
   const response = await page.goto('/room/');
   expect(response?.status()).toBe(200);
@@ -52,6 +54,7 @@ test('the room opens its info panel without WebGL or a Three.js download', async
   await expect(panel.getByRole('link', { name: 'Xem bản 2D', exact: true })).toHaveAttribute('href', '/');
   await expectNoSeriousViolations(page);
 
+  expect(scripts.map((script) => script.url())).not.toContainEqual(expect.stringMatching(appChunk));
   const unexpected = await Promise.all(scripts.map(async (script) => (
     (await script.text()).includes('WebGLRenderer') ? script.url() : null
   )));
@@ -59,11 +62,29 @@ test('the room opens its info panel without WebGL or a Three.js download', async
   expect(errors).toEqual([]);
 });
 
+test('real WebGL loads the app stub and a failed mount restores the interactive list', async ({ page }) => {
+  const [appResponse] = await Promise.all([page.waitForResponse(appChunk), expectRoomList(page)]);
+  expect(appResponse.status()).toBe(200);
+  await expect(page.locator('#room-root')).not.toHaveClass(/room--3d/);
+  await expect(page.locator('#room-list')).toBeVisible();
+  await page.locator('#room-list').getByRole('button', { name: 'Duckcy' }).click();
+  const panel = page.locator('#room-panel');
+  await expect(panel).toBeVisible();
+  await expect(panel.getByRole('heading', { name: 'Duckcy', exact: true })).toBeVisible();
+});
+
+test('the unenhanced room has no serious or critical Axe violations', async ({ page }) => {
+  await page.route('**/_astro/**/*.js', (route) => route.abort());
+  await expectRoomList(page);
+  await expect(page.locator('#room-list button[data-room-id]:disabled')).toHaveCount(17);
+  await expectNoSeriousViolations(page);
+});
+
 test.describe('the room without JavaScript', () => {
   test.use({ javaScriptEnabled: false });
 
   test('retains the list and its native 2D links', async ({ page }) => {
     await expectRoomList(page);
-    await expectNoSeriousViolations(page);
+    await expect(page.locator('#room-list button[data-room-id]:disabled')).toHaveCount(17);
   });
 });

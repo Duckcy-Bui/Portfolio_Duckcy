@@ -3,10 +3,11 @@ import GameLaunch from '../components/GameLaunch.astro';
 import SiteLayout from '../layouts/SiteLayout.astro';
 import { buildRoomContent } from '../room/content';
 import { ROOM_OBJECTS } from '../room/registry';
+import { serializeRoomData } from '../room/serialize';
 import '../styles/room.css';
 
 const content = buildRoomContent();
-const roomJson = JSON.stringify(content).replace(/</g, '\\u003c');
+const roomJson = serializeRoomData(content);
 ---
 <SiteLayout title="Room tour" description="Explore the objects in Hai Duc's room to learn about his work, projects and skills.">
   <div id="room-root" class="room-shell">

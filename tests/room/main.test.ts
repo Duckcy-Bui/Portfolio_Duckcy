@@ -1,0 +1,128 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { buildRoomContent } from '../../src/room/content';
+import { startRoom } from '../../src/room/main';
+import { ROOM_OBJECTS } from '../../src/room/registry';
+
+const { loadApp, mountRoom } = vi.hoisted(() => ({ loadApp: vi.fn(), mountRoom: vi.fn() }));
+
+vi.mock('../../src/room/app', () => {
+  loadApp();
+  return { mountRoom };
+});
+
+function roomFixture() {
+  const data = buildRoomContent();
+  document.body.innerHTML = `<div id="room-root">
+    <div id="room-loading"><a href="/">Back to the 2D site</a><progress hidden></progress></div>
+    <div id="room-stage" hidden><canvas id="room-canvas" tabindex="0" aria-hidden="true"></canvas></div>
+    <ul id="room-list" role="list">${ROOM_OBJECTS.map(({ id, label }) => `<li>
+      <button type="button" data-room-id="${id}" aria-controls="room-panel" aria-expanded="false" disabled>${label}</button>
+      <a href="${data[id].twoDHref}">${data[id].twoDLabel}</a>
+    </li>`).join('')}</ul>
+    <aside id="room-panel" hidden aria-live="polite" aria-labelledby="room-panel-title">
+      <div class="room-panel-heading">
+        <h2 id="room-panel-title"></h2><button id="room-panel-close" type="button">Close</button>
+      </div>
+      <div id="room-panel-body"></div><div id="room-panel-links"></div>
+      <div id="room-game-slot" hidden><button type="button">Play Game</button></div>
+    </aside>
+    <script type="application/json" id="room-data"></script>
+  </div>`;
+  document.getElementById('room-data')!.textContent = JSON.stringify(data);
+  const button = (id: string) => document.querySelector<HTMLButtonElement>(`[data-room-id="${id}"]`)!;
+  return {
+    root: document.getElementById('room-root')!,
+    stage: document.getElementById('room-stage')!,
+    progress: document.querySelector<HTMLProgressElement>('#room-loading progress')!,
+    list: document.getElementById('room-list')!,
+    buttons: [...document.querySelectorAll<HTMLButtonElement>('#room-list button')],
+    panel: document.getElementById('room-panel')!,
+    close: document.querySelector<HTMLButtonElement>('#room-panel-close')!,
+    gameSlot: document.getElementById('room-game-slot')!,
+    button,
+  };
+}
+
+describe('startRoom', () => {
+  let room: ReturnType<typeof roomFixture>;
+
+  beforeEach(() => {
+    room = roomFixture();
+    mountRoom.mockReset();
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null);
+  });
+
+  afterEach(() => vi.restoreAllMocks());
+
+  it('binds the list before the probe and never imports the app in list mode', async () => {
+    let enabledAtProbe = false;
+    vi.mocked(HTMLCanvasElement.prototype.getContext).mockImplementation(() => {
+      enabledAtProbe = room.buttons.every((button) => !button.disabled);
+      return null;
+    });
+
+    await startRoom();
+
+    expect(enabledAtProbe).toBe(true);
+    expect(loadApp).not.toHaveBeenCalled();
+    expect(mountRoom).not.toHaveBeenCalled();
+    expect(room.list.hidden).toBe(false);
+    room.button('duck').click();
+    expect(room.panel.hidden).toBe(false);
+    expect(room.panel.querySelector('h2')?.textContent).toBe('Duckcy');
+  });
+
+  it.each([new Error('mount failed'), 'mount failed'])('restores the list and logs a rejected mount (%s)', async (error) => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const context = { getExtension: () => null } as unknown as WebGL2RenderingContext;
+    vi.mocked(HTMLCanvasElement.prototype.getContext).mockReturnValue(context);
+    const loadingState = vi.fn();
+    mountRoom.mockImplementationOnce(async () => {
+      loadingState(room.root.classList.contains('room--3d'), room.stage.hidden, room.progress.hidden);
+      throw error;
+    });
+
+    await startRoom();
+
+    expect(mountRoom).toHaveBeenCalledExactlyOnceWith(room.root, expect.objectContaining({ duck: expect.any(Object) }));
+    expect(loadingState).toHaveBeenCalledExactlyOnceWith(true, false, false);
+    expect(room.root.classList.contains('room--3d')).toBe(false);
+    expect(room.stage.hidden).toBe(true);
+    expect(room.progress.hidden).toBe(true);
+    expect(room.list.hidden).toBe(false);
+    expect(room.buttons.every((button) => !button.disabled)).toBe(true);
+    room.button('duck').click();
+    expect(room.panel.hidden).toBe(false);
+    expect(warn).toHaveBeenCalledExactlyOnceWith('room: 3D không khởi động được', 'mount failed');
+  });
+
+  it.each(['Escape', 'Close'])('returns focus to the opening button on %s', async (method) => {
+    await startRoom();
+    const trigger = room.button('bookshelf');
+    trigger.click();
+    expect(document.activeElement).toBe(room.close);
+
+    if (method === 'Escape') {
+      room.close.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    } else {
+      room.close.click();
+    }
+
+    expect(room.panel.hidden).toBe(true);
+    expect(trigger.getAttribute('aria-expanded')).toBe('false');
+    expect(document.activeElement).toBe(trigger);
+  });
+
+  it('shows the game slot only for the arcade', async () => {
+    await startRoom();
+    room.button('duck').click();
+    expect(room.gameSlot.hidden).toBe(true);
+
+    room.button('arcade').click();
+    expect(room.panel.hidden).toBe(false);
+    expect(room.gameSlot.hidden).toBe(false);
+
+    room.button('bookshelf').click();
+    expect(room.gameSlot.hidden).toBe(true);
+  });
+});
