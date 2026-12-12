@@ -48,3 +48,11 @@ Nếu vượt số tam giác, giảm lưới ở bản nguồn rồi xuất lạ
 | `cv` | Download CV |
 | `arcade` | Cloud Rescue |
 | `theme-lamp` | Change theme |
+
+## Cổng phát hành và dựng để kiểm thử
+
+`npm run build` tạo bản phát hành trong `dist`. Playwright tự chạy `npm run build:e2e` để dựng bản có hook trong `dist-e2e`. Hai bản preview ở cổng 4322 và 4321 tương ứng. Project release kiểm các biến thể URL trên đúng `dist`. Lighthouse chỉ đo `dist` ở cổng 4323 và vẫn chạy intro theo quy tắc lần ghé đầu. QA đối chiếu digest của cả hai bản. Mục tiêu hiện khung đầu trong 6 giây được nghiệm thu trên điện thoại thật.
+
+Các pane nhận màu theme thuộc cảnh cố định. GLB đèn không cần mang node pane. CLI kiểm tối đa 8.000 tam giác trên định nghĩa mesh và cạnh texture 1.024 px sau tối ưu. Loader cắt tải từng tệp ở 3.000.000 byte. Verify lặp kiểm byte và texture trên từng GLB phát hành, đếm tam giác theo số instance, yêu cầu transform hữu hạn và tối đa 64 node. GLB hiện tại lớn nhất có 30 node. Verify cũng kiểm tổng GLB 8.000.000 byte và tổng JS riêng của phòng 250.000 byte gzip.
+
+Giới hạn cấp phát giải nén meshopt và accessor trước parser được hoãn vì cần kiểm riêng kích thước đầu ra giải nén trước khi Three.js cấp phát. Cap hiện tại giới hạn byte truyền. Khi đưa tài sản mới vào, kiểm cả lỗi giải mã texture, xác nhận thu hồi blob URL và kiểm đường loader không báo model đã tải nếu texture bắt buộc giải mã lỗi.

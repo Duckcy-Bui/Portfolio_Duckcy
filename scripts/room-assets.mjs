@@ -9,11 +9,12 @@ import { getObject } from '../src/room/registry.ts';
 
 const MAX_TRIANGLES = 8_000;
 const MAX_TEXTURE = 1_024;
+export const MAX_ROOM_GLB_NODES = 64;
 const JSON_CHUNK = 0x4e4f534a;
 const BIN_CHUNK = 0x004e4942;
 const PNG_SIGNATURE = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
 
-function readGlb(bytes) {
+export function readGlb(bytes) {
   if (bytes.length < 20 || bytes.readUInt32LE(0) !== 0x46546c67
     || bytes.readUInt32LE(4) !== 2 || bytes.readUInt32LE(8) !== bytes.length
     || bytes.readUInt32LE(16) !== JSON_CHUNK) {
@@ -43,15 +44,25 @@ function readGlb(bytes) {
   return { json, bin };
 }
 
-function triangleCount({ meshes = [], accessors = [] }) {
+function triangleCount({ meshes = [], accessors = [], nodes = [] }, countInstances) {
+  const counts = meshes.map(() => 0);
+  if (countInstances) for (const node of nodes) {
+    if (node.mesh === undefined) continue;
+    if (!Number.isInteger(node.mesh) || counts[node.mesh] === undefined) throw new Error('Invalid node mesh index.');
+    const instanceAccessors = Object.values(node.extensions?.EXT_mesh_gpu_instancing?.attributes ?? {});
+    const instances = instanceAccessors.length ? accessors[instanceAccessors[0]]?.count : 1;
+    if (!Number.isSafeInteger(instances) || instances < 1 ||
+      instanceAccessors.some((index) => accessors[index]?.count !== instances)) throw new Error('Invalid mesh instance count.');
+    counts[node.mesh] += instances;
+  }
   let triangles = 0;
-  for (const { primitives } of meshes) {
+  for (const [index, { primitives }] of meshes.entries()) {
     for (const { mode = 4, indices, attributes } of primitives) {
       if (mode === 0 || mode === 1 || mode === 2 || mode === 3) continue;
       if (mode !== 4 && mode !== 5 && mode !== 6) throw new Error('Unsupported GLB primitive mode.');
       const count = accessors[indices ?? attributes?.POSITION]?.count;
       if (!Number.isSafeInteger(count) || count < 0) throw new Error('Missing or invalid GLB primitive accessor count.');
-      triangles += mode === 4 ? Math.floor(count / 3) : Math.max(0, count - 2);
+      triangles += (mode === 4 ? Math.floor(count / 3) : Math.max(0, count - 2)) * Math.max(1, counts[index]);
       if (!Number.isSafeInteger(triangles)) throw new Error('Invalid GLB triangle total.');
     }
   }
@@ -152,9 +163,26 @@ function maxTextureEdge({ images = [], textures = [], buffers = [], bufferViews 
   return maxTexture;
 }
 
+export function measureGlb({ json, bin }, countInstances = false) {
+  return { triangles: triangleCount(json, countInstances), maxTexture: maxTextureEdge(json, bin) };
+}
+
 export function parseGlbStats(bytes) {
-  const { json, bin } = readGlb(bytes);
-  return { triangles: triangleCount(json), maxTexture: maxTextureEdge(json, bin) };
+  return measureGlb(readGlb(bytes));
+}
+
+export function checkReleaseGlb(glb) {
+  const nodes = glb.json.nodes ?? [];
+  if (!Array.isArray(nodes)) return ['Invalid GLB nodes.'];
+  if (nodes.length > MAX_ROOM_GLB_NODES) return ['Node count exceeds ' + MAX_ROOM_GLB_NODES + '.'];
+  for (const node of nodes) for (const [field, length] of [['matrix', 16], ['translation', 3], ['rotation', 4], ['scale', 3]]) {
+    if (!node || typeof node !== 'object') return ['Invalid GLB node.'];
+    const values = node[field];
+    if (values !== undefined && (!Array.isArray(values) || values.length !== length || !values.every(Number.isFinite))) {
+      return ['Non-finite node transform or invalid transform length.'];
+    }
+  }
+  return checkBudget(measureGlb(glb, true));
 }
 
 export function checkBudget({ triangles, maxTexture }) {

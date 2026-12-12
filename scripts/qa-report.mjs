@@ -2,7 +2,7 @@
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
-import { LIGHTHOUSE_PAGES, LIGHTHOUSE_RUNS, redactDiagnostic, redactReport } from './room-checks.mjs';
+import { LIGHTHOUSE_ORIGIN, LIGHTHOUSE_PAGES, LIGHTHOUSE_RUNS, lighthouseScores, redactDiagnostic, redactReport } from './room-checks.mjs';
 import { artifactManifest, PRIVATE_PROFILE_VALUES } from './verify-site.mjs';
 
 async function readEvidence(file) {
@@ -14,13 +14,28 @@ async function readEvidence(file) {
   }
 }
 
-function matchesRoute(value, route) {
-  const urls = [value?.requestedUrl, value?.finalUrl].filter((url) => url !== undefined);
-  return urls.length > 0 && urls.every((url) => {
-    if (typeof url !== 'string') return false;
-    try { return new URL(url).pathname === route; }
-    catch { return false; }
-  });
+function scoredRun(raw, run, route) {
+  const url = LIGHTHOUSE_ORIGIN + route;
+  if (raw?.requestedUrl !== url || raw?.finalUrl !== url
+    || (raw.mainDocumentUrl !== undefined && raw.mainDocumentUrl !== url)
+    || (raw.finalDisplayedUrl !== undefined && raw.finalDisplayedUrl !== url)
+    || typeof raw.fetchTime !== 'string' || !Number.isFinite(Date.parse(raw.fetchTime))
+    || typeof raw.lighthouseVersion !== 'string' || !raw.lighthouseVersion
+    || raw.fetchTime !== run.fetchedAt || raw.lighthouseVersion !== run.lighthouseVersion) return null;
+  const scores = lighthouseScores(raw);
+  if (!scores || !run.scores || Object.keys(scores).length !== Object.keys(run.scores).length
+    || Object.entries(scores).some(([key, score]) => run.scores[key] !== score)) return null;
+  return scores;
+}
+
+function browserProjects(suites, projects = new Set()) {
+  for (const suite of suites ?? []) {
+    for (const spec of suite.specs ?? []) {
+      for (const test of spec.tests ?? []) if (test.results?.some(({ status }) => status === 'passed')) projects.add(test.projectName);
+    }
+    browserProjects(suite.suites, projects);
+  }
+  return projects;
 }
 
 async function writeQaReport() {
@@ -33,28 +48,47 @@ async function writeQaReport() {
   const performance = await readEvidence('artifacts/lighthouse-summary.json');
   const audit = await readEvidence('artifacts/npm-audit.json');
   const performanceReports = [];
-  const expectedRoutes = new Set(LIGHTHOUSE_PAGES.map(([, route]) => route));
+  const expectedRoutes = new Map(LIGHTHOUSE_PAGES.map(([, route, performance, accessibility]) => [route, { performance, accessibility }]));
   const seenRoutes = new Set();
   const seenPaths = new Set();
-  let performanceCoverage = true;
+  let performanceCoverage = performance.value?.origin === LIGHTHOUSE_ORIGIN;
   const auditedPages = Array.isArray(performance.value?.pages) ? performance.value.pages : [];
   for (const page of auditedPages) {
     const route = page?.route;
     const runs = Array.isArray(page?.runs) ? page.runs : [];
     if (!expectedRoutes.has(route) || seenRoutes.has(route) || runs.length !== LIGHTHOUSE_RUNS) performanceCoverage = false;
     seenRoutes.add(route);
+    const scores = [];
     for (const [index, run] of runs.entries()) {
       const raw = typeof run?.report === 'string' && run.report ? await readEvidence(run.report) : { unavailable: 'Missing report path' };
       const path = !raw.unavailable && await realpath(raw.path).catch(() => null);
-      if (!path || seenPaths.has(path) || !matchesRoute(raw.value, route)) performanceCoverage = false;
+      const measured = scoredRun(raw.value, run, route);
+      if (!path || seenPaths.has(path) || !measured) performanceCoverage = false;
+      if (measured) scores.push(measured);
       if (path) seenPaths.add(path);
       performanceReports.push({ route, run: index + 1, path: raw.path, sha256: raw.sha256, unavailable: raw.unavailable, fetchedAt: raw.value?.fetchTime });
+    }
+    const expected = expectedRoutes.get(route);
+    if (expected && scores.length === LIGHTHOUSE_RUNS) {
+      const median = scores.map(({ performance }) => performance).sort((a, b) => a - b)[Math.floor(LIGHTHOUSE_RUNS / 2)];
+      const minimum = Math.min(...scores.map(({ accessibility }) => accessibility));
+      performanceCoverage &&= median >= expected.performance && minimum >= expected.accessibility
+        && page.medianPerformance === median && page.minimumAccessibility === minimum && page.passed === true;
     }
   }
   performanceCoverage &&= seenRoutes.size === expectedRoutes.size;
   let artifact;
   try { artifact = await artifactManifest('dist'); }
   catch (error) { artifact = { unavailable: error.code || error.message }; }
+  let hooksArtifact;
+  try { hooksArtifact = await artifactManifest('dist-e2e'); }
+  catch (error) { hooksArtifact = { unavailable: error.code || error.message }; }
+  const testedProjects = browserProjects(browser.value?.suites);
+  const allProjects = ['desktop-chromium', 'mobile-chromium', 'release-chromium'].every((name) => testedProjects.has(name));
+  const bindings = browserBuild.value;
+  const browserArtifactMatches = Boolean(bindings?.schemaVersion === 2 && artifact.digest && hooksArtifact.digest
+    && artifact.digest !== hooksArtifact.digest && bindings.releaseArtifactDigest === artifact.digest
+    && bindings.hooksArtifactDigest === hooksArtifact.digest);
   const failedBrowser = (browser.value?.stats?.unexpected || 0) > 0 || (browser.value?.stats?.flaky || 0) > 0;
   const report = {
     schemaVersion: 1,
@@ -66,6 +100,7 @@ async function writeQaReport() {
       node: process.version,
     },
     artifact,
+    hooksArtifact,
     evidence: {
       staticVerification: {
         path: verification.path,
@@ -80,11 +115,11 @@ async function writeQaReport() {
         sha256: browser.sha256,
         unavailable: browser.unavailable,
         passed: browser.value ? !failedBrowser && browser.value.stats?.expected > 0 : null,
-        artifactMatches: Boolean(browserBuild.value?.artifactDigest && browserBuild.value.artifactDigest === artifact.digest),
-        completeRun: browserBuild.value ? browserBuild.value.filteredRun === false : false,
+        artifactMatches: browserArtifactMatches,
+        completeRun: bindings?.filteredRun === false && allProjects,
         buildBinding: { path: browserBuild.path, sha256: browserBuild.sha256, unavailable: browserBuild.unavailable, ...browserBuild.value },
         stats: browser.value?.stats,
-        target: 'http://127.0.0.1:4321',
+        targets: { hooks: 'http://127.0.0.1:4321', release: 'http://127.0.0.1:4322' },
         liveProduction: false,
         externalServices: 'The AI proxy is mocked for deterministic interface/failure tests. The certificate uses locally hosted official badge artwork; tests block Credly requests to verify independence. Live AI provider responses are a separate acceptance check.',
       },

@@ -6,11 +6,20 @@ import ts from 'typescript';
 export const SITE_ORIGIN = 'https://duckcy.me';
 export const ROOM_ROUTE = '/room/';
 export const LIGHTHOUSE_RUNS = 3;
+export const LIGHTHOUSE_ORIGIN = 'http://127.0.0.1:4323';
 export const LIGHTHOUSE_PAGES = [
   ['home', '/', 90, 95],
   ['projects', '/projects/', 90, 95],
   ['room', ROOM_ROUTE, 75, 95],
 ];
+
+export function lighthouseScores(report) {
+  const entries = Object.entries(report?.categories ?? {});
+  if (report?.runtimeError || !entries.every(([, item]) =>
+    Number.isFinite(item?.score) && item.score >= 0 && item.score <= 1)) return null;
+  const scores = Object.fromEntries(entries.map(([name, item]) => [name, Math.round(item.score * 100)]));
+  return Number.isInteger(scores.performance) && Number.isInteger(scores.accessibility) ? scores : null;
+}
 
 function localPath(url) {
   if (url.origin !== SITE_ORIGIN) return null;
@@ -184,6 +193,68 @@ function comparableText(text) {
   return text.replace(/[\p{Zs}\p{Cf}]+/gu, ' ').replace(/\p{Pd}/gu, '-').toLowerCase();
 }
 
+const words = (text) => text.normalize('NFKC').toLowerCase().match(/[\p{L}\p{M}\p{Nd}]+/gu) ?? [];
+const months = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+
+function dateVariants(value) {
+  const match = /^(\d{1,2})\/(\d{1,2})\/(\d{4})$/.exec(value);
+  if (!match) return [];
+  const [, day, month, year] = match;
+  const d = Number(day), m = Number(month);
+  if (d < 1 || d > 31 || m < 1 || m > 12) return [];
+  const dd = String(d).padStart(2, '0'), mm = String(m).padStart(2, '0');
+  const monthName = months[m - 1];
+  const numeric = [dd + '/' + mm + '/' + year, d + '/' + m + '/' + year,
+    year + '-' + mm + '-' + dd, dd + '-' + mm + '-' + year];
+  const named = [monthName, monthName.slice(0, 3)].flatMap((name) =>
+    [String(d), dd].flatMap((part) => [part + ' ' + name + ' ' + year, part + '-' + name + '-' + year]));
+  return [...numeric, ...named, d + ' tháng ' + m + ' năm ' + year];
+}
+
+export function documentStrings(document) {
+  const text = document.documentElement.textContent;
+  const values = [text, text.replace(/\s+/gu, ' ')];
+  for (const element of document.querySelectorAll('*')) {
+    for (const { value } of element.attributes) values.push(value);
+  }
+  return values;
+}
+
+export function jsonStrings(value) {
+  const strings = [];
+  const pending = [value];
+  while (pending.length) {
+    const item = pending.pop();
+    if (typeof item === 'string') strings.push(item);
+    else if (item && typeof item === 'object') {
+      if (Array.isArray(item)) for (const entry of item) pending.push(entry);
+      else for (const [key, entry] of Object.entries(item)) pending.push(key, entry);
+    }
+  }
+  return strings;
+}
+
+export function staticJavaScriptStrings(source) {
+  const parsed = ts.createSourceFile('inspection.js', source, ts.ScriptTarget.Latest, false, ts.ScriptKind.JS);
+  const strings = [];
+  const folded = new WeakMap();
+  const visit = (node) => {
+    ts.forEachChild(node, visit);
+    if (ts.isStringLiteralLike(node)) folded.set(node, node.text);
+    else if (ts.isParenthesizedExpression(node)) folded.set(node, folded.get(node.expression));
+    else if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.PlusToken) {
+      const left = folded.get(node.left), right = folded.get(node.right);
+      if (left !== undefined && right !== undefined) {
+        const value = left + right;
+        folded.set(node, value);
+        strings.push(value);
+      }
+    }
+  };
+  visit(parsed);
+  return strings;
+}
+
 function prepareFields(values) {
   return Object.entries(values).flatMap(([field, value]) => {
     if (typeof value !== 'string' || !value) return [];
@@ -191,7 +262,8 @@ function prepareFields(values) {
     const runs = normalized.match(digitLikeRun);
     return [{
       field,
-      variants: new Set(unicodeViews(value).map(comparableText).filter(Boolean)),
+      variants: new Set([...unicodeViews(value), ...dateVariants(normalized)].map(comparableText).filter(Boolean)),
+      address: field === 'location' ? words(value) : [],
       digits: runs?.[0] === normalized ? digitStreams(normalized)[0] : undefined,
     }];
   });
@@ -206,7 +278,9 @@ function matchingFields(text, fields) {
   const digits = fields.some(({ digits }) => digits) ? matchingDigitFields(views.flatMap(digitStreams), fields) : [];
   const comparable = [...new Set(views.map(comparableText))];
   return fields.filter((field) => digits.includes(field)
-    || [...field.variants].some((value) => comparable.some((view) => view.includes(value)))).map(({ field }) => field);
+    || [...field.variants].some((value) => comparable.some((view) => view.includes(value)))
+    || (field.address.length > 1 && comparable.some((view) => view.includes(field.address[0])
+      && (' ' + words(view).join(' ') + ' ').includes(' ' + field.address.join(' ') + ' ')))).map(({ field }) => field);
 }
 
 export function findPrivate(texts, values) {

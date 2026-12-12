@@ -25,13 +25,31 @@ export default defineConfig({
     launchOptions: executablePath ? { executablePath } : {},
   },
   projects: [
-    { name: 'desktop-chromium', use: { ...devices['Desktop Chrome'], viewport: { width: 1440, height: 1000 } } },
-    { name: 'mobile-chromium', use: { ...devices['Pixel 7'] } },
+    { name: 'desktop-chromium', testIgnore: '**/room-release.spec.ts', use: { ...devices['Desktop Chrome'], viewport: { width: 1440, height: 1000 } } },
+    { name: 'mobile-chromium', testIgnore: '**/room-release.spec.ts', use: { ...devices['Pixel 7'] } },
+    {
+      name: 'release-chromium',
+      testMatch: '**/room-release.spec.ts',
+      use: {
+        ...devices['Desktop Chrome'],
+        baseURL: 'http://127.0.0.1:4322',
+        launchOptions: {
+          ...(executablePath ? { executablePath } : {}),
+          args: ['--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist'],
+        },
+      },
+    },
   ],
-  webServer: {
-    command: 'npm run preview -- --host 127.0.0.1 --port 4321 --ignore-lock',
-    url: 'http://127.0.0.1:4321',
-    reuseExistingServer: !process.env.CI,
-    timeout: 30_000,
-  },
+  webServer: [
+    {
+      command: 'npm run build:e2e && ROOM_TEST_HOOKS_BUILD=1 npm run preview -- --host 127.0.0.1 --port 4321 --ignore-lock',
+      url: 'http://127.0.0.1:4321',
+      timeout: 60_000,
+    },
+    {
+      command: 'ROOM_TEST_HOOKS_BUILD=0 npm run preview -- --host 127.0.0.1 --port 4322 --ignore-lock',
+      url: 'http://127.0.0.1:4322',
+      timeout: 30_000,
+    },
+  ],
 });

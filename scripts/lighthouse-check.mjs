@@ -4,15 +4,15 @@ import { existsSync } from 'node:fs';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { chromium } from '@playwright/test';
-import { LIGHTHOUSE_PAGES, LIGHTHOUSE_RUNS } from './room-checks.mjs';
+import { LIGHTHOUSE_ORIGIN, LIGHTHOUSE_PAGES, LIGHTHOUSE_RUNS, lighthouseScores } from './room-checks.mjs';
 import { artifactManifest } from './verify-site.mjs';
 
-const origin = 'http://127.0.0.1:4323';
+const origin = LIGHTHOUSE_ORIGIN;
 const chromePath = process.env.CHROME_PATH || process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH || chromium.executablePath();
 if (!existsSync(chromePath)) throw new Error('Install Chromium with npx playwright install chromium, or set CHROME_PATH.');
 await mkdir('artifacts/lighthouse', { recursive: true });
 const before = await artifactManifest('dist');
-const server = spawn(process.execPath, [resolve('node_modules/astro/bin/astro.mjs'), 'preview', '--host', '127.0.0.1', '--port', '4323', '--ignore-lock'], { stdio: 'ignore' });
+const server = spawn(process.execPath, [resolve('node_modules/astro/bin/astro.mjs'), 'preview', '--host', '127.0.0.1', '--port', '4323', '--ignore-lock'], { env: { ...process.env, ROOM_TEST_HOOKS_BUILD: '0' }, stdio: 'ignore' });
 let serverError;
 server.on('error', (error) => { serverError = error; });
 const stopServer = () => server.kill('SIGTERM');
@@ -49,8 +49,10 @@ try {
       console.log(`Cold mobile Lighthouse: ${route}, run ${attempt}/${LIGHTHOUSE_RUNS}`);
       await runLighthouse(`${origin}${route}`, output);
       const result = JSON.parse(await readFile(`${output}.report.json`, 'utf8'));
-      if (result.runtimeError) throw new Error(result.runtimeError.message);
-      const scores = Object.fromEntries(Object.entries(result.categories).map(([category, value]) => [category, Math.round(value.score * 100)]));
+      const scores = lighthouseScores(result);
+      if (!scores || result.requestedUrl !== origin + route || result.finalUrl !== origin + route) {
+        throw new Error('Invalid Lighthouse run for ' + route);
+      }
       runs.push({
         report: `${output}.report.json`, fetchedAt: result.fetchTime, lighthouseVersion: result.lighthouseVersion,
         scores, metrics: Object.fromEntries(['first-contentful-paint', 'largest-contentful-paint', 'cumulative-layout-shift', 'total-blocking-time'].map((key) => [key, result.audits[key]?.numericValue])),

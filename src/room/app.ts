@@ -40,7 +40,8 @@ export async function mountRoom(
   const stage = root.querySelector<HTMLElement>('#room-stage');
   const canvas = stage?.querySelector<HTMLCanvasElement>('#room-canvas');
   if (!win || !stage || !canvas) throw new Error('Room canvas is missing.');
-  const params = new URLSearchParams(win.location.search);
+  const hooksBuild = import.meta.env.ROOM_TEST_HOOKS ?? (import.meta.env.MODE === 'test');
+  const params = hooksBuild ? new URLSearchParams(win.location.search) : undefined;
 
   const cleanups: Array<() => void> = [];
   const modelLifetime = new AbortController();
@@ -126,7 +127,7 @@ export async function mountRoom(
     const sendDuck = (event: DuckEvent) => {
       if (duck?.send(event)) requestFrame();
     };
-    let introPending = !params.has('room-test') || params.has('room-intro');
+    let introPending = !hooksBuild || !params?.has('room-test') || params.has('room-intro');
     let intro: ReturnType<typeof startRoomIntro>;
     const stopIntro = (restoreOverview = true) => {
       introPending = false;
@@ -428,7 +429,7 @@ export async function mountRoom(
     cleanups.push(() => bodyObserver.disconnect());
     bodyObserver.observe(doc.body, { attributeFilter: ['class'] });
 
-    if (params.has('room-test')) {
+    if (hooksBuild && params?.has('room-test')) {
       const testPicker = createScreenPicker(canvas, camera, parts.objects, pickingRoots, hitTest);
       const hook: RoomTestHook = {
         screenPoint: (id) => disposed ? null : testPicker.screenPoint(id),

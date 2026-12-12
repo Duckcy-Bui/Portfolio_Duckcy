@@ -2,7 +2,9 @@ import type { AnimationClip, Group } from 'three';
 import type { GLTFParser } from 'three/addons/loaders/GLTFLoader.js';
 import { disposeObject, disposeOtherScenes } from './resources';
 
-export const MAX_ROOM_GLB_BYTES = 3_000_000;
+import { MAX_ROOM_GLB_BYTES } from './asset-limits';
+
+export { MAX_ROOM_GLB_BYTES } from './asset-limits';
 
 class ModelTooLarge extends Error {}
 

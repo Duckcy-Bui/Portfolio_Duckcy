@@ -1,3 +1,5 @@
+import { JSDOM } from 'jsdom';
+import { roomGlb } from '../e2e/fixtures/room-glb';
 import { spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { closeSync, openSync, readFileSync } from 'node:fs';
@@ -6,9 +8,11 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { gzipSync } from 'node:zlib';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { digitStreams, findPrivate, glbBudget, gzipBytes, jsReach, LIGHTHOUSE_PAGES, LIGHTHOUSE_RUNS, normalizeForScan, redactDiagnostic, roomOnlyFiles } from '../../scripts/room-checks.mjs';
+import { digitStreams, documentStrings, jsonStrings, staticJavaScriptStrings, findPrivate, glbBudget, gzipBytes, jsReach, LIGHTHOUSE_PAGES, LIGHTHOUSE_RUNS, normalizeForScan, redactDiagnostic, roomOnlyFiles } from '../../scripts/room-checks.mjs';
 import { artifactManifest, REQUIRED_ROUTES, SITE_ORIGIN, verifySite } from '../../scripts/verify-site.mjs';
 import { findPrivate as frozenFindPrivate, redactDiagnostic as frozenRedactDiagnostic } from './room-checks-403c979.fixture.mjs';
+
+import { findPrivate as previousFindPrivate, redactDiagnostic as previousRedact } from './room-checks-1fb248e.fixture.mjs';
 
 const profile = vi.hoisted(() => ({
   phone: '+999 (701) 486-203',
@@ -322,9 +326,122 @@ it('ratchets 20,000 seeded privacy compositions against the frozen 403c979 match
   expect(elapsedMs).toBeLessThan(10_000);
 });
 
+it('ratchets seeded old detection and masking and expands the corpus with composed forms', () => {
+  const start = performance.now();
+  let priorHits = 0;
+  let priorMasks = 0;
+  let regressions = 0;
+  for (const { text, digits, values } of syntheticPrivacyCorpus().generate()) {
+    const found = previousFindPrivate([text], values).includes('phone');
+    const masked = previousRedact(text, values);
+    const oldMask = masked !== text && !leakedDigits(masked, digits);
+    priorHits += Number(found);
+    priorMasks += Number(oldMask);
+    if (found && !findPrivate([text], values).includes('phone')) regressions++;
+    if (oldMask && leakedDigits(redactDiagnostic(text, values), digits)) regressions++;
+  }
+  expect(priorHits).toBeGreaterThan(0);
+  expect(priorMasks).toBeGreaterThan(0);
+  expect(regressions).toBe(0);
+  const seed = 0x1fb248e;
+  let state = seed;
+  const next = (max: number) => ((state = (Math.imul(state, 1664525) + 1013904223) >>> 0) % max);
+  const pad = (part: number) => String(part).padStart(2, '0');
+  const doc = new JSDOM('<main></main>').window.document;
+  const total = 192;
+  let misses = 0;
+  for (let i = 0; i < total; i++) {
+    const digits = String(8_000_000_000 + next(999_999_999));
+    const split = 1 + next(digits.length - 1);
+    const left = digits.slice(0, split), right = digits.slice(split);
+    doc.querySelector('main')!.innerHTML = '<span>' + left + '</span><span>' + right + '</span>';
+    const nodes = documentStrings(doc);
+    const code = staticJavaScriptStrings('("'+ left + '") + "' + right + '";');
+    const day = 1 + next(28), month = 1 + next(12), year = 2050 + next(49);
+    const date = pad(day) + '/' + pad(month) + '/' + year;
+    const display = [
+      year + '-' + pad(month) + '-' + pad(day),
+      pad(day) + '-' + pad(month) + '-' + year,
+      day + '/' + month + '/' + year,
+      day + ' ' + new Intl.DateTimeFormat('en', { month: 'long', timeZone: 'UTC' }).format(new Date(Date.UTC(year, month - 1))) + ' ' + year,
+    ][i % 4];
+    const location = 'Synthpoint ' + (1 + next(150)) + ', Quay';
+    const alternate = location.replace(/[^\p{L}\p{Nd}]+/gu, ['—', '·', '/', '_'][next(4)]);
+    const privateFields = { phone: digits, dateOfBirth: date, location };
+    const json = jsonStrings({ display, alternate });
+    if (!findPrivate(nodes, privateFields).includes('phone')) misses++;
+    if (!findPrivate(code, privateFields).includes('phone')) misses++;
+    if (findPrivate(json, privateFields).length !== 2) misses++;
+    if (!redactDiagnostic(display, privateFields).includes('<redacted:dateOfBirth>')
+      || !redactDiagnostic(alternate, privateFields).includes('<redacted:location>')) misses++;
+    if (findPrivate(['Call 123', 'Project public demo', '15 May 1999'], privateFields).length) misses++;
+  }
+  doc.defaultView?.close();
+  expect(misses).toBe(0);
+  console.info('Final room privacy ratchet', { seed, earlierSeed: fuzzSeed, previousCases: fuzzCases,
+    composedCases: total, priorHits, priorMasks, elapsedMs: Math.round(performance.now() - start) });
+});
+
+it.each([
+  ['release flag', '_astro/app.js', 'export const flag = "room-test";', 'Room test hooks'],
+  ['release hook', '_astro/shared.js', 'globalThis.__room = {};', 'Room test hooks'],
+  ['GLB extras', '_astro/prop.glb', roomGlb({ asset: { version: '2.0', extras: { label: profile.location } } }), 'Private profile field: location'],
+  ['sidecar JSON', 'room/details.json', JSON.stringify({ detail: profile.location }), 'Private profile field: location'],
+  ['sidecar CSS', '_astro/style.css', 'p::after { content: ' + JSON.stringify(profile.location) + '; }', 'Private profile field: location'],
+  ['source map', '_astro/app.js.map', JSON.stringify({ sourcesContent: ['const place = ' + JSON.stringify(profile.location)] }), 'Private profile field: location'],
+  ['loader chunk', '_astro/GLTFLoader.fixture.js', 'const value = ' + JSON.stringify(profile.location) + ';', 'Private profile field: location'],
+  ['generic shared bundle', '_astro/shared.js', 'const value = ' + JSON.stringify(profile.location) + ';', 'Private profile field: location'],
+  ['composed DOM', 'room/index.html', html(roomRoute, '<span>' + profile.telephone.slice(0, 5) + '</span><span>' + profile.telephone.slice(5) + '</span>'), 'Private profile field: telephone'],
+  ['static literal plus', '_astro/app.js', 'const value = (' + JSON.stringify(profile.telephone.slice(0, 5)) + ') + ' + JSON.stringify(profile.telephone.slice(5)) + ';', 'Private profile field: telephone'],
+  ['reformatted date', 'room/details.json', JSON.stringify({ date: profile.dateOfBirth.split('/').reverse().join('-') }), 'Private profile field: dateOfBirth'],
+  ['address separators', 'room/index.html', html(roomRoute, '<p>' + profile.location.replace(/[^\p{L}]+/gu, '—') + '</p>'), 'Private profile field: location'],
+] as const)('rejects %s without emitting fixture values', async (_name, path, body, diagnostic) => {
+  vi.spyOn(console, 'error').mockImplementation(() => {});
+  const report = await verifySite(await fixture({ [path]: body }));
+  expect(report.passed).toBe(false);
+  expect(report.failures.some(({ message }) => message.includes(diagnostic))).toBe(true);
+});
+
+it('only exempts the inherited Astro chatbot entry shared by the room and home', async () => {
+  const name = '_astro/Chatbot.astro_astro_type_script_index_0_lang.fixture.js';
+  const source = 'const ids = ["chatbot-fab","chatbot-messages","chatbot-input"]; const place = ' + JSON.stringify(profile.location);
+  const report = await verifySite(await fixture({
+    [name]: source,
+    '_astro/home.js': 'import "/' + name + '";',
+    '_astro/room.js': 'import "/' + name + '";',
+  }));
+  expect(report.passed).toBe(true);
+});
+
+it('rejects limits on individual GLBs independently of the total', async () => {
+  const image = Buffer.alloc(33);
+  Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]).copy(image);
+  image.writeUInt32BE(13, 8);
+  image.write('IHDR', 12);
+  image.writeUInt32BE(1025, 16);
+  image.writeUInt32BE(2, 20);
+  const fixtureFiles = {
+    'room/instances.glb': roomGlb({ nodes: [{ mesh: 0 }, { mesh: 0 }], accessors: [{ count: 4 }, { count: 12_003 }] }),
+    'room/nodes.glb': roomGlb({ nodes: Array.from({ length: 65 }, () => ({})) }),
+    'room/transform.glb': roomGlb({ nodes: [{ mesh: 0, translation: [null, 0, 0] }] }),
+    'room/texture.glb': roomGlb({ images: [{ uri: 'data:image/png;base64,' + image.toString('base64') }] }),
+  };
+  vi.spyOn(console, 'error').mockImplementation(() => {});
+  const report = await verifySite(await fixture(fixtureFiles));
+  expect(report.passed).toBe(false);
+  for (const diagnostic of ['Triangle count', 'Node count', 'Non-finite node transform', 'Texture dimension']) {
+    expect(report.failures.some(({ message }) => message.includes(diagnostic))).toBe(true);
+  }
+});
+
+it('documents the independent release and hooks builds and the fixed window contract', () => {
+  const docs = readFileSync('docs/room-assets.md', 'utf8');
+  for (const marker of ['dist-e2e', 'build:e2e', '6 giây', '64 node', 'blob URL', 'giải nén', 'cảnh cố định']) expect(docs.includes(marker)).toBe(true);
+});
+
 describe('room verification gate', () => {
   it('accepts a lazy renderer, shared site scripts and zero GLB files', async () => {
-    const options = await fixture({ '_astro/shared.js': `const shared = ${JSON.stringify(profile.location)};` });
+    const options = await fixture();
     const report = await verifySite(options);
     expect(report.passed).toBe(true);
     expect(report.requiredRoutes.includes(roomRoute)).toBe(false);
@@ -445,7 +562,7 @@ describe('room verification gate', () => {
     const entries = {
       'index.html': html('/', '<script type="module">import("./_astro/shared.js");</script>'
         + '<script type="application/ld+json">"import(\'/_astro/app.js\') WebGLRenderer"</script>'),
-      '_astro/shared.js': `const shared = ${JSON.stringify(profile.location)};`,
+      '_astro/shared.js': 'const shared = true;',
     };
     const options = await fixture(entries);
     expect(jsReach(options.directory, '/', readFileSync)).toEqual(new Set(['_astro/shared.js']));
@@ -498,7 +615,7 @@ describe('room verification gate', () => {
   });
 });
 
-type LighthousePage = { route: string; runs: { report: string }[] };
+type LighthousePage = { route: string; medianPerformance: number; minimumAccessibility: number; passed: boolean; runs: { report: string; fetchedAt: string; lighthouseVersion: string; scores: Record<string, number> }[] };
 
 async function qaFixture() {
   const { directory } = await fixture();
@@ -512,18 +629,29 @@ async function qaFixture() {
     await writeFile(target, JSON.stringify(value));
   };
   await write('artifacts/site-verification.json', { passed: true, artifact: manifest });
-  await write('artifacts/playwright.json', { stats: { expected: 1 } });
-  await write('artifacts/browser-build.json', { artifactDigest: manifest.digest, filteredRun: false });
+  const projects = ['desktop-chromium', 'mobile-chromium', 'release-chromium'];
+  await write('artifacts/playwright.json', { stats: { expected: 3 }, suites: [{ specs: [{
+    tests: projects.map((projectName) => ({ projectName, results: [{ status: 'passed' }] })),
+  }] }] });
+  await write('dist-e2e/proof.txt', 'hooks-fixture');
+  const hooks = await artifactManifest(join(workspace, 'dist-e2e'));
+  const bindBrowser = (releaseArtifactDigest: string) => write('artifacts/browser-build.json', {
+    schemaVersion: 2, releaseArtifactDigest, hooksArtifactDigest: hooks.digest, filteredRun: false,
+  });
+  await bindBrowser(manifest.digest);
   await write('artifacts/vitest.json', { success: true });
   const pages: LighthousePage[] = [];
   for (const [name, route] of LIGHTHOUSE_PAGES) {
     const runs = [];
     for (let index = 1; index <= LIGHTHOUSE_RUNS; index++) {
       const report = `artifacts/lighthouse/${name}-${index}.report.json`;
-      await write(report, { requestedUrl: `${origin}${route}`, finalUrl: `${origin}${route}` });
-      runs.push({ report });
+      const metadata = { fetchTime: '2075-01-02T03:04:00.000Z', lighthouseVersion: '13.5.0' };
+      await write(report, { requestedUrl: origin + route, finalUrl: origin + route, ...metadata,
+        categories: { performance: { score: 0.98 }, accessibility: { score: 1 } } });
+      runs.push({ report, fetchedAt: metadata.fetchTime, lighthouseVersion: metadata.lighthouseVersion,
+        scores: { performance: 98, accessibility: 100 } });
     }
-    pages.push({ route, runs });
+    pages.push({ route, runs, medianPerformance: 98, minimumAccessibility: 100, passed: true });
   }
   const preload = join(workspace, 'mock-profile.mjs');
   const moduleSource = `export const profile = ${JSON.stringify(profile)};`;
@@ -565,7 +693,7 @@ async function qaFixture() {
     });
     return { status: child.status, json, stdout: readFileSync(stdoutPath, 'utf8'), stderr: readFileSync(stderrPath, 'utf8') };
   };
-  return { pages, run, write, workspace, manifest };
+  return { pages, run, write, workspace, manifest, bindBrowser };
 }
 
 describe('QA report Lighthouse coverage', () => {
@@ -575,7 +703,7 @@ describe('QA report Lighthouse coverage', () => {
     expect((await run(pages, 'stale-digest')).status).toBe(1);
   });
 
-  it.each(['repeated home', 'missing room', 'extra route', 'duplicated path', 'mismatching URL'] as const)
+  it.each(['repeated home', 'missing room', 'extra route', 'duplicated path', 'mismatching URL', 'wrong origin', 'URL only', 'raw scores changed', 'runtime error', 'stale hooks digest'] as const)
     ('rejects %s', async (scenario) => {
       const { pages, run, write } = await qaFixture();
       const [home, projects, room] = pages;
@@ -585,6 +713,23 @@ describe('QA report Lighthouse coverage', () => {
         case 'missing room': summary = [home, projects]; break;
         case 'extra route': summary = [home, projects, { ...room, route: '/unexpected/' }]; break;
         case 'duplicated path': room.runs[1].report = room.runs[0].report; break;
+        case 'wrong origin':
+        case 'URL only':
+        case 'raw scores changed':
+        case 'runtime error': {
+          const origin = scenario === 'wrong origin' ? 'https://example.invalid' : 'http://127.0.0.1:4323';
+          const url = origin + '/room/';
+          const raw = { requestedUrl: url, finalUrl: url, fetchTime: room.runs[0].fetchedAt,
+            lighthouseVersion: room.runs[0].lighthouseVersion, ...(scenario === 'URL only' ? {} : {
+            categories: { performance: { score: scenario === 'raw scores changed' ? 0.42 : 0.98 }, accessibility: { score: 1 } },
+            runtimeError: scenario === 'runtime error' ? { code: 'TEST_ERROR' } : undefined,
+          }) };
+          await write(room.runs[0].report, raw);
+          break;
+        }
+        case 'stale hooks digest':
+          await write('dist-e2e/proof.txt', 'changed');
+          break;
         case 'mismatching URL':
           await write(room.runs[0].report, { requestedUrl: 'http://127.0.0.1:4323/', finalUrl: 'http://127.0.0.1:4323/room/' });
           break;
@@ -593,7 +738,7 @@ describe('QA report Lighthouse coverage', () => {
     });
 
   it.each(telephoneSeparators)('redacts encoded manifest paths and copied evidence strings in the QA JSON and process output (%s)', async (_label, separator) => {
-    const { run, write, workspace, pages } = await qaFixture();
+    const { run, write, workspace, pages, bindBrowser } = await qaFixture();
     const encoded = mixedPercent(profile.location);
     const formatted = separatedTelephone(separator);
     const encodedTelephone = mixedPercent(formatted);
@@ -603,7 +748,7 @@ describe('QA report Lighthouse coverage', () => {
     await write('artifacts/site-verification.json', {
       passed: true, artifact: manifest, failures: [{ page: `/copy/${encoded}/`, message: encodedTelephone }],
     });
-    await write('artifacts/browser-build.json', { artifactDigest: manifest.digest, filteredRun: false });
+    await bindBrowser(manifest.digest);
     const { status, json, stdout, stderr } = await run(pages, manifest.digest);
     expect.soft(status).toBe(0);
     expect.soft(json.includes('<redacted:location>')).toBe(true);

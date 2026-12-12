@@ -6,7 +6,9 @@ import { resolve, relative, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { JSDOM, VirtualConsole } from 'jsdom';
 import { profile } from '../src/data/portfolio.ts';
-import { findPrivate, glbBudget, gzipBytes, inlineScripts, jsReach, redactDiagnostic, redactReport, ROOM_ROUTE, roomOnlyFiles, SITE_ORIGIN } from './room-checks.mjs';
+import { checkReleaseGlb, readGlb } from './room-assets.mjs';
+import { MAX_ROOM_GLB_BYTES } from '../src/room/asset-limits.ts';
+import { documentStrings, findPrivate, glbBudget, gzipBytes, inlineScripts, jsReach, jsonStrings, staticJavaScriptStrings, redactDiagnostic, redactReport, ROOM_ROUTE, roomOnlyFiles, SITE_ORIGIN } from './room-checks.mjs';
 
 export { SITE_ORIGIN };
 export const REQUIRED_ROUTES = Object.freeze([
@@ -19,6 +21,7 @@ const PRIVATE_FIELDS = ['phone', 'telephone', 'dateOfBirth', 'location'];
 export const PRIVATE_PROFILE_VALUES = Object.freeze(Object.fromEntries(PRIVATE_FIELDS.map((field) => [field, profile[field]])));
 const GLB_TOTAL_LIMIT = 8_000_000;
 const ROOM_GZIP_LIMIT = 250_000;
+const ROOM_TEST_MARKERS = /\b__room\b|room-test|["']room-intro["']/;
 
 async function walk(directory, output = []) {
   for (const item of await readdir(directory, { withFileTypes: true })) {
@@ -115,7 +118,9 @@ async function runVerification({ directory = 'dist', output = 'artifacts/site-ve
 
     const reachByRoute = new Map();
     for (const [route, { document }] of pages) {
-      if (route !== ROOM_ROUTE && inlineScripts(document).some((source) => source.includes('WebGLRenderer'))) {
+      const scripts = inlineScripts(document);
+      if (scripts.some((source) => ROOM_TEST_MARKERS.test(source))) fail(route, 'Room test hooks found in release JavaScript');
+      if (route !== ROOM_ROUTE && scripts.some((source) => source.includes('WebGLRenderer'))) {
         fail(route, 'Three.js renderer is reachable in an inline script');
       }
       try {
@@ -132,14 +137,66 @@ async function runVerification({ directory = 'dist', output = 'artifacts/site-ve
         if (includesRenderer.get(file)) fail(route, `Three.js renderer is reachable in ${file}`);
       }
     }
-    if (room) {
-      const roomScripts = [...roomOnlyFiles(reachByRoute)].map((file) => readSource(resolve(root, file)));
-      const roomTexts = [readSource(resolve(root, room.file)), ...roomScripts].map((bytes) => bytes.toString('utf8'));
-      roomTexts.push(...inlineScripts(room.document));
-      for (const field of findPrivate(roomTexts, PRIVATE_PROFILE_VALUES)) fail(ROOM_ROUTE, `Private profile field: ${field}`);
-      const gzipSize = roomScripts.reduce((sum, bytes) => sum + gzipBytes(bytes), 0);
-      if (gzipSize > ROOM_GZIP_LIMIT) fail(ROOM_ROUTE, `Room-only JavaScript is ${gzipSize} bytes gzip (limit ${ROOM_GZIP_LIMIT})`);
+    const privateTexts = [];
+    const inspectScript = (source) => {
+      privateTexts.push(source, ...staticJavaScriptStrings(source));
+    };
+    const inspectJson = (source, map = false) => {
+      privateTexts.push(source);
+      let json;
+      try { json = JSON.parse(source); } catch { return; }
+      for (const value of jsonStrings(json)) privateTexts.push(value);
+      if (map && Array.isArray(json?.sourcesContent)) {
+        for (const content of json.sourcesContent) if (typeof content === 'string') inspectScript(content);
+      }
+    };
+    for (const { path, bytes } of artifact.files) {
+      if (/\.(?:m?js)$/i.test(path)) {
+        if (ROOM_TEST_MARKERS.test(readSource(resolve(root, path)).toString('utf8'))) {
+          fail(ROOM_ROUTE, 'Room test hooks found in release JavaScript');
+        }
+      } else if (/\.glb$/i.test(path)) {
+        if (bytes > MAX_ROOM_GLB_BYTES) {
+          fail(ROOM_ROUTE, 'GLB exceeds per-file byte limit: ' + path);
+          continue;
+        }
+        try {
+          const glb = readGlb(readSource(resolve(root, path)));
+          for (const value of jsonStrings(glb.json)) privateTexts.push(value);
+          for (const problem of checkReleaseGlb(glb)) fail(ROOM_ROUTE, problem + ' ' + path);
+        } catch {
+          fail(ROOM_ROUTE, 'Invalid GLB or unsupported texture dimensions: ' + path);
+        }
+      } else if (/\.(?:json|map)$/i.test(path)) {
+        inspectJson(readSource(resolve(root, path)).toString('utf8'), /\.map$/i.test(path));
+      } else if (/\.css$/i.test(path)) {
+        privateTexts.push(readSource(resolve(root, path)).toString('utf8'));
+      }
     }
+    if (room) {
+      const roomSources = new Set(reachByRoute.get(ROOM_ROUTE));
+      for (const path of files) {
+        if (/^_astro\/(?:GLTFLoader|meshopt)[^/]*\.(?:js|mjs)$/i.test(path)) roomSources.add(path);
+      }
+      const homeSources = reachByRoute.get('/') ?? new Set();
+      privateTexts.push(readSource(resolve(root, room.file)).toString('utf8'), ...documentStrings(room.document));
+      for (const script of inlineScripts(room.document)) inspectScript(script);
+      for (const script of room.document.querySelectorAll('script[type="application/json"], script[type="application/ld+json"]')) {
+        inspectJson(script.textContent);
+      }
+      for (const path of roomSources) {
+        const source = readSource(resolve(root, path)).toString('utf8');
+        // Astro giữ tên nguồn của entry Chatbot; dữ liệu kế thừa chỉ được miễn ở entry này khi dùng chung với Home.
+        const inheritedChatbot = homeSources.has(path) &&
+          /^_astro\/Chatbot\.astro_astro_type_script_index_0_lang\.[\w-]+\.js$/.test(path) &&
+          ['chatbot-fab', 'chatbot-input', 'chatbot-messages'].every((marker) => source.includes(marker));
+        if (!inheritedChatbot) inspectScript(source);
+      }
+      const roomScripts = [...roomOnlyFiles(reachByRoute)].map((file) => readSource(resolve(root, file)));
+      const gzipSize = roomScripts.reduce((sum, bytes) => sum + gzipBytes(bytes), 0);
+      if (gzipSize > ROOM_GZIP_LIMIT) fail(ROOM_ROUTE, 'Room-only JavaScript is ' + gzipSize + ' bytes gzip (limit ' + ROOM_GZIP_LIMIT + ')');
+    }
+    for (const field of findPrivate(privateTexts, PRIVATE_PROFILE_VALUES)) fail(ROOM_ROUTE, 'Private profile field: ' + field);
     for (const violation of glbBudget(artifact.files, { total: GLB_TOTAL_LIMIT })) fail(ROOM_ROUTE, violation);
 
     const checkReference = async (route, reference, kind) => {
