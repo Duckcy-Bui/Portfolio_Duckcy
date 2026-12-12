@@ -1,4 +1,4 @@
-import { FileLoader, LoaderUtils, LoadingManager, type AnimationClip, type Group } from 'three';
+import type { AnimationClip, Group } from 'three';
 import type { GLTFParser } from 'three/addons/loaders/GLTFLoader.js';
 import { disposeObject, disposeOtherScenes } from './resources';
 
@@ -7,14 +7,12 @@ export interface LoadReport {
   failed: { id: string; reason: string }[];
 }
 
-export interface LoaderLike {
-  load(
-    url: string,
-    onLoad: (model: LoadedModel) => void,
-    onProgress: (event: ProgressEvent) => void,
-    onError: (error: unknown) => void,
-  ): (() => void) | void;
-}
+export type ParseModel = (
+  buffer: ArrayBuffer,
+  path: string,
+  onLoad: (model: LoadedModel) => void,
+  onError: (error: unknown) => void,
+) => void;
 
 type Parser = GLTFParser & Partial<{
   cache: { removeAll(): void };
@@ -34,36 +32,94 @@ interface LoadedModel {
 interface LoadHooks {
   onProgress(fraction: number): void;
   onModel(id: string, root: Group, clips: AnimationClip[]): void;
-  loader?: LoaderLike;
+  fetch?: typeof fetch;
+  parse?: ParseModel;
   timeoutMs?: number;
   signal?: AbortSignal;
 }
 
-type FileResult = 'loaded' | 'aborted' | 'timeout' | 'load-error' | 'model-error' | 'loader-unavailable';
+type FileResult = 'loaded' | 'aborted' | 'timeout' | 'load-error' | 'model-error' | 'loader-unavailable' | 'external-uri';
 
-async function importLoader(): Promise<() => LoaderLike> {
+async function importParser(): Promise<ParseModel> {
   const [{ GLTFLoader }, { MeshoptDecoder }] = await Promise.all([
     import('three/addons/loaders/GLTFLoader.js'),
     import('three/addons/libs/meshopt_decoder.module.js'),
   ]);
-  return () => {
-    const manager = new LoadingManager();
-    const loader = new GLTFLoader(manager).setMeshoptDecoder(MeshoptDecoder);
-    return {
-      load(url, onLoad, onProgress, onError) {
-        if (typeof AbortSignal.any === 'function') {
-          loader.load(url, onLoad, onProgress, onError);
-          return () => { manager.abort(); };
-        }
-        // FileLoader chỉ nối tín hiệu của manager khi trình duyệt có AbortSignal.any.
-        const request = new FileLoader(manager).setResponseType('arraybuffer');
-        request.load(url, (data) => {
-          try { loader.parse(data, LoaderUtils.extractUrlBase(url), onLoad, onError); } catch (error) { onError(error); }
-        }, onProgress, onError);
-        return () => { request.abort(); };
-      },
-    };
+  const loader = new GLTFLoader().setMeshoptDecoder(MeshoptDecoder);
+  return loader.parse.bind(loader);
+}
+
+async function downloadModel(url: string, request: typeof fetch, signal: AbortSignal, progress: (loaded: number, total: number) => void): Promise<ArrayBuffer> {
+  const response = await request(url, { signal });
+  if (!response.ok || signal.aborted) {
+    void response.body?.cancel().catch(() => {});
+    throw new Error('Model download did not complete.');
+  }
+  const length = Number(response.headers.get('X-File-Size') ?? response.headers.get('Content-Length'));
+  const total = Number.isSafeInteger(length) && length > 0 ? length : 0;
+  if (!response.body || !total) {
+    const buffer = await response.arrayBuffer();
+    if (signal.aborted) throw signal.reason;
+    progress(buffer.byteLength, total || buffer.byteLength);
+    return buffer;
+  }
+
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let loaded = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (signal.aborted) throw signal.reason;
+      if (done) break;
+      chunks.push(value);
+      loaded += value.byteLength;
+      progress(loaded, total);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const bytes = new Uint8Array(loaded);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return bytes.buffer;
+}
+
+function hasExternalUri(buffer: ArrayBuffer): boolean {
+  const view = new DataView(buffer);
+  const binary = view.byteLength >= 4 && view.getUint32(0, true) === 0x46546c67;
+  let json = new Uint8Array(buffer);
+  if (binary) {
+    const jsonChunk = 0x4e4f534a;
+    const headerSize = 12;
+    const chunkHeaderSize = 8;
+    const jsonStart = headerSize + chunkHeaderSize;
+    const jsonLength = view.getUint32(headerSize, true);
+    if (view.getUint32(4, true) !== 2 || view.getUint32(8, true) !== buffer.byteLength
+      || view.getUint32(headerSize + 4, true) !== jsonChunk || jsonStart + jsonLength > buffer.byteLength) {
+      throw new Error('Invalid GLB header.');
+    }
+    json = new Uint8Array(buffer, jsonStart, jsonLength);
+    for (let offset = jsonStart + jsonLength; offset < buffer.byteLength;) {
+      const end = offset + chunkHeaderSize + view.getUint32(offset, true);
+      // GLTFLoader đọc chunk JSON cuối nếu tệp sai định dạng có nhiều chunk JSON.
+      if (end > buffer.byteLength || view.getUint32(offset + 4, true) === jsonChunk) throw new Error('Invalid GLB chunk.');
+      offset = end;
+    }
+  }
+
+  // Meshy xuất GLB tự chứa. Parser chỉ nhận buffer nhúng hoặc URI data:.
+  const { buffers = [], images = [] } = JSON.parse(new TextDecoder().decode(json)) as {
+    buffers?: { uri?: unknown }[];
+    images?: { uri?: unknown }[];
   };
+  const external = ({ uri }: { uri?: unknown }) => uri !== undefined && (typeof uri !== 'string' || !/^data:[^,]*,/i.test(uri));
+  if (buffers.some(external) || images.some(external)) return true;
+  if (buffers.some(({ uri }, index) => uri === undefined && (!binary || index !== 0))) throw new Error('Missing buffer URI.');
+  return false;
 }
 
 function discardModel({ scene, scenes = [] }: LoadedModel): void {
@@ -86,10 +142,11 @@ function requiresUnsupportedExtension(parser: Parser | undefined): boolean {
 }
 
 interface ActiveFile {
-  start(createLoader: () => LoaderLike): void;
+  start(parse: ParseModel): void;
+  onBuffer(buffer: ArrayBuffer): void;
   finish(result: FileResult): void;
   onLoad(model: LoadedModel): void;
-  onProgress(event: ProgressEvent): void;
+  onProgress(loaded: number, total: number): void;
 }
 
 function fileCallbacks() {
@@ -98,10 +155,11 @@ function fileCallbacks() {
   return {
     attach(file: ActiveFile) { active = file; },
     detach() { active = null; },
-    start(createLoader: () => LoaderLike) { active?.start(createLoader); },
+    start(parse: ParseModel) { active?.start(parse); },
+    onBuffer(buffer: ArrayBuffer) { active?.onBuffer(buffer); },
     unavailable() { active?.finish('loader-unavailable'); },
     onError() { active?.finish('load-error'); },
-    onProgress(event: ProgressEvent) { active?.onProgress(event); },
+    onProgress(loaded: number, total: number) { active?.onProgress(loaded, total); },
     onLoad(model: LoadedModel) {
       if (model.scene) {
         if (seen.has(model.scene)) return;
@@ -140,21 +198,21 @@ export async function loadModels(ids: string[], urls: Record<string, string>, ho
     hooks.onProgress(progress);
   };
   hooks.onProgress(0);
-  const defaultLoader = hooks.loader ? undefined : importLoader();
+  const defaultParser = hooks.parse ? undefined : importParser();
   const results = await Promise.all(files.map((file) => new Promise<FileResult>((resolve) => {
     const callbacks = fileCallbacks();
-    let result: FileResult | undefined;
-    let cancelRequest: (() => void) | void;
+    let settled = false;
+    let downloadAbort: AbortController | null = new AbortController();
+    let parse: ParseModel;
     const finish = (value: FileResult) => {
-      if (result) return;
-      result = value;
+      if (settled) return;
+      settled = true;
       // Callback giữ bởi loader chỉ còn đường giải phóng model đến muộn.
       callbacks.detach();
       clearTimeout(timeout);
       signal?.removeEventListener('abort', abort);
-      const cancel = cancelRequest;
-      cancelRequest = undefined;
-      if (value === 'aborted' || value === 'timeout') cancel?.();
+      if (value === 'aborted' || value === 'timeout') downloadAbort?.abort();
+      downloadAbort = null;
       resolve(value);
     };
     const abort = () => finish('aborted');
@@ -180,25 +238,29 @@ export async function loadModels(ids: string[], urls: Record<string, string>, ho
         file.loaded = file.total;
         updateProgress();
       },
-      onProgress(event) {
-        if (!event.lengthComputable || !Number.isFinite(event.total) || event.total <= 0 || !Number.isFinite(event.loaded)) return;
-        file.total = event.total;
-        file.loaded = Math.min(Math.max(file.loaded, event.loaded), file.total);
+      onProgress(loaded, total) {
+        file.total = total;
+        file.loaded = Math.min(loaded, total);
         updateProgress();
       },
-      start(createLoader) {
+      start(parser) {
+        parse = parser;
+        void downloadModel(file.url, hooks.fetch ?? fetch, downloadAbort!.signal, callbacks.onProgress)
+          .then(callbacks.onBuffer, callbacks.onError);
+      },
+      onBuffer(buffer) {
+        // Chỉ hủy tải GLB. Parser cần hoàn thành giải mã ảnh để tự thu hồi blob URL.
+        downloadAbort = null;
         try {
-          const loader = createLoader();
-          const cancel = loader.load(file.url, callbacks.onLoad, callbacks.onProgress, callbacks.onError);
-          if (result === 'aborted' || result === 'timeout') cancel?.();
-          else if (!result) cancelRequest = cancel;
+          if (hasExternalUri(buffer)) finish('external-uri');
+          else parse(buffer, '', callbacks.onLoad, callbacks.onError);
         } catch { callbacks.onError(); }
       },
     });
     signal?.addEventListener('abort', abort, { once: true });
     if (signal?.aborted) abort();
-    if (hooks.loader) callbacks.start(() => hooks.loader!);
-    else void defaultLoader?.then(callbacks.start, callbacks.unavailable);
+    if (hooks.parse) callbacks.start(hooks.parse);
+    else void defaultParser?.then(callbacks.start, callbacks.unavailable);
   })));
 
   results.forEach((result, index) => {

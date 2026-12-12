@@ -1,0 +1,192 @@
+import { Mesh, type Group } from 'three';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { afterEach, expect, it, vi } from 'vitest';
+import { loadModels } from '../../src/room/loader';
+import { disposeObject } from '../../src/room/resources';
+import { roomGlb } from '../e2e/fixtures/room-glb';
+
+const origin = 'https://room-network-test.invalid';
+const reply = (model = roomGlb()) => new Response(Uint8Array.from(model));
+
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
+
+it('cancels one load of a URL without cancelling another load of the same URL', async () => {
+  const requests: Request[] = [];
+  const responses: ReturnType<typeof Promise.withResolvers<Response>>[] = [];
+  const started = Promise.withResolvers<void>();
+  vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+    const request = new Request(input, init);
+    const response = Promise.withResolvers<Response>();
+    requests.push(request);
+    responses.push(response);
+    request.signal.addEventListener('abort', () => response.reject(request.signal.reason), { once: true });
+    started.resolve();
+    return response.promise;
+  }));
+  const first = new AbortController();
+  const url = `${origin}/same.glb`;
+  const discarded = vi.fn();
+  const accepted = vi.fn();
+  const duck = loadModels(['duck'], { duck: url }, { signal: first.signal, onProgress: vi.fn(), onModel: discarded });
+  await started.promise;
+  const cv = loadModels(['cv'], { cv: url }, { onProgress: vi.fn(), onModel: accepted });
+  await vi.dynamicImportSettled();
+  first.abort();
+  expect(await duck).toEqual({ loaded: [], failed: [] });
+  for (const response of responses) response.resolve(reply());
+
+  expect.soft(await cv).toEqual({ loaded: ['cv'], failed: [] });
+  expect.soft(requests.map(({ signal }) => signal.aborted)).toEqual([true, false]);
+  expect(discarded).not.toHaveBeenCalled();
+  expect(accepted).toHaveBeenCalledTimes(1);
+  for (const [, model] of accepted.mock.calls) disposeObject(model);
+});
+
+it.each(['dispose', 'timeout'])('lets an embedded PNG finish decoding and revokes its blob URL after %s', async (mode) => {
+  vi.useFakeTimers();
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR4nGP4DwQACfsD/fteaysAAAAASUVORK5CYII=', 'base64');
+  const base = roomGlb({
+    buffers: [{ byteLength: 72 + png.length }],
+    bufferViews: [
+      { buffer: 0, byteOffset: 0, byteLength: 48 },
+      { buffer: 0, byteOffset: 48, byteLength: 24 },
+      { buffer: 0, byteOffset: 72, byteLength: png.length },
+    ],
+    meshes: [{ primitives: [{ attributes: { POSITION: 0 }, indices: 1, material: 0 }] }],
+    materials: [{ pbrMetallicRoughness: { baseColorTexture: { index: 0 } } }],
+    textures: [{ source: 0 }], images: [{ bufferView: 2, mimeType: 'image/png' }],
+  });
+  const pad = Buffer.alloc((4 - png.length % 4) % 4);
+  const glb = Buffer.concat([base, png, pad]);
+  glb.writeUInt32LE(glb.length, 8);
+  glb.writeUInt32LE(72 + png.length + pad.length, 20 + glb.readUInt32LE(12));
+  const imageResponse = Promise.withResolvers<Response>();
+  const imageRequest = Promise.withResolvers<AbortSignal>();
+  const parserDone = Promise.withResolvers<void>();
+  const created = vi.fn(() => 'blob:embedded-room-test');
+  const revoked = vi.fn();
+  vi.stubGlobal('URL', new Proxy(URL, {
+    get(target, key, receiver) {
+      if (key === 'createObjectURL') return created;
+      if (key === 'revokeObjectURL') return revoked;
+      return Reflect.get(target, key, receiver);
+    },
+  }));
+  class Bitmap { close = vi.fn(); }
+  const bitmap = new Bitmap();
+  vi.stubGlobal('ImageBitmap', Bitmap);
+  vi.stubGlobal('createImageBitmap', vi.fn(async () => bitmap));
+  vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+    if (input === 'blob:embedded-room-test') {
+      const signal = init!.signal!;
+      signal.addEventListener('abort', () => imageResponse.reject(signal.reason), { once: true });
+      imageRequest.resolve(signal);
+      return imageResponse.promise;
+    }
+    return Promise.resolve(reply(glb));
+  }));
+  const releases = { geometry: vi.fn(), material: vi.fn(), texture: vi.fn() };
+  const parse = GLTFLoader.prototype.parse;
+  vi.spyOn(GLTFLoader.prototype, 'parse').mockImplementationOnce(function (data, path, onLoad, onError) {
+    parse.call(this, data, path, (asset) => {
+      asset.scene.traverse((node) => {
+        if (!(node instanceof Mesh)) return;
+        node.geometry.addEventListener('dispose', releases.geometry);
+        node.material.addEventListener('dispose', releases.material);
+        node.material.map?.addEventListener('dispose', releases.texture);
+      });
+      onLoad(asset);
+      parserDone.resolve();
+    }, onError);
+  });
+  vi.spyOn(console, 'error').mockImplementation(() => {});
+  const lifetime = new AbortController();
+  const onModel = vi.fn();
+  const done = loadModels(['duck'], { duck: `${origin}/embedded.glb` }, { signal: lifetime.signal, timeoutMs: 25, onProgress: vi.fn(), onModel });
+  const signal = await imageRequest.promise;
+  if (mode === 'dispose') lifetime.abort();
+  else await vi.advanceTimersByTimeAsync(25);
+  expect(await done).toEqual({ loaded: [], failed: mode === 'timeout' ? [{ id: 'duck', reason: 'timeout' }] : [] });
+  imageResponse.resolve(new Response(Uint8Array.from(png), { headers: { 'Content-Type': 'image/png' } }));
+  await parserDone.promise;
+
+  expect.soft(signal.aborted).toBe(false);
+  expect.soft(created).toHaveBeenCalledTimes(1);
+  expect.soft(revoked.mock.calls).toEqual([['blob:embedded-room-test']]);
+  expect.soft(bitmap.close).toHaveBeenCalledTimes(1);
+  expect(onModel).not.toHaveBeenCalled();
+  for (const release of Object.values(releases)) expect.soft(release).toHaveBeenCalledTimes(1);
+});
+
+it('loads glTF JSON with a self-contained data buffer', async () => {
+  const glb = roomGlb();
+  const jsonEnd = 20 + glb.readUInt32LE(12);
+  const json = JSON.parse(glb.subarray(20, jsonEnd).toString());
+  json.buffers[0].uri = `data:application/octet-stream;base64,${glb.subarray(jsonEnd + 8).toString('base64')}`;
+  const nativeFetch = fetch;
+  vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+    const url = input instanceof Request ? input.url : String(input);
+    if (url.startsWith('data:')) return nativeFetch(input, init);
+    return Promise.resolve(new Response(JSON.stringify(json)));
+  }));
+  const loaded = vi.fn((_id: string, root: Group) => disposeObject(root));
+  expect(await loadModels(['duck'], { duck: `${origin}/self-contained.gltf` }, { onModel: loaded, onProgress: vi.fn() }))
+    .toEqual({ loaded: ['duck'], failed: [] });
+  expect(loaded).toHaveBeenCalledTimes(1);
+});
+
+it('weights streamed lengths, counts unknown sizes on completion, and isolates a body stream error', async () => {
+  const bytes = Uint8Array.from(roomGlb());
+  function response(knownLength: boolean) {
+    let body!: ReadableStreamDefaultController<Uint8Array>;
+    const stream = new ReadableStream<Uint8Array>({ start: (controller) => { body = controller; } });
+    const headers = knownLength ? { 'Content-Length': String(bytes.length) } : undefined;
+    return { body, response: new Response(stream, { headers }) };
+  }
+  const known = response(true);
+  const broken = response(true);
+  const unknown = response(false);
+  const replies = new Map([['/known.glb', known.response], ['/broken.glb', broken.response], ['/unknown.glb', unknown.response]]);
+  const fetch = vi.fn<typeof globalThis.fetch>(async (url) => replies.get(String(url))!);
+  const onProgress = vi.fn<(n: number) => void>();
+  const onModel = vi.fn((_id: string, root: Group) => disposeObject(root));
+  const done = loadModels(['duck', 'arcade', 'cv'], {
+    duck: '/known.glb', arcade: '/broken.glb', cv: '/unknown.glb',
+  }, { fetch, onProgress, onModel });
+  known.body.enqueue(bytes.subarray(0, bytes.length / 2));
+  await vi.waitFor(() => expect(onProgress).toHaveBeenLastCalledWith(0.5));
+  broken.body.enqueue(bytes.subarray(0, bytes.length / 4));
+  unknown.body.enqueue(bytes);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(onProgress).toHaveBeenLastCalledWith(0.5);
+  broken.body.error(new Error('Stream interrupted'));
+  unknown.body.close();
+  await vi.waitFor(() => expect(onModel.mock.calls.map(([id]) => id)).toEqual(['cv']));
+  expect(onProgress.mock.lastCall![0]).toBeCloseTo((0.5 + 0.25 + 1) / 3);
+  known.body.enqueue(bytes.subarray(bytes.length / 2));
+  known.body.close();
+
+  expect(await done).toEqual({ loaded: ['duck', 'cv'], failed: [{ id: 'arcade', reason: 'load-error' }] });
+  const fractions = onProgress.mock.calls.map(([value]) => value);
+  expect(fractions).toEqual([...fractions].sort((a, b) => a - b));
+  expect(fractions.at(-1)).toBe(1);
+  expect(fractions.filter((value) => value === 1)).toHaveLength(1);
+});
+
+it('rejects a GLB with a second JSON chunk before the parser can read it', async () => {
+  const base = roomGlb();
+  const extra = roomGlb({ buffers: [{ uri: '/external.bin', byteLength: 72 }] });
+  const model = Buffer.concat([base, extra.subarray(12, 20 + extra.readUInt32LE(12))]);
+  model.writeUInt32LE(model.length, 8);
+  const request = vi.fn<typeof fetch>(async () => reply(model));
+  const parse = vi.fn();
+  const onModel = vi.fn();
+  expect(await loadModels(['duck'], { duck: '/duplicate.glb' }, { fetch: request, parse, onModel, onProgress: vi.fn() }))
+    .toEqual({ loaded: [], failed: [{ id: 'duck', reason: 'load-error' }] });
+  expect(parse).not.toHaveBeenCalled();
+  expect(onModel).not.toHaveBeenCalled();
+});

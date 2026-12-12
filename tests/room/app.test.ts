@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mountRoom } from '../../src/room/app';
 import * as roomCamera from '../../src/room/camera';
 import { buildRoomContent } from '../../src/room/content';
-import type { LoaderLike } from '../../src/room/loader';
+import type { ParseModel } from '../../src/room/loader';
 import { MODEL_URLS } from '../../src/room/models';
 import { idFromObject } from '../../src/room/picking';
 import { getObject, ROOM_OBJECTS } from '../../src/room/registry';
@@ -34,16 +34,16 @@ vi.mock('three', async (original) => ({
   },
 }));
 
-const loadGlb = vi.hoisted(() => vi.fn<LoaderLike['load']>());
+const parseGlb = vi.hoisted(() => vi.fn<ParseModel>());
 const glbFixture = vi.hoisted(() => ({ real: false }));
 vi.mock('three/addons/loaders/GLTFLoader.js', async (importOriginal) => {
   const original = await importOriginal<typeof import('three/addons/loaders/GLTFLoader.js')>();
   return {
     ...original,
     GLTFLoader: class extends original.GLTFLoader {
-      override load(...args: Parameters<LoaderLike['load']>): void {
-        if (glbFixture.real) super.load(...args);
-        else loadGlb(...args);
+      override parse(...args: Parameters<ParseModel>): void {
+        if (glbFixture.real) super.parse(...args);
+        else parseGlb(...args);
       }
     },
   };
@@ -72,8 +72,9 @@ describe('mountRoom', () => {
   beforeEach(() => {
     renderer.construct.mockReset();
     renderer.render.mockReset();
-    loadGlb.mockReset();
+    parseGlb.mockReset();
     glbFixture.real = false;
+    vi.stubGlobal('fetch', vi.fn<typeof fetch>(async () => new Response(Uint8Array.from(roomGlb()))));
     document.documentElement.dataset.theme = 'dark';
     document.body.className = '';
     document.body.innerHTML = '<div id="room-root" class="room--3d"><div id="room-stage"><canvas id="room-canvas" tabindex="0"></canvas></div></div>';
@@ -247,14 +248,21 @@ describe('mountRoom', () => {
     glb.add(nested.add(big, new Group().add(small)));
     const originalMaterialDispose = vi.spyOn(material, 'dispose');
     const modelTextureDispose = vi.spyOn(map, 'dispose');
+    const bytes = Uint8Array.from(roomGlb());
+    let stream!: ReadableStreamDefaultController<Uint8Array>;
+    vi.mocked(fetch).mockResolvedValueOnce(new Response(new ReadableStream<Uint8Array>({ start: (controller) => { stream = controller; } }), {
+      headers: { 'Content-Length': String(bytes.length) },
+    }));
     const done = hook.loadModels({ duck: '/nested.glb' });
-    await vi.waitFor(() => expect(loadGlb).toHaveBeenCalledTimes(1));
     const progress = root.querySelector('progress')!;
-    const [, succeed, onProgress] = loadGlb.mock.calls[0];
     expect(root.dataset.roomReady).toBe('true');
+    stream.enqueue(bytes.subarray(0, bytes.length / 4));
+    await vi.waitFor(() => expect(progress.value).toBe(0.25));
     expect(progress.hidden).toBe(false);
-    onProgress(new ProgressEvent('progress', { loaded: 25, total: 100, lengthComputable: true }));
-    expect(progress.value).toBe(0.25);
+    stream.enqueue(bytes.subarray(bytes.length / 4));
+    stream.close();
+    await vi.waitFor(() => expect(parseGlb).toHaveBeenCalledTimes(1));
+    const [, , succeed] = parseGlb.mock.calls[0];
     succeed({ scene: glb, animations: [] });
     expect(await done).toEqual({ loaded: ['duck'], failed: [] });
     expect(progress.value).toBe(1);
@@ -307,12 +315,12 @@ describe('mountRoom', () => {
     cleanups.push(() => { delete MODEL_URLS[model]; });
     hidden = true;
     cleanups.push((await mountRoom(root, {})).dispose);
-    expect(loadGlb).not.toHaveBeenCalled();
+    expect(fetch).not.toHaveBeenCalled();
     expect(renderer.render).not.toHaveBeenCalled();
     const glb = new Group().add(new Mesh(new BoxGeometry(), new MeshStandardMaterial()));
-    loadGlb.mockImplementationOnce((url, succeed) => {
+    parseGlb.mockImplementationOnce((_buffer, path, succeed) => {
       expect(root.dataset.roomReady).toBe('true');
-      expect(url).toBe('/auto.glb');
+      expect(path).toBe('');
       succeed({ scene: glb, animations: [] });
     });
 
@@ -321,7 +329,8 @@ describe('mountRoom', () => {
     renderer.setAnimationLoop.mock.lastCall![0]!();
     const [scene] = renderer.render.mock.lastCall!;
     await vi.waitFor(() => expect(scene.getObjectByName('duck')!.children[0].children[0]).toBe(glb));
-    expect(loadGlb).toHaveBeenCalledTimes(1);
+    expect(fetch).toHaveBeenCalledExactlyOnceWith('/auto.glb', { signal: expect.any(AbortSignal) });
+    expect(parseGlb).toHaveBeenCalledTimes(1);
   });
 
   it('preserves the placeholder on a GLB error and logs only its ID', async () => {
@@ -334,9 +343,9 @@ describe('mountRoom', () => {
     const children = [...placeholder.children];
     const hook = window.__room!;
     const done = hook.loadModels({ duck: '/secret-url.glb' });
-    await vi.waitFor(() => expect(loadGlb).toHaveBeenCalledTimes(1));
-    const fail = loadGlb.mock.calls[0][3];
-    fail(new Error('404 at /secret-url.glb'));
+    await vi.waitFor(() => expect(parseGlb).toHaveBeenCalledTimes(1));
+    const fail = parseGlb.mock.calls[0][3];
+    fail(new Error('Malformed model at /secret-url.glb'));
     fail(new Error('duplicate failure'));
     expect(await done).toEqual({ loaded: [], failed: [{ id: 'duck', reason: 'load-error' }] });
     expect(roomWarnings(warn.mock.calls)).toEqual([['duck']]);
@@ -374,12 +383,16 @@ describe('mountRoom', () => {
     expect(hook.firstHitAt(point.x, point.y)).toBe('duck');
   });
 
-  it('aborts a real hanging GLB request when the app is disposed', async () => {
+  it.each([true, false])('aborts a real hanging GLB request when the app is disposed (AbortSignal.any=%s)', async (anySignal) => {
     glbFixture.real = true;
     history.replaceState(null, '', '/room/?room-test');
+    if (!anySignal) vi.stubGlobal('AbortSignal', new Proxy(AbortSignal, {
+      get: (target, key, receiver) => key === 'any' ? undefined : Reflect.get(target, key, receiver),
+    }));
     const start = Promise.withResolvers<Request>();
     const hanging = Promise.withResolvers<Response>();
-    vi.stubGlobal('fetch', vi.fn((request: Request) => {
+    vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const request = new Request(input, init);
       request.signal.addEventListener('abort', () => hanging.reject(request.signal.reason), { once: true });
       start.resolve(request);
       return hanging.promise;
@@ -388,7 +401,7 @@ describe('mountRoom', () => {
     cleanups.push(dispose);
     const [scene] = renderer.render.mock.lastCall!;
     const add = vi.spyOn(scene.getObjectByName('duck')!, 'add');
-    const done = window.__room!.loadModels({ duck: 'https://room-test.invalid/dispose.glb' });
+    const done = window.__room!.loadModels({ duck: `https://room-test.invalid/dispose-${anySignal}.glb` });
     const request = await start.promise;
     const complete = vi.fn();
     void done.then(complete);
@@ -401,6 +414,41 @@ describe('mountRoom', () => {
     } finally {
       hanging.resolve(new Response(null, { status: 404 }));
     }
+  });
+
+  it.each(['buffer', 'image'])('preserves the placeholder and warns only the ID for an external %s URI', async (kind) => {
+    glbFixture.real = true;
+    history.replaceState(null, '', '/room/?room-test');
+    sizeCanvas(1200, 720);
+    const url = 'https://room-test.invalid/external.glb';
+    const asset = kind === 'buffer'
+      ? roomGlb({ buffers: [{ uri: 'external.bin', byteLength: 72 }] })
+      : roomGlb({
+        images: [{ uri: 'https://room-test.invalid/external.png' }],
+        textures: [{ source: 0 }],
+        materials: [{ pbrMetallicRoughness: { baseColorTexture: { index: 0 } } }],
+        meshes: [{ primitives: [{ attributes: { POSITION: 0 }, indices: 1, material: 0 }] }],
+      });
+    vi.stubGlobal('createImageBitmap', vi.fn());
+    const fetched = vi.fn(async (input: RequestInfo | URL) => {
+      if ((input instanceof Request ? input.url : String(input)) === url) return new Response(Uint8Array.from(asset));
+      return new Response(null, { status: 404 });
+    });
+    vi.stubGlobal('fetch', fetched);
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    cleanups.push((await mountRoom(root, {})).dispose);
+    const [scene] = renderer.render.mock.lastCall!;
+    const placeholder = scene.getObjectByName('duck')!;
+    const children = placeholder.children.map(({ id }) => id);
+    const hook = window.__room!;
+
+    expect.soft(await hook.loadModels({ duck: url })).toEqual({ loaded: [], failed: [{ id: 'duck', reason: 'external-uri' }] });
+    expect.soft(fetched).toHaveBeenCalledTimes(1);
+    expect.soft(roomWarnings(warn.mock.calls)).toEqual([['duck']]);
+    expect(placeholder.children.map(({ id }) => id)).toEqual(children);
+    const point = hook.screenPoint('duck')!;
+    expect(hook.firstHitAt(point.x, point.y)).toBe('duck');
   });
 
   it('releases instances when swapping and when disposing the room', async () => {
@@ -417,7 +465,7 @@ describe('mountRoom', () => {
       return release;
     });
     const load = async (mesh: InstancedMesh, url: string) => {
-      loadGlb.mockImplementationOnce((_url, accept) => accept({ scene: new Group().add(mesh), animations: [] }));
+      parseGlb.mockImplementationOnce((_buffer, _path, accept) => accept({ scene: new Group().add(mesh), animations: [] }));
       expect(await hook.loadModels({ duck: url })).toEqual({ loaded: ['duck'], failed: [] });
     };
     await load(first, '/first.glb');
@@ -438,14 +486,14 @@ describe('mountRoom', () => {
     const add = vi.spyOn(placeholder, 'add');
     const hook = window.__room!;
     const done = hook.loadModels({ duck: '/late.glb' });
-    await vi.waitFor(() => expect(loadGlb).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(parseGlb).toHaveBeenCalledTimes(1));
     const texture = new Texture();
     const mesh = new Mesh(new BoxGeometry(), new MeshStandardMaterial({ map: texture }));
     const late = new Group().add(mesh);
     const disposals = [mesh.geometry, mesh.material, texture].map((part) => vi.spyOn(part, 'dispose'));
 
     dispose();
-    loadGlb.mock.calls[0][1]({ scene: late, animations: [] });
+    parseGlb.mock.calls[0][2]({ scene: late, animations: [] });
     expect(await done).toEqual({ loaded: [], failed: [] });
     expect(scene.children).toHaveLength(0);
     expect(add).not.toHaveBeenCalled();
