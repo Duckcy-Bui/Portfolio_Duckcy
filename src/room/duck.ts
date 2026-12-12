@@ -1,0 +1,112 @@
+import { AnimationMixer, LoopOnce, LoopRepeat, type AnimationAction, type AnimationClip, type Group } from 'three';
+
+export type DuckState = 'idle' | 'wave' | 'think';
+export type DuckEvent = { type: 'click' } | { type: 'waveDone' } | { type: 'chatBusy'; busy: boolean };
+
+export function nextDuckState(state: DuckState, ev: DuckEvent): DuckState {
+  switch (ev.type) {
+    case 'click': return state === 'idle' ? 'wave' : state;
+    case 'waveDone': return state === 'wave' ? 'idle' : state;
+    case 'chatBusy': return ev.busy ? 'think' : state === 'think' ? 'idle' : state;
+  }
+}
+
+export function pickClip<T extends { name: string }>(clips: T[], state: DuckState): T | null {
+  return clips.find(({ name }) => {
+    const lower = name.toLowerCase();
+    return lower === state || (state === 'think' && lower === 'thinking');
+  }) ?? null;
+}
+
+const waveDuration = 1.2;
+
+export function createDuckController(group: Group, clips: AnimationClip[], reduced: () => boolean): {
+  send(ev: DuckEvent): void;
+  update(dt: number): void;
+  dispose(): void;
+} {
+  const basePosition = group.position.clone();
+  const baseRotation = group.rotation.clone();
+  const usableClips = clips.filter(({ duration }) => Number.isFinite(duration) && duration > 0);
+  const byState = {
+    idle: pickClip(usableClips, 'idle'), wave: pickClip(usableClips, 'wave'), think: pickClip(usableClips, 'think'),
+  };
+  const mixer = byState.idle || byState.wave || byState.think ? new AnimationMixer(group) : undefined;
+  let state: DuckState = 'idle';
+  let elapsed = 0;
+  let sampledTime = 0;
+  let stateChanged = true;
+  let hasAnimated = false;
+  let disposed = false;
+  let action: AnimationAction | undefined;
+
+  const send = (ev: DuckEvent) => {
+    if (disposed) return;
+    const next = nextDuckState(state, ev);
+    if (next === state) return;
+    state = next;
+    elapsed = 0;
+    stateChanged = true;
+  };
+  const onFinished = (event: { action: AnimationAction }) => {
+    if (state === 'wave' && event.action === action) send({ type: 'waveDone' });
+  };
+  mixer?.addEventListener('finished', onFinished);
+
+  const restorePose = () => {
+    group.position.copy(basePosition);
+    group.rotation.copy(baseRotation);
+  };
+  const syncPose = () => {
+    if (!stateChanged) return;
+    stateChanged = false;
+    action?.stop();
+    restorePose();
+    sampledTime = 0;
+    const clip = byState[state];
+    action = clip && mixer ? mixer.clipAction(clip).reset() : undefined;
+    if (action) {
+      action.setLoop(state === 'wave' ? LoopOnce : LoopRepeat, state === 'wave' ? 1 : Infinity);
+      action.clampWhenFinished = state === 'wave';
+      action.play();
+    }
+  };
+
+  return {
+    send,
+    update(dt) {
+      if (disposed || !Number.isFinite(dt) || dt < 0) return;
+      elapsed += dt;
+      const paused = reduced();
+      const wave = byState.wave;
+      if (state === 'wave' && (paused || !wave) && elapsed >= (wave?.duration ?? waveDuration)) {
+        send({ type: 'waveDone' });
+      }
+      if (paused) return;
+      hasAnimated = true;
+      syncPose();
+      if (action && mixer) {
+        const delta = elapsed - sampledTime;
+        sampledTime = elapsed;
+        mixer.update(delta);
+        // Sự kiện finished đổi trạng thái. Chuyển action sau khi mixer cập nhật xong.
+        if (stateChanged) {
+          syncPose();
+          mixer.update(0);
+        }
+        return;
+      }
+      if (state === 'idle') group.position.y = basePosition.y + 0.035 * (1 - Math.cos(elapsed * Math.PI / 1.2)) / 2;
+      if (state === 'wave') group.rotation.y = baseRotation.y + 0.32 * Math.sin(Math.PI * elapsed / waveDuration);
+      if (state === 'think') group.rotation.z = baseRotation.z + 0.09 * Math.sin(elapsed * Math.PI / 1.6);
+    },
+    dispose() {
+      if (disposed) return;
+      disposed = true;
+      mixer?.removeEventListener('finished', onFinished);
+      mixer?.stopAllAction();
+      mixer?.uncacheRoot(group);
+      if (hasAnimated) restorePose();
+    },
+  };
+}

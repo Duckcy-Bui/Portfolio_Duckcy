@@ -1,4 +1,4 @@
-import { Box3, BoxGeometry, BufferGeometry, Color, Group, InstancedMesh, Material, Matrix4, Mesh, MeshStandardMaterial, Raycaster, Texture, Vector2, Vector3, type PerspectiveCamera, type Scene } from 'three';
+import { AnimationClip, Box3, BoxGeometry, BufferGeometry, Color, Group, InstancedMesh, Material, Matrix4, Mesh, MeshStandardMaterial, NumberKeyframeTrack, Raycaster, Texture, Vector2, Vector3, type PerspectiveCamera, type Scene } from 'three';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mountRoom } from '../../src/room/app';
 import * as roomCamera from '../../src/room/camera';
@@ -14,7 +14,7 @@ const renderer = vi.hoisted(() => ({
   dispose: vi.fn(),
   forceContextLoss: vi.fn(),
   render: vi.fn<(scene: Scene, camera: PerspectiveCamera) => void>(),
-  setAnimationLoop: vi.fn<(loop: (() => void) | null) => void>(),
+  setAnimationLoop: vi.fn<(loop: ((now?: number) => void) | null) => void>(),
   setPixelRatio: vi.fn(),
   setSize: vi.fn(),
   shadowMap: { enabled: false },
@@ -111,6 +111,79 @@ describe('mountRoom', () => {
     document.documentElement.dataset.theme = 'ocean';
     document.dispatchEvent(new CustomEvent('portfolio:themechange', { detail: { theme: 'sunset' } }));
     expect((scene.background as Color).getHexString()).toBe('020b18');
+  });
+
+  it('animates Duckcy through a canvas pick and chatbot busy changes, then disconnects the observer', async () => {
+    vi.spyOn(window.performance, 'now').mockReturnValue(0);
+    const observe = vi.spyOn(MutationObserver.prototype, 'observe');
+    const disconnect = vi.spyOn(MutationObserver.prototype, 'disconnect');
+    history.replaceState(null, '', '/room/?room-test');
+    document.body.insertAdjacentHTML('beforeend', '<div class="chatbot-messages"></div>');
+    const messages = document.querySelector('.chatbot-messages')!;
+    sizeCanvas(1200, 720);
+    canvas.setPointerCapture = () => {};
+    canvas.releasePointerCapture = () => {};
+    const { dispose } = await mountRoom(root, buildRoomContent());
+    cleanups.push(dispose);
+    const [scene, camera] = renderer.render.mock.lastCall!;
+    const duck = scene.getObjectByName('duck')!;
+    const frame = renderer.setAnimationLoop.mock.lastCall![0]!;
+    frame(200);
+    expect(duck.position.y).toBeGreaterThan(0);
+    scene.updateMatrixWorld(true);
+    camera.updateMatrixWorld(true);
+    const point = window.__room!.screenPoint('duck')!;
+    expect(point).not.toBeNull();
+    for (const type of ['pointerdown', 'pointerup']) {
+      const event = new MouseEvent(type, { clientX: point.x, clientY: point.y, button: 0 });
+      Object.defineProperty(event, 'pointerId', { value: 1 });
+      canvas.dispatchEvent(event);
+    }
+    frame(400);
+    expect(duck.rotation.y).not.toBe(0);
+
+    messages.setAttribute('aria-busy', 'true');
+    await Promise.resolve();
+    frame(600);
+    expect(duck.rotation.y).toBeCloseTo(0);
+    expect(duck.rotation.z).not.toBe(0);
+    messages.removeAttribute('aria-busy');
+    await Promise.resolve();
+    frame(900);
+    expect(duck.rotation.z).toBeCloseTo(0);
+    expect(duck.position.y).toBeGreaterThan(0);
+
+    const observation = observe.mock.calls.findIndex(([target]) => target === messages);
+    expect(observation).toBeGreaterThanOrEqual(0);
+    expect(observe.mock.calls[observation][1]).toMatchObject({ attributeFilter: ['aria-busy'] });
+    dispose();
+    expect(disconnect.mock.contexts).toContain(observe.mock.contexts[observation]);
+    expect(duck.position.y).toBeCloseTo(0);
+  });
+
+  it('switches from the placeholder to the loaded Duckcy clips with the current busy state', async () => {
+    vi.spyOn(window.performance, 'now').mockReturnValue(0);
+    history.replaceState(null, '', '/room/?room-test');
+    document.body.insertAdjacentHTML('beforeend', '<div class="chatbot-messages" aria-busy="true"></div>');
+    sizeCanvas(1200, 720);
+    cleanups.push((await mountRoom(root, {})).dispose);
+    const [scene] = renderer.render.mock.lastCall!;
+    const duck = scene.getObjectByName('duck')!;
+    const frame = renderer.setAnimationLoop.mock.lastCall![0]!;
+    frame(200);
+    expect(duck.rotation.z).not.toBe(0);
+    const model = new Group().add(new Mesh(new BoxGeometry(), new MeshStandardMaterial()));
+    const clips = [new AnimationClip('Thinking', 1, [new NumberKeyframeTrack('.rotation[z]', [0, 1], [0.24, 0.24])])];
+    parseGlb.mockImplementationOnce((_buffer, _path, accept) => accept({ scene: model, animations: clips }));
+    expect(await window.__room!.loadModels({ duck: '/duck.glb' })).toEqual({ loaded: ['duck'], failed: [] });
+    frame(400);
+    expect(duck.rotation.z).toBeCloseTo(0);
+    expect(model.rotation.z).toBeCloseTo(0.24);
+
+    document.querySelector('.chatbot-messages')!.setAttribute('aria-busy', 'false');
+    await Promise.resolve();
+    frame(700);
+    expect(model.rotation.z).toBeCloseTo(0);
   });
 
   it('pauses for either blocker, resumes after both clear, and cleans up on context loss', async () => {

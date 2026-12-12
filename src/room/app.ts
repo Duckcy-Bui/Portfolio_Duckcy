@@ -1,6 +1,7 @@
 import { WebGLRenderer } from 'three';
 import { bindRoomUi } from './a11y';
 import { createCameraRig } from './camera';
+import { createDuckController } from './duck';
 import { qualityProfile } from './gate';
 import { loadModels, type LoadReport } from './loader';
 import { MODEL_URLS } from './models';
@@ -77,9 +78,27 @@ export async function mountRoom(
     render.shadowMap.enabled = parts.rendererConfig.shadows;
     render.shadowMap.type = parts.rendererConfig.shadowType;
 
-    const rig = createCameraRig(camera, canvas, motionReduced(doc, win));
+    let reduced = motionReduced(doc, win);
+    const rig = createCameraRig(camera, canvas, reduced);
     cleanups.push(() => rig.dispose());
-    cleanups.push(onMotionChange((reduced) => rig.setReduced(reduced), doc, win));
+    cleanups.push(onMotionChange((value) => {
+      reduced = value;
+      rig.setReduced(value);
+    }, doc, win));
+
+    const duckId = ROOM_OBJECTS.find(({ kind }) => kind === 'duck')?.id;
+    const duckGroup = duckId ? parts.objects.get(duckId) : undefined;
+    const duckReduced = () => reduced;
+    let duck = duckGroup && createDuckController(duckGroup, [], duckReduced);
+    cleanups.push(() => duck?.dispose());
+    const messages = doc.querySelector('.chatbot-messages');
+    const syncChatBusy = () => duck?.send({ type: 'chatBusy', busy: messages?.getAttribute('aria-busy') === 'true' });
+    if (messages && duck) {
+      const observer = new MutationObserver(syncChatBusy);
+      observer.observe(messages, { attributes: true, attributeFilter: ['aria-busy'] });
+      cleanups.push(() => observer.disconnect());
+      syncChatBusy();
+    }
 
     const ui = sharedUi ?? bindRoomUi(root, content);
     if (!sharedUi) cleanups.push(ui.dispose);
@@ -125,10 +144,19 @@ export async function mountRoom(
             progress.value = fraction;
             progress.hidden = fraction === 1;
           },
-          onModel(id, model) {
+          onModel(id, model, clips) {
             const def = getObject(id)!;
             if (highlighted === id) clearHighlight();
-            try { replaceRoomModel(parts, def, model, currentTheme()); } finally { updateHighlight(); }
+            try {
+              replaceRoomModel(parts, def, model, currentTheme());
+              if (id === duckId && duckGroup) {
+                duck?.dispose();
+                duckGroup.updateWorldMatrix(true, true);
+                // Track GLB gắn với cây model gốc, còn hình giữ chỗ chuyển động theo Group của phòng.
+                duck = createDuckController(clips.length ? model : duckGroup, clips, duckReduced);
+                syncChatBusy();
+              }
+            } finally { updateHighlight(); }
           },
         });
         if (!disposed) for (const { id } of report.failed) console.warn(id);
@@ -141,7 +169,10 @@ export async function mountRoom(
       void rig.flyTo(id).catch((error) => console.warn('room: không đổi được góc nhìn', error));
     };
     cleanups.push(ui.connect({
-      onActivate: flyTo,
+      onActivate: (id) => {
+        if (id === duckId) duck?.send({ type: 'click' });
+        flyTo(id);
+      },
       onClose: () => flyTo(null),
       onFocus: (id) => { focused = id; updateHighlight(); },
       onBlur: () => { focused = null; updateHighlight(); },
@@ -187,8 +218,12 @@ export async function mountRoom(
 
     let frames = 0;
     let running = false;
+    let lastFrameTime: number | undefined;
     const paused = () => doc.hidden || doc.body.classList.contains('cr-game-open');
-    const draw = () => {
+    const draw = (now = win.performance.now()) => {
+      const dt = Math.max(0, (now - (lastFrameTime ?? now)) / 1000);
+      lastFrameTime = now;
+      duck?.update(dt);
       rig.controls.update();
       render.render(scene, camera);
       if (++frames === 1) {
@@ -196,13 +231,13 @@ export async function mountRoom(
         void loadRoomModels(urlsById);
       }
     };
-    const onFrame = () => {
+    const onFrame = (now?: number) => {
       if (disposed) return;
       if (paused()) {
         syncLoop();
         return;
       }
-      try { draw(); } catch (error) {
+      try { draw(now); } catch (error) {
         dispose();
         console.warn('room: lỗi khi dựng khung hình', error);
       }
@@ -210,6 +245,7 @@ export async function mountRoom(
     const syncLoop = () => {
       const next = !disposed && !paused();
       if (next === running) return;
+      if (!next) lastFrameTime = undefined;
       render.setAnimationLoop(next ? onFrame : null);
       running = next;
     };
