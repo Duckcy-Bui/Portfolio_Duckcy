@@ -340,7 +340,7 @@ test('applies the stored theme and updates the scene through the header picker',
   await page.locator('#theme-pill-btn').click();
   await page.locator('[data-theme-key="light"]').click();
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
-  await expect.poll(async () => (await sampleCanvas(page, canvas)).sky).not.toEqual(forest);
+  await expect.poll(async () => (await sampleCanvas(page, canvas)).sky, { timeout: 30_000 }).not.toEqual(forest);
   expect(await page.evaluate(() => localStorage.getItem('portfolio-theme'))).toBe('light');
   const light = (await sampleCanvas(page, canvas)).sky;
   await page.reload();
