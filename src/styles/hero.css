@@ -11,6 +11,8 @@
   padding-block: 16px;
   text-align: center;
 }
+.btn.primary.room-cta:hover,
+.btn.primary.room-cta:focus-visible { transform: none; }
 @media (max-width: 980px) {
   .hero-grid { gap: 24px; }
   .hero-copy { display: contents; }

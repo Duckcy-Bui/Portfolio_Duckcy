@@ -75,28 +75,104 @@ test('desktop hero retains its two columns and YAML with CV and contact as prima
   await expect(tour).toBeFocused();
 });
 
+test('the room tour keeps its keyboard focus outline inside the viewport on hover', async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  for (const width of [390, 980, 981]) {
+    await page.setViewportSize({ width, height: 844 });
+    await page.goto('/');
+    const tour = page.getByRole('link', { name: tourName, exact: true });
+    const focusVisibleTour = tour.and(page.locator(':focus-visible'));
+    await tour.hover();
+    await expect(tour).toHaveCSS('transform', 'none');
+    await page.mouse.move(0, 0);
+
+    await page.locator('.cta-group').getByRole('button', { name: 'Play Game', exact: true }).focus();
+    await page.keyboard.press('Tab');
+    await expect(focusVisibleTour).toBeFocused();
+    await expect(tour).toHaveCSS('transform', 'none');
+
+    await tour.hover();
+    await expect(focusVisibleTour).toBeFocused();
+    await expect(tour).toHaveCSS('transform', 'none');
+    const box = await tour.boundingBox();
+    expect(box).not.toBeNull();
+    const outline = await tour.evaluate((element) => {
+      const { outlineStyle, outlineWidth, outlineOffset } = getComputedStyle(element);
+      return { style: outlineStyle, width: parseFloat(outlineWidth), offset: parseFloat(outlineOffset) };
+    });
+    expect(outline.style).not.toBe('none');
+    expect(outline.width).toBeGreaterThan(0);
+    const outset = outline.width + outline.offset;
+    expect(box!.x - outset).toBeGreaterThanOrEqual(0);
+    expect(box!.x + box!.width + outset).toBeLessThanOrEqual(width);
+  }
+});
+
 test('room tour is a native link and Three.js stays off the home page', async ({ page }) => {
   const paths: string[] = [];
-  const scripts: Response[] = [];
+  const responses: Response[] = [];
+  const rendererScripts: string[] = [];
+  let inspected = 0;
   page.on('request', (request) => paths.push(new URL(request.url()).pathname));
-  page.on('response', (response) => {
-    if (response.request().resourceType() === 'script') scripts.push(response);
-  });
+  page.on('response', (response) => responses.push(response));
+
+  const roomScripts = /\/_astro\/(?:app\.|room\.astro|GLTFLoader|meshopt)|\/three(?:[./@-]|$)/i;
+  const expectHomePaths = (recorded: string[]) => {
+    expect(recorded.filter((path) => roomScripts.test(path))).toEqual([]);
+  };
+  const settle = async () => {
+    await page.waitForLoadState('networkidle');
+    await page.waitForTimeout(500);
+  };
+  const inspectScripts = async (limit = Infinity) => {
+    while (inspected < Math.min(limit, responses.length)) {
+      const response = responses[inspected++];
+      const url = response.url();
+      const script = response.request().resourceType() === 'script' || /\.(?:js|mjs)$/i.test(new URL(url).pathname)
+        || /(?:java|ecma)script/i.test(response.headers()['content-type'] ?? '');
+      if (script && (await response.text()).includes('WebGLRenderer')) rendererScripts.push(url);
+    }
+    expect(rendererScripts).toEqual([]);
+  };
 
   await page.goto('/');
   await expect(page).toHaveURL(new URL('/', page.url()).href);
+  await settle();
+  expectHomePaths(paths);
+
   const tour = page.getByRole('link', { name: tourName, exact: true });
   await expect(tour).toHaveAttribute('href', '/room/');
   await tour.focus();
   await expect(tour).toBeFocused();
-  const roomScripts = /\/_astro\/(?:app\.|room\.astro_|GLTFLoader\.|meshopt_decoder\.module\.)|\/three(?:[./@-]|$)/i;
-  expect(paths.filter((path) => roomScripts.test(path))).toEqual([]);
-  const rendererScripts = await Promise.all(scripts.map(async (response) =>
-    (await response.text()).includes('WebGLRenderer') ? response.url() : null,
-  ));
-  expect(rendererScripts.filter(Boolean)).toEqual([]);
+  await tour.hover();
+  await page.mouse.down();
+  await settle();
+  expectHomePaths(paths);
 
-  await tour.click();
-  await expect(page).toHaveURL(/\/room\/$/);
+  const roomURL = new URL('/room/', page.url()).href;
+  let homeAtCommit: { paths: string[]; responseCount: number } | undefined;
+  page.on('framenavigated', (frame) => {
+    if (frame === page.mainFrame() && frame.url() === roomURL && !homeAtCommit) {
+      homeAtCommit = { paths: [...paths], responseCount: responses.length };
+    }
+  });
+  const checkedClick = Promise.withResolvers<void>();
+  await page.route(roomURL, async (route) => {
+    if (!route.request().isNavigationRequest()) return route.continue();
+    // Đọc body trang chủ trước khi Chromium chuyển tài liệu, kể cả response đến trong lúc đọc.
+    try {
+      await inspectScripts();
+      expectHomePaths([...paths]);
+      checkedClick.resolve();
+    } catch (error) {
+      checkedClick.reject(error);
+    } finally {
+      await route.continue();
+    }
+  });
+  await Promise.all([page.waitForURL(roomURL, { waitUntil: 'commit' }), checkedClick.promise, page.mouse.up()]);
+  expect(homeAtCommit).toBeDefined();
+  expectHomePaths(homeAtCommit!.paths);
+  await inspectScripts(homeAtCommit!.responseCount);
   await expect(page.getByRole('heading', { level: 1, name: "Hai Duc's room" })).toBeVisible();
 });
