@@ -91,6 +91,7 @@ async function downloadModel(url: string, request: typeof fetch, signal: AbortSi
 function hasExternalUri(buffer: ArrayBuffer): boolean {
   const view = new DataView(buffer);
   const binary = view.byteLength >= 4 && view.getUint32(0, true) === 0x46546c67;
+  let hasBinChunk = false;
   let json = new Uint8Array(buffer);
   if (binary) {
     const jsonChunk = 0x4e4f534a;
@@ -105,22 +106,48 @@ function hasExternalUri(buffer: ArrayBuffer): boolean {
     json = new Uint8Array(buffer, jsonStart, jsonLength);
     for (let offset = jsonStart + jsonLength; offset < buffer.byteLength;) {
       const end = offset + chunkHeaderSize + view.getUint32(offset, true);
+      const type = view.getUint32(offset + 4, true);
       // GLTFLoader đọc chunk JSON cuối nếu tệp sai định dạng có nhiều chunk JSON.
-      if (end > buffer.byteLength || view.getUint32(offset + 4, true) === jsonChunk) throw new Error('Invalid GLB chunk.');
+      if (end > buffer.byteLength || type === jsonChunk) throw new Error('Invalid GLB chunk.');
+      hasBinChunk ||= type === 0x004e4942;
       offset = end;
     }
   }
 
   // GLB tự chứa có thể khai báo buffer giữ chỗ cho các view đã nén meshopt.
-  const { buffers = [], images = [] } = JSON.parse(new TextDecoder().decode(json)) as {
+  const { buffers = [], images = [], bufferViews = [] } = JSON.parse(new TextDecoder().decode(json)) as {
     buffers?: { uri?: unknown; extensions?: { EXT_meshopt_compression?: { fallback?: unknown } } }[];
     images?: { uri?: unknown }[];
+    bufferViews?: { buffer?: unknown; extensions?: {
+      EXT_meshopt_compression?: { buffer?: unknown };
+      KHR_meshopt_compression?: { buffer?: unknown };
+    } }[];
   };
   const external = ({ uri }: { uri?: unknown }) => uri !== undefined && (typeof uri !== 'string' || !/^data:[^,]*,/i.test(uri));
   if (buffers.some(external) || images.some(external)) return true;
   if (buffers.some(({ uri, extensions }, index) => uri === undefined && (
     !binary || (index !== 0 && extensions?.EXT_meshopt_compression?.fallback !== true)
   ))) throw new Error('Missing buffer URI.');
+
+  const bufferIndex = (index: unknown) => {
+    if (typeof index !== 'number' || !Number.isInteger(index) || index < 0 || index >= buffers.length) {
+      throw new Error('Invalid buffer view index.');
+    }
+    return index;
+  };
+  const requireBytes = (index: number) => {
+    if (buffers[index].uri === undefined && (index !== 0 || !hasBinChunk)) {
+      throw new Error('Buffer view references a buffer without data.');
+    }
+  };
+  for (const { buffer, extensions } of bufferViews) {
+    const index = bufferIndex(buffer);
+    const meshopt = extensions?.EXT_meshopt_compression;
+    // Chỉ dùng buffer giữ chỗ ở khai báo view EXT, không dùng làm nguồn byte.
+    requireBytes(meshopt === undefined ? index : bufferIndex(meshopt?.buffer));
+    const khrMeshopt = extensions?.KHR_meshopt_compression;
+    if (khrMeshopt !== undefined) requireBytes(bufferIndex(khrMeshopt?.buffer));
+  }
   return false;
 }
 

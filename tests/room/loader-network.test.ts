@@ -2,7 +2,7 @@ import { spawnSync } from 'node:child_process';
 import { closeSync, existsSync, mkdtempSync, openSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Group, Mesh } from 'three';
+import { FileLoader, Group, Mesh } from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { afterEach, expect, it, vi } from 'vitest';
 import { loadModels, type ParseModel } from '../../src/room/loader';
@@ -16,19 +16,29 @@ const meshopt = 'EXT_meshopt_compression';
 const fallbackBuffer = { byteLength: 72, extensions: { [meshopt]: { fallback: true } } };
 const plainBuffer = { byteLength: 72 };
 
-function meshoptGlb() {
-  return roomGlb({
+// Bốn đỉnh POSITION của roomGlb, mã hóa một lần bằng meshoptimizer.
+const compressedPositions = Buffer.from('oAAAAAE8AAAAgH8AAAABAwAAAIAAAAABDwAAAIB/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=', 'base64');
+const positionView = { buffer: 1, byteLength: 48, byteStride: 12 };
+const compression = { buffer: 0, byteOffset: 72, byteLength: compressedPositions.length, byteStride: 12, count: 4, mode: 'ATTRIBUTES' };
+
+function meshoptGlb(
+  positions: Record<string, unknown> = { ...positionView, extensions: { [meshopt]: compression } },
+  inlineData = false,
+) {
+  const binaryLength = 72 + (inlineData ? 0 : compressedPositions.length);
+  const buffers = [{ byteLength: binaryLength }, fallbackBuffer];
+  const source = { byteLength: compressedPositions.length, uri: `data:application/octet-stream;base64,${compressedPositions.toString('base64')}` };
+  const base = roomGlb({
     extensionsUsed: [meshopt], extensionsRequired: [meshopt],
-    buffers: [plainBuffer, fallbackBuffer],
-    bufferViews: [
-      { buffer: 1, byteLength: 48, byteStride: 12, extensions: {
-        [meshopt]: { buffer: 0, byteOffset: 0, byteLength: 48, byteStride: 12, count: 4, mode: 'ATTRIBUTES' },
-      } },
-      { buffer: 1, byteOffset: 48, byteLength: 24, extensions: {
-        [meshopt]: { buffer: 0, byteOffset: 48, byteLength: 24, byteStride: 2, count: 12, mode: 'TRIANGLES' },
-      } },
-    ],
+    buffers: inlineData ? [...buffers, source] : buffers,
+    bufferViews: [positions, { buffer: 0, byteOffset: 48, byteLength: 24 }],
   });
+  if (inlineData) return base;
+  const padding = Buffer.alloc((4 - binaryLength % 4) % 4);
+  const glb = Buffer.concat([base, compressedPositions, padding]);
+  glb.writeUInt32LE(glb.length, 8);
+  glb.writeUInt32LE(binaryLength + padding.length, 20 + glb.readUInt32LE(12));
+  return glb;
 }
 
 function committedModelPaths() {
@@ -101,6 +111,62 @@ afterEach(() => {
   vi.useRealTimers();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
+});
+
+async function loadWithRealParser(glb: Buffer) {
+  const load = FileLoader.prototype.load;
+  const requests = vi.spyOn(FileLoader.prototype, 'load').mockImplementation(function (this: FileLoader, url, done, progress, error) {
+    if (url.startsWith('data:')) return load.call(this, url, done, progress, error);
+    queueMicrotask(() => error?.(new Error('Unexpected non-data request from GLTFLoader')));
+  });
+  const parse = vi.spyOn(GLTFLoader.prototype, 'parse');
+  const report = await loadModels(['duck'], { duck: '/meshopt-fixture.glb' }, {
+    fetch: async () => reply(glb),
+    onModel: (_id, scene) => disposeObject(scene),
+    onProgress: vi.fn(),
+  });
+  return { parse, requests, report };
+}
+
+it.each([
+  ['ordinary view reads the placeholder', positionView],
+  ['EXT meshopt view reads from its own placeholder', { ...positionView, extensions: { [meshopt]: { ...compression, buffer: 1 } } }],
+  ['EXT meshopt view with a real core buffer uses a placeholder source',
+    { ...positionView, buffer: 0, extensions: { [meshopt]: { ...compression, buffer: 1 } } }],
+  ['KHR meshopt view with a real core buffer uses a placeholder source',
+    { ...positionView, buffer: 0, extensions: { KHR_meshopt_compression: { ...compression, buffer: 1 } } }],
+  ...[undefined, 0.5, -1, 2, '0'].flatMap((buffer) => [
+    [`invalid ordinary buffer index ${String(buffer)}`, { ...positionView, buffer }],
+    [`invalid EXT core buffer index ${String(buffer)}`, { ...positionView, buffer, extensions: { [meshopt]: compression } }],
+    [`invalid EXT source buffer index ${String(buffer)}`, { ...positionView, extensions: { [meshopt]: { ...compression, buffer } } }],
+  ]),
+] as [string, Record<string, unknown>][])('rejects the GLB before parse when %s', async (_label, positions) => {
+  const { parse, requests, report } = await loadWithRealParser(meshoptGlb(positions));
+  expect(report).toEqual({ loaded: [], failed: [{ id: 'duck', reason: 'load-error' }] });
+  expect.soft(requests.mock.calls.map(([url]) => url)).toEqual([]);
+  expect(parse.mock.calls.length).toBe(0);
+});
+
+it('rejects a meshopt source at buffer zero when no BIN chunk exists', async () => {
+  const glb = meshoptGlb();
+  const withoutBin = glb.subarray(0, 20 + glb.readUInt32LE(12));
+  withoutBin.writeUInt32LE(withoutBin.length, 8);
+  const { parse, requests, report } = await loadWithRealParser(withoutBin);
+  expect(report).toEqual({ loaded: [], failed: [{ id: 'duck', reason: 'load-error' }] });
+  expect(requests).not.toHaveBeenCalled();
+  expect(parse.mock.calls.length).toBe(0);
+});
+
+it.each(['BIN', 'data URI'] as const)('loads a placeholder-backed meshopt view sourced from %s bytes', async (source) => {
+  const inlineData = source === 'data URI';
+  const positions = { ...positionView, extensions: {
+    [meshopt]: inlineData ? { ...compression, buffer: 2, byteOffset: 0 } : compression,
+  } };
+  const { parse, requests, report } = await loadWithRealParser(meshoptGlb(positions, inlineData));
+  expect(report).toEqual({ loaded: ['duck'], failed: [] });
+  expect(parse).toHaveBeenCalledOnce();
+  expect(requests.mock.calls.map(([url]) => url))
+    .toEqual(inlineData ? [expect.stringMatching(/^data:application\/octet-stream;base64,/)] : []);
 });
 
 it('cancels one load of a URL without cancelling another load of the same URL', async () => {
