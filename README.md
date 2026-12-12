@@ -44,7 +44,7 @@ Playwright adds `--ignore-lock` to the preview command so Astro 7 stays in the f
 
 `npm run preview` also previews the completed build manually. Desktop and mobile browser tests check routes, refresh/Back/Forward, navigation, five themes, project filtering, tabs, contact drafts, chatbot fallbacks and lazy game loading. Axe checks serious and critical WCAG issues on every route in the default Outer Space theme and on Contact across all five themes. This coverage does not imply a complete accessibility audit of every page in every theme. Full-page screenshots, traces and reports are written to ignored `artifacts/`. These checks describe the local build; they do not prove the state of Production or the external AI provider.
 
-`npm run test:performance` starts its own preview on port 4323 and runs three independent cold mobile Lighthouse audits each for Home and Projects, using default simulated throttling. Acceptance requires median performance of at least 90 and accessibility of at least 95 on every run. Scores and FCP/LCP/CLS/TBT are recorded in `artifacts/lighthouse-summary.json`; full JSON/HTML reports are in `artifacts/lighthouse/`. The digest must match the build both before and after auditing. Run this after other browser tests finish to avoid contention. For an existing local Chrome binary, use `CHROME_PATH=/usr/bin/google-chrome npm run test:performance`.
+`npm run test:performance` starts its own preview on port 4323 and runs three independent cold mobile Lighthouse audits each for Home, Projects, and the Room, using default simulated throttling. Home and Projects require a median performance score of at least 90. The Room requires at least 75. All pages require accessibility of at least 95 on every run. Scores and FCP/LCP/CLS/TBT are recorded in `artifacts/lighthouse-summary.json`. Full JSON/HTML reports are in `artifacts/lighthouse/`. The digest must match the build both before and after auditing. Run this after other browser tests finish to avoid contention. For an existing local Chrome binary, use `CHROME_PATH=/usr/bin/google-chrome npm run test:performance`.
 
 `artifacts/qa-report.json` records the Git commit, dirty source state, a SHA-256 manifest of the build and hashes of static/browser/performance evidence. The browser run records its build digest before testing. The QA report fails if evidence describes a different build, if static verification fails, if browser tests fail or are flaky, if the browser run is filtered, or if the required performance reports are missing or fail. Local Astro/unit command results remain in command output unless `QA_CHECK_STATUS`, `QA_UNIT_STATUS` and `QA_BUILD_STATUS` are supplied; CI records those outcomes and a Vitest JSON report automatically.
 
@@ -52,7 +52,8 @@ Playwright adds `--ignore-lock` to the preview command so Astro 7 stays in the f
 
 | Route | Content |
 | --- | --- |
-| `/` | Original hero, YAML profile, animated avatar, CV/contact/game actions |
+| `/` | Original hero, YAML profile, animated avatar, CV/contact/game actions and room tour link |
+| `/room/` | Interactive 3D portfolio room with a list fallback and JavaScript loaded on demand |
 | `/about/` | Original Overview, Education and Testimonials tab layout |
 | `/skills/` | Original Core and Also skill groups with independent accessible tabs |
 | `/projects/` | Original project showcase cards, search and stack category filters |

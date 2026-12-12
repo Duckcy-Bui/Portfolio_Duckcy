@@ -1,16 +1,23 @@
 #!/usr/bin/env node
 import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
 import { resolve, relative, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { JSDOM } from 'jsdom';
+import { JSDOM, VirtualConsole } from 'jsdom';
+import { profile } from '../src/data/portfolio.ts';
+import { findPrivate, glbBudget, gzipBytes, jsReach, redactPrivate, ROOM_ROUTE, roomOnlyFiles, SITE_ORIGIN } from './room-checks.mjs';
 
-export const SITE_ORIGIN = 'https://duckcy.me';
+export { SITE_ORIGIN };
 export const REQUIRED_ROUTES = Object.freeze([
   '/', '/about/', '/skills/', '/projects/', '/projects/sblt-cup/',
   '/projects/classes369/', '/projects/investor-ai/', '/experience/',
   '/certificate/', '/contact/',
 ]);
+
+const PRIVATE_FIELDS = ['phone', 'telephone', 'dateOfBirth', 'location'];
+const GLB_TOTAL_LIMIT = 8_000_000;
+const ROOM_GZIP_LIMIT = 250_000;
 
 async function walk(directory, output = []) {
   for (const item of await readdir(directory, { withFileTypes: true })) {
@@ -42,7 +49,16 @@ export async function verifySite({ directory = 'dist', output = 'artifacts/site-
   const root = resolve(directory);
   const failures = [];
   const pages = new Map();
-  const fail = (page, message) => failures.push({ page, message });
+  const privateValues = PRIVATE_FIELDS.map((field) => profile[field]);
+  const redact = (text) => redactPrivate(text, privateValues);
+  const fail = (page, message) => failures.push({ page: redact(page), message: redact(message) });
+  const sources = new Map();
+  const readSource = (path) => {
+    if (!sources.has(path)) sources.set(path, readFileSync(path));
+    return sources.get(path);
+  };
+  // Tránh để chẩn đoán của trình phân tích HTML/CSS in nguyên văn nội dung tệp.
+  const virtualConsole = new VirtualConsole();
   let artifact = null;
   try {
     artifact = await artifactManifest(root);
@@ -64,8 +80,8 @@ export async function verifySite({ directory = 'dist', output = 'artifacts/site-
     for (const entry of artifact.files.filter((file) => file.path.endsWith('.html'))) {
       const route = entry.path === 'index.html' ? '/' : entry.path.endsWith('/index.html')
         ? `/${entry.path.slice(0, -'index.html'.length)}` : `/${entry.path}`;
-      const source = await readFile(resolve(root, entry.path), 'utf8');
-      const document = new JSDOM(source, { url: `${SITE_ORIGIN}${route}` }).window.document;
+      const source = readSource(resolve(root, entry.path)).toString('utf8');
+      const document = new JSDOM(source, { url: `${SITE_ORIGIN}${route}`, virtualConsole }).window.document;
       pages.set(route, { document, file: entry.path });
       if (!document.documentElement.lang) fail(route, 'Document needs lang');
       if (document.querySelectorAll('h1').length !== 1) fail(route, 'Page needs exactly one h1');
@@ -84,13 +100,44 @@ export async function verifySite({ directory = 'dist', output = 'artifacts/site-
       });
       if (route !== '/404.html') {
         const canonical = document.querySelector('link[rel="canonical"]')?.getAttribute('href');
-        if (canonical !== `${SITE_ORIGIN}${route}`) fail(route, `Canonical must be ${SITE_ORIGIN}${route}`);
+        if (route !== ROOM_ROUTE && canonical !== `${SITE_ORIGIN}${route}`) fail(route, `Canonical must be ${SITE_ORIGIN}${route}`);
         if (!document.querySelector('meta[property="og:title"]')?.content) fail(route, 'Missing Open Graph title');
         if (!document.querySelector('meta[property="og:description"]')?.content) fail(route, 'Missing Open Graph description');
         if (!document.querySelector('meta[property="og:url"]')?.content) fail(route, 'Missing Open Graph URL');
       }
       if (/Duck-SFIT-CNTT2-K64/i.test(source)) fail(route, 'Published page contains the old GitHub username');
     }
+
+    const room = pages.get(ROOM_ROUTE);
+    if (!room) fail(ROOM_ROUTE, 'Missing generated room/index.html');
+    else if (room.document.querySelector('link[rel="canonical"]')?.getAttribute('href') !== `${SITE_ORIGIN}${ROOM_ROUTE}`) {
+      fail(ROOM_ROUTE, `Canonical must be ${SITE_ORIGIN}${ROOM_ROUTE}`);
+    }
+
+    const reachByRoute = new Map();
+    for (const route of pages.keys()) {
+      try {
+        reachByRoute.set(route, jsReach(root, route, readSource));
+      } catch {
+        fail(route, 'Cannot read reachable JavaScript');
+      }
+    }
+    const includesRenderer = new Map();
+    for (const [route, scripts] of reachByRoute) {
+      if (route === ROOM_ROUTE) continue;
+      for (const file of scripts) {
+        if (!includesRenderer.has(file)) includesRenderer.set(file, readSource(resolve(root, file)).includes('WebGLRenderer'));
+        if (includesRenderer.get(file)) fail(route, `Three.js renderer is reachable in ${file}`);
+      }
+    }
+    if (room) {
+      const roomScripts = [...roomOnlyFiles(reachByRoute)].map((file) => readSource(resolve(root, file)));
+      const roomTexts = [readSource(resolve(root, room.file)), ...roomScripts].map((bytes) => bytes.toString('utf8'));
+      for (const index of findPrivate(roomTexts, privateValues)) fail(ROOM_ROUTE, `Private profile field: ${PRIVATE_FIELDS[Number(index)]}`);
+      const gzipSize = roomScripts.reduce((sum, bytes) => sum + gzipBytes(bytes), 0);
+      if (gzipSize > ROOM_GZIP_LIMIT) fail(ROOM_ROUTE, `Room-only JavaScript is ${gzipSize} bytes gzip (limit ${ROOM_GZIP_LIMIT})`);
+    }
+    for (const violation of glbBudget(artifact.files, { total: GLB_TOTAL_LIMIT })) fail(ROOM_ROUTE, violation);
 
     const checkReference = async (route, reference, kind) => {
       if (!reference || /^(?:data:|blob:|mailto:|tel:|javascript:)/i.test(reference)) return;
@@ -138,7 +185,7 @@ export async function verifySite({ directory = 'dist', output = 'artifacts/site-
     }
     const sitemapEntries = artifact.files.filter((file) => /^sitemap.*\.xml$/.test(file.path));
     const sitemapText = (await Promise.all(sitemapEntries.map((file) => readFile(resolve(root, file.path), 'utf8')))).join('\n');
-    for (const route of REQUIRED_ROUTES) {
+    for (const route of [...REQUIRED_ROUTES, ROOM_ROUTE]) {
       if (!sitemapText.includes(`<loc>${SITE_ORIGIN}${route}</loc>`)) fail(route, 'Route missing from sitemap');
     }
     if (files.has('robots.txt') && !(await readFile(resolve(root, 'robots.txt'), 'utf8')).includes(`${SITE_ORIGIN}/sitemap-index.xml`)) {
@@ -148,13 +195,13 @@ export async function verifySite({ directory = 'dist', output = 'artifacts/site-
   const report = {
     schemaVersion: 1,
     checkedAt: new Date().toISOString(),
-    target: relative(process.cwd(), root) || '.',
+    target: redact(relative(process.cwd(), root) || '.'),
     site: SITE_ORIGIN,
     passed: failures.length === 0,
     pageCount: pages.size,
     requiredRoutes: REQUIRED_ROUTES,
     failures,
-    artifact,
+    artifact: artifact && { ...artifact, files: artifact.files.map((file) => ({ ...file, path: redact(file.path) })) },
   };
   await mkdir(resolve(output, '..'), { recursive: true });
   await writeFile(resolve(output), `${JSON.stringify(report, null, 2)}\n`);

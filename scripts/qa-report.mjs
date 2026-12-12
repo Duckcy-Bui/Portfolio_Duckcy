@@ -2,6 +2,7 @@
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { LIGHTHOUSE_PAGES, LIGHTHOUSE_RUNS } from './room-checks.mjs';
 import { artifactManifest } from './verify-site.mjs';
 
 async function readEvidence(file) {
@@ -114,7 +115,7 @@ if (!report.evidence.staticVerification.passed || !report.evidence.staticVerific
   || report.evidence.browserAcceptance.passed !== true || !report.evidence.browserAcceptance.artifactMatches
   || !report.evidence.browserAcceptance.completeRun
   || report.evidence.performance.passed !== true || !report.evidence.performance.artifactMatches
-  || performanceReports.length !== 6 || performanceReports.some((raw) => raw.unavailable)
+  || performanceReports.length !== LIGHTHOUSE_PAGES.length * LIGHTHOUSE_RUNS || performanceReports.some((raw) => raw.unavailable)
   || unit.value?.success !== true
   || (process.env.QA_CHECK_STATUS !== undefined && process.env.QA_CHECK_STATUS !== 'success')
   || (process.env.QA_UNIT_STATUS !== undefined && process.env.QA_UNIT_STATUS !== 'success')

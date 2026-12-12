@@ -4,6 +4,7 @@ import { existsSync } from 'node:fs';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { chromium } from '@playwright/test';
+import { LIGHTHOUSE_PAGES, LIGHTHOUSE_RUNS } from './room-checks.mjs';
 import { artifactManifest } from './verify-site.mjs';
 
 const origin = 'http://127.0.0.1:4323';
@@ -41,11 +42,11 @@ try {
   }
   if (!ready) throw new Error('Performance preview did not start within ten seconds.');
   const pages = [];
-  for (const [name, route] of [['home', '/'], ['projects', '/projects/']]) {
+  for (const [name, route, performance, accessibility] of LIGHTHOUSE_PAGES) {
     const runs = [];
-    for (let attempt = 1; attempt <= 3; attempt += 1) {
+    for (let attempt = 1; attempt <= LIGHTHOUSE_RUNS; attempt += 1) {
       const output = `artifacts/lighthouse/${name}-${attempt}`;
-      console.log(`Cold mobile Lighthouse: ${route}, run ${attempt}/3`);
+      console.log(`Cold mobile Lighthouse: ${route}, run ${attempt}/${LIGHTHOUSE_RUNS}`);
       await runLighthouse(`${origin}${route}`, output);
       const result = JSON.parse(await readFile(`${output}.report.json`, 'utf8'));
       if (result.runtimeError) throw new Error(result.runtimeError.message);
@@ -56,15 +57,16 @@ try {
       });
       console.log(JSON.stringify(scores));
     }
-    const medianPerformance = runs.map((run) => run.scores.performance).sort((a, b) => a - b)[1];
+    const medianPerformance = runs.map((run) => run.scores.performance).sort((a, b) => a - b)[Math.floor(LIGHTHOUSE_RUNS / 2)];
     const minimumAccessibility = Math.min(...runs.map((run) => run.scores.accessibility));
-    pages.push({ route, runs, medianPerformance, minimumAccessibility, passed: medianPerformance >= 90 && minimumAccessibility >= 95 });
+    pages.push({ route, runs, medianPerformance, minimumAccessibility, thresholds: { performance, accessibility },
+      passed: medianPerformance >= performance && minimumAccessibility >= accessibility });
   }
   const after = await artifactManifest('dist');
   const report = {
     generatedAt: new Date().toISOString(), artifactDigest: before.digest,
     artifactMatches: before.digest === after.digest, origin, liveProduction: false,
-    method: 'Three independent cold mobile Lighthouse runs per page, default simulated throttling; median performance >= 90 and accessibility >= 95 on every run.',
+    method: 'Three independent cold mobile Lighthouse runs per page with default simulated throttling. Median performance and minimum accessibility use the thresholds listed for each page.',
     pages, passed: before.digest === after.digest && pages.every((page) => page.passed),
   };
   await writeFile('artifacts/lighthouse-summary.json', `${JSON.stringify(report, null, 2)}\n`);
