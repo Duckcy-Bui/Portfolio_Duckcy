@@ -125,4 +125,40 @@ describe('startRoom', () => {
     room.button('bookshelf').click();
     expect(room.gameSlot.hidden).toBe(true);
   });
+
+  it('mounts on a fresh start and reuses the active handle across repeated starts', async () => {
+    vi.resetModules();
+    const { startRoom: start } = await import('../../src/room/main');
+    const context = { getExtension: () => null } as unknown as WebGL2RenderingContext;
+    vi.mocked(HTMLCanvasElement.prototype.getContext).mockReturnValue(context);
+    mountRoom.mockResolvedValue({ dispose: vi.fn() });
+
+    await start();
+    await start();
+
+    expect(mountRoom).toHaveBeenCalledTimes(1);
+    expect(room.root.classList.contains('room--3d')).toBe(true);
+    expect(room.stage.hidden).toBe(false);
+  });
+
+  it('can start after a failed attempt or after the active app falls back', async () => {
+    vi.resetModules();
+    const { startRoom: start } = await import('../../src/room/main');
+    const context = { getExtension: () => null } as unknown as WebGL2RenderingContext;
+    vi.mocked(HTMLCanvasElement.prototype.getContext).mockReturnValue(context);
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    mountRoom.mockRejectedValueOnce(new Error('mount failed')).mockResolvedValue({ dispose: vi.fn() });
+
+    await start();
+    expect(room.stage.hidden).toBe(true);
+    await start();
+    expect(room.stage.hidden).toBe(false);
+    room.root.classList.remove('room--3d');
+    room.stage.hidden = true;
+    await start();
+
+    expect(mountRoom).toHaveBeenCalledTimes(3);
+    expect(room.root.classList.contains('room--3d')).toBe(true);
+    expect(room.stage.hidden).toBe(false);
+  });
 });

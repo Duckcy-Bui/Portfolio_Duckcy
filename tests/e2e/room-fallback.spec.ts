@@ -62,7 +62,14 @@ test('the room opens its info panel without WebGL or a Three.js download', async
   expect(errors).toEqual([]);
 });
 
-test('real WebGL loads the app stub and a failed mount restores the interactive list', async ({ page }) => {
+test('a successful WebGL probe and a failed room canvas restore the interactive list', async ({ page }) => {
+  await page.addInitScript(() => {
+    const getContext = HTMLCanvasElement.prototype.getContext;
+    HTMLCanvasElement.prototype.getContext = function (this: HTMLCanvasElement, ...args: Parameters<typeof getContext>) {
+      if (this.id === 'room-canvas' && args[0] === 'webgl2') return null;
+      return Reflect.apply(getContext, this, args);
+    } as typeof getContext;
+  });
   const [appResponse] = await Promise.all([page.waitForResponse(appChunk), expectRoomList(page)]);
   expect(appResponse.status()).toBe(200);
   await expect(page.locator('#room-root')).not.toHaveClass(/room--3d/);

@@ -2,6 +2,8 @@ import { decideMode, detectEnv } from './gate';
 import type { PanelContent, PanelLink } from './types';
 
 let mountedRoom: { dispose(): void } | undefined;
+let startingRoom = false;
+const boundLists = new WeakSet<HTMLElement>();
 
 function renderPanelBody(body: HTMLElement, panel: PanelContent): void {
   const doc = body.ownerDocument;
@@ -81,18 +83,22 @@ function bindRoomList(root: HTMLElement, content: Record<string, PanelContent>):
 }
 
 export async function startRoom(): Promise<void> {
-  if (mountedRoom) return;
   const root = document.getElementById('room-root');
   const dataScript = document.getElementById('room-data');
-  if (!root || !dataScript) return;
+  if (!root || !dataScript || startingRoom || (mountedRoom && root.classList.contains('room--3d'))) return;
 
+  mountedRoom = undefined;
   const stage = root.querySelector<HTMLElement>('#room-stage');
   const progress = root.querySelector<HTMLProgressElement>('#room-loading progress');
   try {
     const data = JSON.parse(dataScript.textContent ?? '') as Record<string, PanelContent>;
-    bindRoomList(root, data);
+    if (!boundLists.has(root)) {
+      bindRoomList(root, data);
+      boundLists.add(root);
+    }
     if (!stage || decideMode(detectEnv()) === 'list') return;
 
+    startingRoom = true;
     root.classList.add('room--3d');
     stage.hidden = false;
     if (progress) progress.hidden = false;
@@ -103,6 +109,7 @@ export async function startRoom(): Promise<void> {
     if (stage) stage.hidden = true;
     console.warn('room: 3D không khởi động được', error instanceof Error ? error.message : String(error));
   } finally {
+    startingRoom = false;
     if (progress) progress.hidden = true;
   }
 }
