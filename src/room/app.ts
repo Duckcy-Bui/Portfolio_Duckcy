@@ -367,6 +367,10 @@ export async function mountRoom(
     };
     const subjectBounds = new Box3();
     const subjectCentre = new Vector3();
+    const walkAim = (id: string) => {
+      const object = parts.objects.get(id);
+      if (object && !subjectBounds.setFromObject(object).isEmpty()) return subjectBounds.getCenter(subjectCentre);
+    };
     const syncPanelView = () => {
       const object = selection?.presented && panelSheet?.matches && ui.isOpen()
         ? parts.objects.get(selection.id) : undefined;
@@ -509,7 +513,7 @@ export async function mountRoom(
         let travel: Promise<void> | undefined;
         if (walk) {
           walk.setInputEnabled(false);
-          travel = walk.teleport(viewPoint(id), source === 'scene');
+          travel = walk.teleport(viewPoint(id), source === 'scene', walkAim(id));
         } else {
           void moveCamera(() => rig.flyTo(id)).then(() => {
             if (selection === request && request.presented) syncPanelView();
@@ -927,7 +931,7 @@ export async function mountRoom(
           modeFlight?.finish();
           const point = room === null ? viewPoint(roomOrObject) : doorPoint(room);
           setCurrentRoom(room ?? objectRoom(roomOrObject));
-          await walk.teleport(point, false);
+          await walk.teleport(point, false, room === null ? walkAim(roomOrObject) : undefined);
         },
         effectState: () => ({ active: effects?.active() ?? null, presented: selection?.presented === true }),
         wallsHidden: () => parts.walls.filter(({ mesh }) => !mesh.visible).map(({ id }) => id),

@@ -1,4 +1,4 @@
-import { BoxGeometry, MathUtils, Mesh, MeshStandardMaterial, type Group, type Material, type PerspectiveCamera } from 'three';
+import { BoxGeometry, MathUtils, Mesh, MeshStandardMaterial, type Group, type Material, type PerspectiveCamera, type Vector3 } from 'three';
 import { ease } from './camera';
 import type { Quality } from './gate';
 import { HOUSE, HOUSE_DOOR_HEIGHT, obstacleRects } from './house';
@@ -33,7 +33,7 @@ interface WalkScene {
 interface WalkController {
   enter(from: { x: number; z: number; yaw: number }): void;
   update(dt: number): boolean;
-  teleport(point: { x: number; z: number; yaw: number }, animate: boolean): Promise<void>;
+  teleport(point: WalkPoint, animate: boolean, subject?: Vector3): Promise<void>;
   cancelTeleport(): void;
   setInputEnabled(enabled: boolean): void;
   position(): { x: number; z: number; yaw: number };
@@ -47,6 +47,8 @@ const teleportDuration = 600;
 const aimInterval = 100;
 const lookSensitivity = 0.005;
 const pitchLimit = Math.PI / 2 - 0.12;
+// Đặt tâm vật cao hơn tâm màn hình để chừa khoảng cho hàng chip ở đáy.
+const objectPitchBias = Math.atan(0.2 * Math.tan(MathUtils.degToRad(walkFov / 2)));
 const turnSpeed = 1.8;
 const walkKeys = new Set(['KeyW', 'KeyA', 'KeyS', 'KeyD', 'KeyQ', 'KeyE', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight']);
 const keyAliases: Record<string, string> = { w: 'KeyW', a: 'KeyA', s: 'KeyS', d: 'KeyD', q: 'KeyQ', e: 'KeyE' };
@@ -118,7 +120,9 @@ export function createWalk({
   let canvasRect: DOMRect;
   let hinted = false;
   let hovered: string | null = null;
-  let flight: { from: WalkPoint; to: WalkPoint; yawDelta: number; elapsed: number; resolve(): void } | undefined;
+  let flight: {
+    from: WalkPoint; to: WalkPoint; yawDelta: number; fromPitch: number; toPitch: number; elapsed: number; resolve(): void;
+  } | undefined;
 
   const blocked = () => {
     if (doc.hidden || doc.body.classList.contains('cr-game-open') || doc.body.classList.contains('nav-open')
@@ -322,9 +326,10 @@ export function createWalk({
     flight = undefined;
     stopped?.resolve();
   };
-  const relocate = (point: WalkPoint) => {
+  const relocate = (point: WalkPoint, nextPitch: number) => {
     Object.assign(position, point);
-    pitch = distance = 0;
+    pitch = nextPitch;
+    distance = 0;
     aimDirty = true;
     updateView();
     updateDoors(0);
@@ -351,7 +356,7 @@ export function createWalk({
       }
       settleFlight();
       resetInput();
-      relocate(from);
+      relocate(from, 0);
       wake();
     },
     update(dt) {
@@ -363,14 +368,15 @@ export function createWalk({
       let moving = false;
       let continuing = false;
       if (flight) {
-        const { from, to, yawDelta } = flight;
+        const { from, to, yawDelta, fromPitch, toPitch } = flight;
         flight.elapsed += elapsed;
         const finished = isReduced() || flight.elapsed >= teleportDuration;
-        if (finished) relocate(to);
+        if (finished) relocate(to, toPitch);
         else {
           const t = ease(flight.elapsed / teleportDuration);
           move(MathUtils.lerp(from.x, to.x, t) - position.x, MathUtils.lerp(from.z, to.z, t) - position.z);
           position.yaw = from.yaw + yawDelta * t;
+          pitch = MathUtils.lerp(fromPitch, toPitch, t);
         }
         aimDirty = true;
         if (finished) settleFlight();
@@ -404,12 +410,16 @@ export function createWalk({
       }
       return continuing || doorsMoving || (pendingInspect && aimDirty);
     },
-    teleport(point, animate) {
+    teleport(point, animate, subject) {
       if (!active || disposed) return Promise.resolve();
       settleFlight();
       resetInput();
+      const toPitch = subject
+        ? MathUtils.clamp(Math.atan2(subject.y - eyeHeight, Math.hypot(subject.x - point.x, subject.z - point.z))
+          - objectPitchBias, -pitchLimit, pitchLimit)
+        : pitch;
       if (!animate || isReduced()) {
-        relocate(point);
+        relocate(point, toPitch);
         wake();
         return Promise.resolve();
       }
@@ -417,7 +427,7 @@ export function createWalk({
       const to = { ...point };
       const yawDelta = Math.atan2(Math.sin(to.yaw - from.yaw), Math.cos(to.yaw - from.yaw));
       return new Promise<void>((resolve) => {
-        flight = { from, to, yawDelta, elapsed: 0, resolve };
+        flight = { from, to, yawDelta, fromPitch: pitch, toPitch, elapsed: 0, resolve };
         wake();
       });
     },

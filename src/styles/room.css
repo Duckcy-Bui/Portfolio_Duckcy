@@ -134,7 +134,7 @@ body.room-walk-open #chatbot-fab-tooltip { display: none; }
 
 .room--walk #room-chips button { pointer-events: auto; }
 
-.room--walk #room-list:focus-within {
+.room--walk #room-list:has(:focus-visible) {
   position: fixed;
   z-index: 29;
   inset: auto 0.75rem 7rem;
@@ -142,7 +142,12 @@ body.room-walk-open #chatbot-fab-tooltip { display: none; }
   padding: 0.75rem;
   overflow: auto;
   background: var(--bg);
+  /* Phím Escape có thể làm hiện vòng focus khi trả về nút mở. Giữ tia bấm tới sân khấu. */
+  pointer-events: none;
 }
+
+/* Nút trong danh sách vẫn bấm được (bàn phím, trình đọc màn hình cảm ứng); khoảng trống giữa chúng nhường chuột cho sân khấu. */
+.room--walk #room-list:has(:focus-visible) button { pointer-events: auto; }
 
 @media (any-pointer: coarse) {
   .room--walk #room-walk-joystick, .room--walk #room-walk-look {
@@ -192,7 +197,8 @@ body.room-walk-open #chatbot-fab-tooltip { display: none; }
   list-style: none;
 }
 
-.room--3d #room-list:not(:focus-within) {
+.room--3d:not(.room--walk) #room-list:not(:focus-within),
+.room--walk #room-list:not(:has(:focus-visible)) {
   position: absolute;
   width: 1px;
   height: 1px;
@@ -201,7 +207,7 @@ body.room-walk-open #chatbot-fab-tooltip { display: none; }
   white-space: nowrap;
 }
 
-.room--3d #room-list:focus-within { margin-block-start: 1rem; }
+.room--3d:not(.room--walk) #room-list:focus-within { margin-block-start: 1rem; }
 
 #room-list > li {
   display: flex;

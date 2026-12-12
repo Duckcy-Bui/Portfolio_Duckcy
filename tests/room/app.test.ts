@@ -1137,6 +1137,9 @@ describe('mountRoom', () => {
     const { x, z } = viewPoint(id);
     const end = [x, 1.55, z];
     expect(hook.cameraPose().position).toEqual(end);
+    const [scene, camera] = renderer.render.mock.lastCall!;
+    const centre = new Box3().setFromObject(scene.getObjectByName(id)!).getCenter(new Vector3());
+    expect(centre.project(camera).y).toBeGreaterThan(0.15);
     await vi.waitFor(() => expect(createEffects.mock.results[0]?.value?.active()).toBe(id));
     advance(820);
     await vi.waitFor(() => expect(panel.hidden).toBe(false));
@@ -1144,6 +1147,55 @@ describe('mountRoom', () => {
     close.click();
     expect(hook.cameraPose().position).toEqual(end);
     expect(pressKey('KeyQ')).toBe(true);
+  });
+
+  it.each([[1440, 1000, 930], [390, 844, 745]])(
+    'keeps all Walk object centres in the upper visible half at %i×%i',
+    async (width, height, chipsTop) => {
+      document.documentElement.dataset.motionPreference = 'paused';
+      history.replaceState(null, '', '/room/?room-test');
+      sizeCanvas(width, height);
+      const { button, close } = addSelectionUi(...ROOM_OBJECTS.map(({ id }) => id).filter((id) => id !== 'duck'));
+      cleanups.push((await mountRoom(root, buildRoomContent(), undefined, true, async () => walkModule, blockedEffects)).dispose);
+      const hook = window.__room!;
+      await hook.setMode('walk');
+      const [scene, camera] = renderer.render.mock.lastCall!;
+      expect(camera.fov).toBe(70);
+      for (const { id } of ROOM_OBJECTS) {
+        await hook.teleport(id);
+        expect(hook.player(), id).toEqual(viewPoint(id));
+        const centre = new Box3().setFromObject(scene.getObjectByName(id)!).getCenter(new Vector3());
+        const ndc = centre.project(camera);
+        const visibleY = (1 - ndc.y) * height / 2;
+        expect(visibleY, id).toBeGreaterThanOrEqual(0);
+        expect(visibleY, id).toBeLessThan(chipsTop / 2);
+        expect(Math.abs(ndc.x), id).toBeLessThan(1);
+      }
+      const id = 'theme-lamp';
+      button(id).click();
+      close.click();
+      const centre = new Box3().setFromObject(scene.getObjectByName(id)!).getCenter(new Vector3());
+      expect(centre.project(camera).y).toBeGreaterThan(0.15);
+      const pitch = camera.rotation.x;
+      await hook.teleport('hall');
+      expect(camera.rotation.x).toBe(pitch);
+    },
+  );
+
+  it('reveals the Walk list for focus-visible while keeping it out of pointer hit tests', () => {
+    const style = document.createElement('style');
+    style.textContent = readFileSync('src/styles/room.css', 'utf8');
+    document.head.append(style);
+    try {
+      const rules = [...style.sheet!.cssRules].filter((rule): rule is CSSStyleRule => 'selectorText' in rule);
+      const overlay = rules.find(({ selectorText }) => selectorText === '.room--walk #room-list:has(:focus-visible)');
+      const clipped = rules.find(({ selectorText }) => selectorText.includes('.room--walk #room-list:not(:has(:focus-visible))'));
+      expect(overlay?.style.getPropertyValue('position')).toBe('fixed');
+      expect(overlay?.style.getPropertyValue('pointer-events')).toBe('none');
+      expect(clipped?.style.getPropertyValue('clip-path')).toBe('inset(50%)');
+    } finally {
+      style.remove();
+    }
   });
 
   it('stops a Walk scene teleport on Escape after 200 ms and exits on the next Escape', async () => {

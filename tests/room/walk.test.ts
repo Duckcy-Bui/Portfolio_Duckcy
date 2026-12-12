@@ -205,6 +205,35 @@ describe('Walk controller', () => {
     expect(camera.position.toArray()).toEqual([destination.x, 1.55, destination.z]);
   });
 
+  it('eases the look pitch toward an object and retains it on door teleports', async () => {
+    const { controller, camera } = fixture();
+    const target = { x: 0, z: 0.5, yaw: 0 };
+    const centre = new Vector3(0, 0.6, -0.9);
+    const flight = controller.teleport(target, true, centre);
+    controller.update(300);
+    const halfwayPitch = camera.rotation.x;
+    expect(halfwayPitch).toBeLessThan(0);
+    controller.update(300);
+    await flight;
+    expect(camera.rotation.x).toBeLessThan(halfwayPitch);
+    expect(controller.position()).toEqual(target);
+    expect(centre.clone().project(camera).y).toBeGreaterThan(0.15);
+    const arrivalPitch = camera.rotation.x;
+    const roomFlight = controller.teleport(house.doorPoint('skills'), true);
+    controller.update(300);
+    expect(camera.rotation.x).toBe(arrivalPitch);
+    controller.update(300);
+    await roomFlight;
+    await controller.teleport(house.doorPoint('hall'), false);
+    expect(camera.rotation.x).toBe(arrivalPitch);
+  });
+
+  it('limits the object aim pitch even when the camera teleports without animation', async () => {
+    const { controller, camera } = fixture(true);
+    await controller.teleport({ x: 0, z: 1, yaw: 0 }, false, new Vector3(0, -100, 0.9));
+    expect(camera.rotation.x).toBeCloseTo(-Math.PI / 2 + 0.12);
+  });
+
   it('rejects movement, selection and look input during a teleport', async () => {
     const { controller, canvas, onSelect, pick } = fixture(false);
     pick.mockReturnValue('theme-lamp');

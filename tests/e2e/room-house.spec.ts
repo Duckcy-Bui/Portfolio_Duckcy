@@ -188,6 +188,89 @@ test('keyboard walk through each door reaches an object in every room', async ({
   }
 });
 
+test('after closing a panel by mouse in Walk the object list does not cover the stage', async ({ page, isMobile }) => {
+  await openHouse(page);
+  const id = 'bookshelf';
+  await page.evaluate(async (object) => {
+    await window.__room!.setMode('walk');
+    await window.__room!.teleport(object);
+  }, id);
+  const tapObject = async (object: string) => {
+    const { x, y } = await pointFor(page, object);
+    if (isMobile) await page.touchscreen.tap(x, y);
+    else await page.mouse.click(x, y);
+    await expect(title(page)).toHaveText(content[object].title);
+    await expect(title(page)).toBeFocused();
+  };
+  await tapObject(id);
+  const close = panel(page).getByRole('button', { name: 'Close', exact: true });
+  if (isMobile) await close.tap();
+  else await close.click();
+  await expect(panel(page)).toBeHidden();
+  await expect(opener(page, id)).toBeFocused();
+  await expect(page.locator('#room-list')).toHaveCSS('clip-path', 'inset(50%)');
+
+  const hits = await page.evaluate(() => {
+    const canvas = document.querySelector('#room-canvas')!;
+    const bounds = canvas.getBoundingClientRect();
+    // Cột này nằm giữa cần gạt trái và vùng vuốt phải trên điện thoại.
+    return [0.5, 0.82].map((row) => {
+      const x = bounds.left + bounds.width * 0.42;
+      const y = bounds.top + bounds.height * row;
+      const hit = document.elementFromPoint(x, y);
+      return { list: Boolean(hit?.closest('#room-list')), stage: hit === canvas || Boolean(hit?.closest('#room-chips button')) };
+    });
+  });
+  expect(hits).toEqual([{ list: false, stage: true }, { list: false, stage: true }]);
+
+  const next = 'skill-languages';
+  await page.evaluate((object) => window.__room!.teleport(object), next);
+  await tapObject(next);
+});
+
+test('closing a panel opened from the list by keyboard keeps focus on its opener and shows the list', async ({ page }) => {
+  await openHouse(page);
+  await page.evaluate(() => window.__room!.setMode('walk'));
+  await expect(page.getByRole('button', { name: 'Overview', exact: true })).toBeFocused();
+  for (const { id } of HOUSE.rooms) {
+    await page.keyboard.press('Tab');
+    await expect(chip(page, id)).toBeFocused();
+  }
+  await page.keyboard.press('Tab');
+  const duck = opener(page, 'duck');
+  const list = page.locator('#room-list');
+  await expect(duck).toBeFocused();
+  await expect(list).toHaveCSS('position', 'fixed');
+  await page.keyboard.press('Enter');
+  await expect(title(page)).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(panel(page)).toBeHidden();
+  await expect(duck).toBeFocused();
+  expect(await duck.evaluate((element) => element.matches(':focus-visible'))).toBe(true);
+  await expect(list).toHaveCSS('position', 'fixed');
+  const bounds = (await list.boundingBox())!;
+  expect(bounds.height).toBeGreaterThan(1);
+});
+
+test('choosing an object in Walk leaves it visible above the chip bar', async ({ page }) => {
+  await openHouse(page);
+  await page.evaluate(() => window.__room!.setMode('walk'));
+  for (const { id } of ROOM_OBJECTS) {
+    await chooseFromList(page, id);
+    await expect(title(page)).toHaveText(content[id].title);
+    await page.keyboard.press('Escape');
+    await expect(panel(page)).toBeHidden();
+    expect(await player(page)).toEqual(viewPoint(id));
+    const point = await pointFor(page, id);
+    const canvas = (await page.locator('#room-canvas').boundingBox())!;
+    const chips = (await page.locator('#room-chips').boundingBox())!;
+    expect(point.x, id).toBeGreaterThanOrEqual(canvas.x);
+    expect(point.x, id).toBeLessThan(canvas.x + canvas.width);
+    expect(point.y, id).toBeGreaterThanOrEqual(canvas.y);
+    expect(point.y, id).toBeLessThan(Math.min(canvas.y + canvas.height, chips.y));
+  }
+});
+
 test('joystick on mobile moves the player', async ({ page, isMobile }) => {
   await pauseClock(page);
   await openHouse(page);
