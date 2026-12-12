@@ -51,7 +51,7 @@ Một sảnh ở giữa, bốn phòng bao quanh, mỗi phòng nối với sảnh
 - Phòng kinh nghiệm: `exp-nestscale`, `exp-utc`, `exp-sfit`, `certificate`.
 - Sảnh: `theme-lamp` (đèn đổi giao diện).
 
-Claude chốt (hình học, người dựng có thể chỉnh miễn giữ các điều kiện sau): sảnh khoảng 4 × 4 m, mỗi phòng khoảng 5 × 5 m, trần 2,6 m, tường dày 0,15 m, cửa rộng 1,2 m và cao 2,1 m; hình dạng chữ thập (phòng ở bốn phía của sảnh) hoặc bốn phòng ở góc với sảnh dạng chữ thập, miễn mỗi phòng có đúng một cửa ra sảnh. Điều kiện bắt buộc: mọi đồ vật nằm gọn trong phòng của nó, cách tường ít nhất 0,3 m, không hai đồ vật nào chồng lên nhau, và từ vị trí xuất phát ở sảnh có đường đi tới trước mặt mọi đồ vật mà không phải đi xuyên đồ vật khác. Các `id`, nhãn, `sourceRef` và mô hình của 17 đồ vật không đổi; chỉ đổi `position`, `rotationY` (và `size` nếu cần).
+Claude chốt (hình học, người dựng có thể chỉnh miễn giữ các điều kiện sau): sảnh khoảng 5 × 5 m, mỗi phòng khoảng 5 × 5 m, trần 2,6 m, tường dày 0,15 m, cửa rộng 1,2 m và cao 2,1 m; hình dạng chữ thập (bốn phòng ở bốn phía của sảnh, rộng bằng sảnh nên không chồng nhau), mỗi phòng có đúng một cửa ra sảnh. Điều kiện bắt buộc: mọi đồ vật nằm gọn trong phòng của nó, không xuyên tường và cách mặt tường ít nhất 0,05 m, không hai đồ vật nào chồng lên nhau, và từ vị trí xuất phát ở sảnh có đường đi tới trước mặt mọi đồ vật mà không phải đi xuyên đồ vật khác. Các `id`, nhãn, `sourceRef` và mô hình của 17 đồ vật không đổi; chỉ đổi `position`, `rotationY` (và `size` nếu cần).
 
 Màu và vật liệu của nhà vẫn theo năm giao diện (`dark`, `light`, `forest`, `ocean`, `sunset`) qua `theme-scene`; đèn ở sảnh vẫn là nút đổi giao diện.
 
@@ -121,7 +121,7 @@ Mã nằm trong `src/room/`. Đã có: `camera.ts` (OrbitControls, `flyTo`), `sc
 
 ## 8. Claude tự chốt (Đức xem và sửa)
 
-Mặc định mở trang ở "Toàn cảnh"; nhớ chế độ trong `localStorage` nhưng điện thoại luôn bắt đầu ở "Toàn cảnh"; kích thước nhà (sảnh 4 × 4 m, phòng 5 × 5 m, trần 2,6 m); tầm mắt 1,55 m, trường nhìn 70°; tầm với 3,5 m; cần gạt ảo bên trái và vuốt bên phải; bảng chi tiết ngăn kéo 420 px hoặc tờ trượt 70%; toàn bộ danh sách động tác riêng của từng đồ vật; ngưỡng ≥ 55 fps trên A06; chuỗi giao diện mới bằng tiếng Anh.
+Mặc định mở trang ở "Toàn cảnh"; nhớ chế độ trong `localStorage` nhưng điện thoại luôn bắt đầu ở "Toàn cảnh"; kích thước nhà (sảnh 5 × 5 m, phòng 5 × 5 m, trần 2,6 m); tầm mắt 1,55 m, trường nhìn 70°; tầm với 3,5 m; cần gạt ảo bên trái và vuốt bên phải; bảng chi tiết ngăn kéo 420 px hoặc tờ trượt 70%; toàn bộ danh sách động tác riêng của từng đồ vật; ngưỡng ≥ 55 fps trên A06; chuỗi giao diện mới bằng tiếng Anh.
 
 ## 8b. Quyết định bổ sung sau khi người dựng độc lập đọc tài liệu (Claude chốt, Đức ngủ nên chưa xem)
 
