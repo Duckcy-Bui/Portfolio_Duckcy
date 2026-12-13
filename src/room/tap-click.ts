@@ -1,5 +1,6 @@
 // A selection made on pointerup can put a link under the pointer before click.
 export function createTapClickGuard(doc: Document) {
+  const clickWindowMs = 400;
   let clear = () => {};
   return {
     arm(pointer: PointerEvent) {
@@ -7,8 +8,13 @@ export function createTapClickGuard(doc: Document) {
       const win = doc.defaultView;
       if (!win || (pointerType !== 'touch' && pointerType !== 'pen')) return;
       clear();
+      const expiresAt = win.performance.now() + clickWindowMs;
 
       const onClick = (event: MouseEvent) => {
+        if (win.performance.now() >= expiresAt) {
+          clear();
+          return;
+        }
         const click = event as PointerEvent & { sourceCapabilities?: { firesTouchEvents: boolean } };
         if (!click.detail || Math.hypot(click.clientX - clientX, click.clientY - clientY) > 5) return;
         const samePointer = click.pointerType
@@ -22,7 +28,7 @@ export function createTapClickGuard(doc: Document) {
       const onDown = (event: PointerEvent) => {
         if (event.pointerType === pointerType) clear();
       };
-      const timer = win.setTimeout(() => clear(), 400);
+      const timer = win.setTimeout(() => clear(), clickWindowMs);
       clear = () => {
         win.clearTimeout(timer);
         doc.removeEventListener('click', onClick, true);

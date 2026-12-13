@@ -243,10 +243,16 @@ test('hides cutaway decor and trim and shows ceilings only once Walk lands', asy
   await testInfo.attach('furnished-overview-cutaway', { body: await canvas.screenshot(), contentType: 'image/png' });
 
   await page.emulateMedia({ reducedMotion: 'no-preference' });
-  await page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => resolve())));
+  // A fake RAF can run before the browser sends the media-query change.
+  // The site publishes motionState after handling it, and the room observes it too.
+  await page.waitForFunction(() => !matchMedia('(prefers-reduced-motion: reduce)').matches
+    && document.documentElement.dataset.motionState === 'running', undefined, { timeout: readyTimeout });
   await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1_000));
   await page.getByRole('button', { name: 'Walk', exact: true }).evaluate((button) => (button as HTMLButtonElement).click());
   await expect(page.locator('#room-root')).toHaveClass(/room--walk/);
+  const launch = await snapshot();
+  expect(launch.player).toBeNull();
+  expect(launch.ceilings).toEqual([]);
   const waitFor = async (reached: (state: Awaited<ReturnType<typeof snapshot>>) => boolean) => {
     for (let elapsed = 0; elapsed <= 4_000; elapsed += 16) {
       const state = await snapshot();
@@ -259,7 +265,7 @@ test('hides cutaway decor and trim and shows ceilings only once Walk lands', asy
   let sawFlight = false;
   await waitFor(({ player, ceilings, position }) => {
     if (player === null) {
-      sawFlight = true;
+      sawFlight ||= position.some((value, axis) => Math.abs(value - launch.position[axis]) > 1e-6);
       expect(ceilings).toEqual([]);
       return false;
     }

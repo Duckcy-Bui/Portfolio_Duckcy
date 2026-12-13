@@ -629,6 +629,39 @@ describe('mountRoom', () => {
     expect(shell.visibleCeilingRooms()).toEqual([]);
   });
 
+  it('starts a mobile Walk flight after the page applies its updated motion preference', async () => {
+    const { advance } = fakeFrames();
+    history.replaceState(null, '', '/room/?room-test');
+    const { enter } = addWalkControls();
+    const motion = Object.assign(new EventTarget(), { matches: true });
+    vi.spyOn(window, 'matchMedia').mockImplementation((query) => (query === '(prefers-reduced-motion: reduce)'
+      ? motion : Object.assign(new EventTarget(), { matches: query === '(pointer: coarse)' })) as MediaQueryList);
+    const html = document.documentElement;
+    html.dataset.motionPreference = 'running';
+    html.dataset.motionState = 'reduced';
+    cleanups.push((await mountRoom(root, {}, undefined, true, async () => walkModule)).dispose);
+    const hook = window.__room!;
+    motion.matches = false;
+    advance(20);
+    // initVisualEffects publishes this state on media-query change. The room
+    // also observes it, so this works with its own change notification queued.
+    html.dataset.motionState = 'running';
+    await Promise.resolve();
+    enter.click();
+    await vi.waitFor(() => expect(hook.mode()).toBe('walk'));
+    expect(hook.player()).toBeNull();
+    expect(hook.ceilingRooms()).toEqual([]);
+    const start = hook.cameraPose().position;
+    advance(400);
+    expect(hook.player()).toBeNull();
+    expect(hook.cameraPose().position).not.toEqual(start);
+    expect(hook.ceilingRooms()).toEqual([]);
+    advance(600);
+    expect(hook.player()).toEqual(HOUSE.spawn);
+    expect(hook.cameraPose().position).toEqual([HOUSE.spawn.x, walkModule.eyeHeight, HOUSE.spawn.z]);
+    expect(hook.ceilingRooms()).toEqual(HOUSE.rooms.map(({ id }) => id));
+  });
+
   it('interpolates fov and zoom on both mode flights', async () => {
     const { advance } = fakeFrames();
     sizeCanvas(1200, 720);
