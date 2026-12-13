@@ -1,14 +1,14 @@
-import { Box3, BoxGeometry, Group, Mesh, MeshStandardMaterial, PerspectiveCamera, Raycaster, Scene, Vector3, type Object3D } from 'three';
+import { Box3, BoxGeometry, Group, Mesh, MeshStandardMaterial, PerspectiveCamera, Ray, Raycaster, Scene, Spherical, Vector3, type Object3D } from 'three';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { overviewPose, wallsToHide } from '../../src/room/camera';
+import { createCameraRig, overviewPose, wallsToHide } from '../../src/room/camera';
 import { createDecor } from '../../src/room/decor';
 import { DECOR_LAYOUT, decorColliders, type DecorPlacement } from '../../src/room/decor-layout';
 import { createEffects } from '../../src/room/effects';
-import { HOUSE, objectRoom, viewPoint } from '../../src/room/house';
+import { HOUSE, objectRoom, viewPoint, type RoomId } from '../../src/room/house';
 import { createRoomHitTest, idFromObject } from '../../src/room/picking';
 import { ROOM_OBJECTS } from '../../src/room/registry';
 import { applyThemeScene, createScene, disposeScene, setWallCutaway } from '../../src/room/scene';
-import { createScreenPicker } from '../../src/room/screen-picking';
+import { createScreenPicker, projectedGrid } from '../../src/room/screen-picking';
 import { themeScene } from '../../src/room/theme-scene';
 
 const cleanups: Array<() => void> = [];
@@ -29,6 +29,26 @@ function aim(camera: PerspectiveCamera, x: number, y: number, z: number, target:
   camera.lookAt(target);
   camera.updateProjectionMatrix();
   camera.updateMatrixWorld(true);
+}
+
+function overviewComparison() {
+  const { parts, decor } = furnished();
+  const bare = createScene({ quality, theme: themeScene('dark') });
+  cleanups.push(() => disposeScene(bare.scene));
+  bare.scene.updateMatrixWorld(true);
+  const { camera, objects, occluders } = parts;
+  const before = createRoomHitTest(camera, [...objects.values(), ...bare.occluders]);
+  const after = createRoomHitTest(camera, [...objects.values(), ...occluders, ...decor.floorOccluders]);
+  const furniture = decor.floorOccluders.map((root) => new Box3().setFromObject(root));
+  const hidden = new Set<string>();
+  return {
+    camera, furniture, before, after, objects,
+    cutaway(target: Vector3, focus: RoomId | null) {
+      wallsToHide(camera.position, target, focus, hidden);
+      setWallCutaway(bare, hidden);
+      setWallCutaway(parts, hidden);
+    },
+  };
 }
 
 describe('room decor', () => {
@@ -110,35 +130,130 @@ describe('room decor', () => {
     expect(cast(0.65, 1.86).length).toBeGreaterThan(0);
   });
 
-  it('keeps all prop rays reachable from the existing Walk stops and room overviews', () => {
+  it('keeps every prop pickable from its existing Walk stop', () => {
     const { parts, decor } = furnished();
     const { camera, objects, occluders } = parts;
     const rect = new DOMRect(0, 0, 1200, 800);
     const canvas = document.createElement('canvas');
     vi.spyOn(canvas, 'getBoundingClientRect').mockReturnValue(rect);
     const picker = createScreenPicker(canvas, camera, objects, [...objects.values(), ...occluders, ...decor.floorOccluders]);
-    const visible = (id: string, mode: string) => {
-      const point = picker.screenPoint(id);
-      expect(point, `${mode} / ${id}`).not.toBeNull();
-      expect(picker.firstHitAt(point!.x, point!.y), `${mode} / ${id}`).toBe(id);
-    };
     camera.aspect = rect.width / rect.height;
+    camera.fov = 70;
     for (const { id } of ROOM_OBJECTS) {
-      setWallCutaway(parts, new Set());
       const point = viewPoint(id);
-      camera.fov = 70;
       aim(camera, point.x, 1.55, point.z, new Box3().setFromObject(objects.get(id)!).getCenter(new Vector3()));
-      visible(id, 'Walk');
-
-      const room = objectRoom(id);
-      const { position, target } = overviewPose(room);
-      const focus = new Vector3(...target);
-      camera.fov = 52;
-      aim(camera, ...position, focus);
-      setWallCutaway(parts, wallsToHide(camera.position, focus, room, new Set()));
-      visible(id, 'Overview');
+      const pixel = picker.screenPoint(id);
+      expect(pixel, id).not.toBeNull();
+      expect(picker.firstHitAt(pixel!.x, pixel!.y), id).toBe(id);
     }
   });
+
+  it('keeps the exact Skills ray from the low orbit in the review', () => {
+    const { camera, before, after, cutaway } = overviewComparison();
+    const rect = new DOMRect(0, 0, 1100, 700);
+    camera.aspect = rect.width / rect.height;
+    camera.zoom = 1.6;
+    const target = new Vector3(5, 1.3, 0);
+    aim(camera, -6.337816, 3.794940, -3.037959, target);
+    cutaway(target, 'skills');
+    expect(before(rect, 386, 423)).toBe('skill-devops');
+    expect(after(rect, 386, 423)).toBe('skill-devops');
+  });
+
+  it('preserves each sampled prop ray throughout the Overview orbit and zoom ranges', () => {
+    const { camera, furniture, before, after, cutaway, objects } = overviewComparison();
+    const rig = createCameraRig(camera, document.createElement('canvas'), true);
+    cleanups.push(() => rig.dispose());
+    const { controls } = rig;
+    const distances = [controls.minDistance, 6, 12, 24, controls.maxDistance];
+    const inclinations = [controls.minPolarAngle, Math.PI / 6, Math.PI / 3, 5 * Math.PI / 12, controls.maxPolarAngle];
+    const azimuths = Array.from({ length: 16 }, (_, i) => i * Math.PI / 8 - Math.PI);
+    const focuses = [null, ...HOUSE.rooms.map(({ id }) => id)];
+    const offset = new Vector3();
+    const spherical = new Spherical();
+    const ray = new Ray();
+    const impact = new Vector3();
+    const boundsById = new Map([...objects].map(([id, mesh]) => [id, new Box3().setFromObject(mesh)]));
+    const centreById = new Map([...boundsById].map(([id, bounds]) => [id, bounds.getCenter(new Vector3())]));
+    const stats = {
+      pairs: 0, rays: 0, lostPairs: 0, lostRays: 0, fullyLostPairs: 0,
+      defaultPairs: 0, defaultLostPairs: 0, blockedCentres: 0,
+    };
+    const examples: string[] = [];
+    const distancesWithLoss = new Set<number | 'default'>();
+    for (const [width, height] of [[1100, 700], [390, 844]]) {
+      const rect = new DOMRect(0, 0, width, height);
+      camera.aspect = width / height;
+      camera.zoom = Math.min(1.6, camera.aspect / 0.5);
+      camera.updateProjectionMatrix();
+      for (const focus of focuses) {
+        const defaults = overviewPose(focus);
+        const target = new Vector3(...defaults.target);
+        const props = ROOM_OBJECTS.map(({ id }) => id).filter((id) => !focus || objectRoom(id) === focus);
+        const sample = (position: Vector3, distance: number | 'default') => {
+          camera.position.copy(position);
+          controls.target.copy(target);
+          controls.update();
+          camera.updateMatrixWorld(true);
+          cutaway(target, focus);
+          for (const id of props) {
+            const centre = centreById.get(id)!;
+            const centreNdc = centre.clone().project(camera);
+            const pixels = projectedGrid(boundsById.get(id)!, camera, rect);
+            pixels.push({ x: Math.round((centreNdc.x + 1) * width / 2), y: Math.round((1 - centreNdc.y) * height / 2) });
+            const seen = new Set<number>();
+            let hits = 0;
+            let lost = 0;
+            for (const { x, y } of pixels) {
+              if (x < 0 || x >= width || y < 0 || y >= height) continue;
+              const cell = x + y * width;
+              if (seen.has(cell)) continue;
+              seen.add(cell);
+              if (before(rect, x, y) !== id) continue;
+              hits++;
+              if (after(rect, x, y) !== id) lost++;
+            }
+            if (hits) {
+              stats.pairs++;
+              stats.rays += hits;
+              if (distance === 'default') stats.defaultPairs++;
+            }
+            if (lost) {
+              stats.lostPairs++;
+              stats.lostRays += lost;
+              if (lost === hits) stats.fullyLostPairs++;
+              if (distance === 'default') stats.defaultLostPairs++;
+              distancesWithLoss.add(distance);
+              if (examples.length < 5) examples.push(`${width}×${height} ${focus ?? 'house'} / ${id} / ${camera.position.toArray().join(',')}`);
+            }
+            if (focus) {
+              ray.origin.copy(camera.position);
+              const length = ray.direction.subVectors(centre, camera.position).length();
+              ray.direction.divideScalar(length);
+              if (furniture.some((bounds) => ray.intersectBox(bounds, impact) && camera.position.distanceToSquared(impact) < length * length)) {
+                stats.blockedCentres++;
+              }
+            }
+          }
+        };
+        sample(new Vector3(...defaults.position), 'default');
+        for (const azimuth of azimuths) for (const polar of inclinations) for (const distance of distances) {
+          offset.setFromSpherical(spherical.set(distance, polar, azimuth)).add(target);
+          sample(offset, distance);
+        }
+      }
+    }
+    if (process.env.ROOM_DECOR_ORBIT_STATS) console.info(stats, [...distancesWithLoss], examples);
+    expect(stats.pairs).toBeGreaterThan(0);
+    expect(stats.defaultPairs).toBe(2 * 2 * ROOM_OBJECTS.length);
+    expect(stats.defaultLostPairs, JSON.stringify(stats)).toBe(0);
+    expect(stats.fullyLostPairs, JSON.stringify(stats)).toBe(0);
+    expect(stats.blockedCentres, JSON.stringify(stats)).toBe(0);
+    // Một số tia sát sàn vẫn gặp decor ở góc orbit thấp. Khóa mức đã đo sau khi dời đồ.
+    const details = JSON.stringify({ ...stats, examples });
+    expect(stats.lostPairs, details).toBeLessThanOrEqual(91);
+    expect(stats.lostRays, details).toBeLessThanOrEqual(381);
+  }, 60_000);
 
   it('leaves space around nearby decor for the prop effect paths in both modes', async () => {
     const { parts, decor } = furnished();

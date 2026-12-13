@@ -329,7 +329,9 @@ describe('house', () => {
   it('projects a rotated floor placement to its AABB and excludes wall mounts', () => {
     const bench = DECOR_LAYOUT.find(({ id }) => id === 'hall-bench')!;
     const shelf = DECOR_LAYOUT.find(({ id }) => id === 'skills-wall-shelf')!;
-    const [turned] = decorColliders([{ ...bench, yaw: Math.PI / 2 }, shelf]);
+    const [turned] = decorColliders([{
+      ...bench, position: [1.6, 0, -2.12], size: [1.10, 0.58, 0.48], yaw: Math.PI / 2,
+    }, shelf]);
     expect(decorColliders([shelf])).toEqual([]);
     expect(turned.minX).toBeCloseTo(1.36);
     expect(turned.maxX).toBeCloseTo(1.84);

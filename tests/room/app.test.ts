@@ -352,6 +352,9 @@ describe('mountRoom', () => {
       new MouseEvent(type, { clientX: 50, clientY: y, button: 0, cancelable: true }),
       { pointerId: 2, pointerType: 'touch' },
     ));
+    const bench = DECOR_LAYOUT.find(({ id }) => id === 'hall-bench')!;
+    const desk = DECOR_LAYOUT.find(({ id }) => id === 'skills-desk-console')!;
+    const [benchBounds, deskBounds] = decorColliders([bench, desk]);
     const tierObstacles = [];
     for (const { software, hooks } of [
       { software: false, hooks: false }, { software: true, hooks: false }, { software: true, hooks: true },
@@ -381,20 +384,20 @@ describe('mountRoom', () => {
       tierObstacles.push(createWalk.mock.lastCall![1]?.obstacles);
       const walk = createWalk.mock.results.at(-1)!.value!;
 
-      walk.enter({ x: 1.6, z: -0.9, yaw: 0 });
+      walk.enter({ x: bench.position[0], z: benchBounds.maxZ + 0.8, yaw: 0 });
       expect(pressKey('KeyW', stage)).toBe(true);
       advance(1000);
       stage.dispatchEvent(new KeyboardEvent('keyup', { key: 'w', code: 'KeyW', bubbles: true }));
-      expect(walk.position().x).toBe(1.6);
-      expect(walk.position().z).toBeCloseTo(-1.58, 7);
+      expect(walk.position().x).toBe(bench.position[0]);
+      expect(walk.position().z).toBeCloseTo(benchBounds.maxZ + 0.3, 7);
 
-      walk.enter({ x: 4.15, z: -0.8, yaw: 0 });
+      walk.enter({ x: desk.position[0], z: deskBounds.maxZ + 0.8, yaw: 0 });
       steer('pointerdown', 50);
       steer('pointermove', 0);
       advance(1000);
       steer('pointerup', 0);
-      expect(walk.position().x).toBe(4.15);
-      expect(walk.position().z).toBeCloseTo(-1.43, 7);
+      expect(walk.position().x).toBe(desk.position[0]);
+      expect(walk.position().z).toBeCloseTo(deskBounds.maxZ + 0.3, 7);
       mounted.dispose();
     }
     const [hardwareObstacles, softwareObstacles, hooksObstacles] = tierObstacles;
@@ -417,7 +420,13 @@ describe('mountRoom', () => {
     expectPose(hook.cameraPose(), roomCamera.overviewPose('hall'));
     const [scene, camera] = renderer.render.mock.lastCall!;
     scene.updateMatrixWorld(true);
-    aimCamera(camera, new Vector3(1.6, 4, -1.95), new Vector3(1.6, 0.58, -2.12));
+    const bench = scene.getObjectByName('room-decor-hall-bench')!;
+    const bounds = new Box3().setFromObject(bench);
+    const target = bounds.getCenter(new Vector3()).setY(bounds.max.y);
+    aimCamera(camera, target.clone().add(new Vector3(0, 4, 0.15)), target);
+    const ray = new Raycaster();
+    ray.setFromCamera(new Vector2(), camera);
+    expect(ray.intersectObject(bench).length).toBeGreaterThan(0);
     const point = { x: 600, y: 360 };
     expect(hook.firstHitAt(point.x, point.y)).toBeNull();
     sendPointer('pointerdown', point);

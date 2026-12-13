@@ -12,14 +12,15 @@ export type DecorPlacement = {
 };
 
 // Trục Y hướng lên. Mốc là đáy đồ đứng sàn và tâm đồ treo tường.
+// Giữ đồ đứng sàn thấp, sát mép tường để chừa tầm nhìn khi xoay Tổng quan.
 export const DECOR_LAYOUT: readonly DecorPlacement[] = [
   {
     id: 'hall-bench', model: 'hall-bench', room: 'hall',
-    position: [1.60, 0, -2.12], yaw: 0, size: [1.10, 0.58, 0.48], wallId: null,
+    position: [1.97, 0, -2.11], yaw: 0, size: [0.84, 0.41, 0.36], wallId: null,
   },
   {
     id: 'hall-planter', model: 'planter', room: 'hall',
-    position: [-1.95, 0, 1.95], yaw: 0, size: [0.44, 0.55, 0.44], wallId: null,
+    position: [-2.23, 0, 1.98], yaw: 0, size: [0.33, 0.39, 0.33], wallId: null,
   },
   {
     id: 'duckcy-window-frame', model: 'window-frame', room: 'duckcy',
@@ -27,7 +28,7 @@ export const DECOR_LAYOUT: readonly DecorPlacement[] = [
   },
   {
     id: 'duckcy-planter', model: 'planter', room: 'duckcy',
-    position: [1.90, 0, -3.40], yaw: 0, size: [0.44, 0.55, 0.44], wallId: null,
+    position: [2.18, 0, -2.77], yaw: 0, size: [0.33, 0.39, 0.33], wallId: null,
   },
   {
     id: 'skills-wall-shelf', model: 'wall-shelf', room: 'skills',
@@ -35,11 +36,11 @@ export const DECOR_LAYOUT: readonly DecorPlacement[] = [
   },
   {
     id: 'skills-desk-console', model: 'desk-console', room: 'skills',
-    position: [4.15, 0, -1.98], yaw: 0, size: [1.10, 0.72, 0.50], wallId: null,
+    position: [3.83, 0, -2.20], yaw: 0, size: [0.84, 0.50, 0.38], wallId: null,
   },
   {
     id: 'skills-planter', model: 'planter', room: 'skills',
-    position: [3.15, 0, 1.85], yaw: 0, size: [0.44, 0.55, 0.44], wallId: null,
+    position: [2.88, 0, -2.23], yaw: 0, size: [0.33, 0.39, 0.33], wallId: null,
   },
   {
     id: 'projects-wall-shelf', model: 'wall-shelf', room: 'projects',
@@ -47,7 +48,7 @@ export const DECOR_LAYOUT: readonly DecorPlacement[] = [
   },
   {
     id: 'projects-display-plinth', model: 'display-plinth', room: 'projects',
-    position: [-1.85, 0, 3.80], yaw: 0, size: [0.48, 0.58, 0.48], wallId: null,
+    position: [-2.08, 0, 3.89], yaw: 0, size: [0.36, 0.41, 0.36], wallId: null,
   },
   {
     id: 'projects-wall-display', model: 'wall-display', room: 'projects',
@@ -59,7 +60,7 @@ export const DECOR_LAYOUT: readonly DecorPlacement[] = [
   },
   {
     id: 'experience-display-plinth', model: 'display-plinth', room: 'experience',
-    position: [-3.25, 0, 1.74], yaw: 0, size: [0.48, 0.58, 0.48], wallId: null,
+    position: [-3.11, 0, 2.21], yaw: 0, size: [0.36, 0.41, 0.36], wallId: null,
   },
   {
     id: 'experience-wall-display', model: 'wall-display', room: 'experience',
