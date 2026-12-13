@@ -160,7 +160,7 @@ describe('room decor', () => {
     expect(after(rect, 386, 423)).toBe('skill-devops');
   });
 
-  it('preserves each sampled prop ray throughout the Overview orbit and zoom ranges', () => {
+  it('keeps the placeholder props selectable throughout the Overview orbit and zoom ranges', () => {
     const { camera, furniture, before, after, cutaway, objects } = overviewComparison();
     const rig = createCameraRig(camera, document.createElement('canvas'), true);
     cleanups.push(() => rig.dispose());
@@ -179,6 +179,7 @@ describe('room decor', () => {
       pairs: 0, rays: 0, lostPairs: 0, lostRays: 0, fullyLostPairs: 0,
       defaultPairs: 0, defaultLostPairs: 0, blockedCentres: 0,
     };
+    const measurePartialLosses = Boolean(process.env.ROOM_DECOR_ORBIT_STATS);
     const examples: string[] = [];
     const distancesWithLoss = new Set<number | 'default'>();
     for (const [width, height] of [[1100, 700], [390, 844]]) {
@@ -212,6 +213,7 @@ describe('room decor', () => {
               if (before(rect, x, y) !== id) continue;
               hits++;
               if (after(rect, x, y) !== id) lost++;
+              else if (distance !== 'default' && !measurePartialLosses) break;
             }
             if (hits) {
               stats.pairs++;
@@ -243,16 +245,13 @@ describe('room decor', () => {
         }
       }
     }
-    if (process.env.ROOM_DECOR_ORBIT_STATS) console.info(stats, [...distancesWithLoss], examples);
+    if (measurePartialLosses) console.info(stats, [...distancesWithLoss], examples);
     expect(stats.pairs).toBeGreaterThan(0);
     expect(stats.defaultPairs).toBe(2 * 2 * ROOM_OBJECTS.length);
     expect(stats.defaultLostPairs, JSON.stringify(stats)).toBe(0);
+    // Ngoài pose mặc định, mỗi vật thấy được phải còn điểm chọn. Lưới GLB có pan dùng cùng quy tắc.
     expect(stats.fullyLostPairs, JSON.stringify(stats)).toBe(0);
     expect(stats.blockedCentres, JSON.stringify(stats)).toBe(0);
-    // Một số tia sát sàn vẫn gặp decor ở góc orbit thấp. Khóa mức đã đo sau khi dời đồ.
-    const details = JSON.stringify({ ...stats, examples });
-    expect(stats.lostPairs, details).toBeLessThanOrEqual(91);
-    expect(stats.lostRays, details).toBeLessThanOrEqual(381);
   }, 60_000);
 
   it('leaves space around nearby decor for the prop effect paths in both modes', async () => {

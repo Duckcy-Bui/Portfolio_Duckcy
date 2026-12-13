@@ -16,7 +16,7 @@ export type DecorPlacement = {
 export const DECOR_LAYOUT: readonly DecorPlacement[] = [
   {
     id: 'hall-bench', model: 'hall-bench', room: 'hall',
-    position: [1.97, 0, -2.11], yaw: 0, size: [0.84, 0.41, 0.36], wallId: null,
+    position: [-1.65, 0, -2.20], yaw: 0, size: [0.84, 0.41, 0.36], wallId: null,
   },
   {
     id: 'hall-planter', model: 'planter', room: 'hall',
@@ -28,7 +28,7 @@ export const DECOR_LAYOUT: readonly DecorPlacement[] = [
   },
   {
     id: 'duckcy-planter', model: 'planter', room: 'duckcy',
-    position: [2.18, 0, -2.77], yaw: 0, size: [0.33, 0.39, 0.33], wallId: null,
+    position: [2.22, 0, -4.15], yaw: 0, size: [0.30, 0.36, 0.30], wallId: null,
   },
   {
     id: 'skills-wall-shelf', model: 'wall-shelf', room: 'skills',
@@ -52,7 +52,7 @@ export const DECOR_LAYOUT: readonly DecorPlacement[] = [
   },
   {
     id: 'projects-wall-display', model: 'wall-display', room: 'projects',
-    position: [2.37, 1.98, 5.85], yaw: -Math.PI / 2, size: [0.84, 0.56, 0.12], wallId: 'projects-east',
+    position: [2.37, 1.98, 5.05], yaw: -Math.PI / 2, size: [0.84, 0.56, 0.12], wallId: 'projects-east',
   },
   {
     id: 'experience-wall-shelf', model: 'wall-shelf', room: 'experience',
