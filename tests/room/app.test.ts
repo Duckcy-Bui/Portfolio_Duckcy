@@ -6,8 +6,10 @@ import { bindRoomUi } from '../../src/room/a11y';
 import { mountRoom } from '../../src/room/app';
 import * as roomCamera from '../../src/room/camera';
 import { buildRoomContent } from '../../src/room/content';
+import { DECOR_LAYOUT, decorColliders } from '../../src/room/decor-layout';
 import * as duckAnimation from '../../src/room/duck';
 import * as roomEffects from '../../src/room/effects';
+import { FURNISHING } from '../../src/room/furnishing';
 import * as roomLoader from '../../src/room/loader';
 import type { ParseModel } from '../../src/room/loader';
 import { doorPoint, HOUSE, obstacleRects, viewPoint } from '../../src/room/house';
@@ -333,6 +335,116 @@ describe('mountRoom', () => {
     expect(rig.mock.results[0].value!.controls.enabled).toBe(true);
     expect(camera.fov).toBe(52);
     expect(localStorage.getItem('room-mode')).toBe('overview');
+  });
+
+  it('uses identical solid decor collisions with or without model loading', async () => {
+    const { advance } = fakeFrames();
+    document.documentElement.dataset.motionPreference = 'paused';
+    const { enter } = addWalkControls();
+    addSelectionUi(...ROOM_OBJECTS.map(({ id }) => id).filter((id) => id !== 'duck'));
+    const build = vi.spyOn(roomScene, 'createScene');
+    const createWalk = vi.fn(walkModule.createWalk);
+    const hitTest = vi.spyOn(roomPicking, 'createRoomHitTest');
+    const stage = root.querySelector<HTMLElement>('#room-stage')!;
+    const joystick = stage.querySelector<HTMLElement>('#room-walk-joystick')!;
+    vi.spyOn(joystick, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, 100, 100));
+    const steer = (type: string, y: number) => joystick.dispatchEvent(Object.assign(
+      new MouseEvent(type, { clientX: 50, clientY: y, button: 0, cancelable: true }),
+      { pointerId: 2, pointerType: 'touch' },
+    ));
+    const tierObstacles = [];
+    for (const { software, hooks } of [
+      { software: false, hooks: false }, { software: true, hooks: false }, { software: true, hooks: true },
+    ]) {
+      vi.stubEnv('MODE', hooks ? 'test' : 'production');
+      stage.hidden = false;
+      root.classList.add('room--3d');
+      localStorage.removeItem('room-mode');
+      const mounted = await mountRoom(root, buildRoomContent(), undefined, software, async () => ({ ...walkModule, createWalk }));
+      cleanups.push(mounted.dispose);
+      const { scene, objects } = build.mock.results.at(-1)!.value!;
+      const roots = hitTest.mock.calls.at(-1)![1];
+      for (const { id, wallId } of DECOR_LAYOUT) {
+        const node = scene.getObjectByName(`room-decor-${id}`);
+        if (wallId) {
+          expect(roots).not.toContain(node);
+          expect(node?.parent?.name, id).toBe(!software || hooks ? wallId : undefined);
+        } else {
+          expect(node?.parent, id).toBe(scene);
+          expect(roots.filter((root) => root === node), id).toHaveLength(1);
+        }
+      }
+      expect(objects.size).toBe(17);
+      expect(root.querySelectorAll('#room-list button[data-room-id]')).toHaveLength(17);
+      enter.click();
+      await vi.waitFor(() => expect(root.classList.contains('room--walk')).toBe(true));
+      tierObstacles.push(createWalk.mock.lastCall![1]?.obstacles);
+      const walk = createWalk.mock.results.at(-1)!.value!;
+
+      walk.enter({ x: 1.6, z: -0.9, yaw: 0 });
+      expect(pressKey('KeyW', stage)).toBe(true);
+      advance(1000);
+      stage.dispatchEvent(new KeyboardEvent('keyup', { key: 'w', code: 'KeyW', bubbles: true }));
+      expect(walk.position().x).toBe(1.6);
+      expect(walk.position().z).toBeCloseTo(-1.58, 7);
+
+      walk.enter({ x: 4.15, z: -0.8, yaw: 0 });
+      steer('pointerdown', 50);
+      steer('pointermove', 0);
+      advance(1000);
+      steer('pointerup', 0);
+      expect(walk.position().x).toBe(4.15);
+      expect(walk.position().z).toBeCloseTo(-1.43, 7);
+      mounted.dispose();
+    }
+    const [hardwareObstacles, softwareObstacles, hooksObstacles] = tierObstacles;
+    expect(softwareObstacles).toEqual(hardwareObstacles);
+    expect(hooksObstacles).toEqual(hardwareObstacles);
+    expect(hardwareObstacles).toEqual(obstacleRects(decorColliders(DECOR_LAYOUT)));
+  });
+
+  it('treats an Overview click on floor decor as a miss and returns to the whole house', async () => {
+    history.replaceState(null, '', '/room/?room-test');
+    document.documentElement.dataset.motionPreference = 'paused';
+    sizeCanvas(1200, 720);
+    canvas.setPointerCapture = () => {};
+    canvas.releasePointerCapture = () => {};
+    const nav = addRoomChips();
+    const { panel } = addIntroPickerUi();
+    cleanups.push((await mountRoom(root, buildRoomContent(), undefined, true)).dispose);
+    nav.querySelector<HTMLButtonElement>('[data-room="hall"]')!.click();
+    const hook = window.__room!;
+    expectPose(hook.cameraPose(), roomCamera.overviewPose('hall'));
+    const [scene, camera] = renderer.render.mock.lastCall!;
+    scene.updateMatrixWorld(true);
+    aimCamera(camera, new Vector3(1.6, 4, -1.95), new Vector3(1.6, 0.58, -2.12));
+    const point = { x: 600, y: 360 };
+    expect(hook.firstHitAt(point.x, point.y)).toBeNull();
+    sendPointer('pointerdown', point);
+    sendPointer('pointerup', point);
+    expect(panel.hidden).toBe(true);
+    expectPose(hook.cameraPose(), roomCamera.overviewPose(null));
+  });
+
+  it('uses the same model switches for visible furnishings, ray roots and Walk obstacles', async () => {
+    document.documentElement.dataset.motionPreference = 'paused';
+    const models = FURNISHING.models;
+    FURNISHING.models = { ...models, planter: false, 'wall-shelf': false };
+    cleanups.push(() => { FURNISHING.models = models; });
+    const { enter } = addWalkControls();
+    const createWalk = vi.fn(walkModule.createWalk);
+    const hitTest = vi.spyOn(roomPicking, 'createRoomHitTest');
+    cleanups.push((await mountRoom(root, {}, undefined, false, async () => ({ ...walkModule, createWalk }))).dispose);
+    const [scene] = renderer.render.mock.lastCall!;
+    const pickingRoots = hitTest.mock.calls[0][1];
+    for (const { id, model } of DECOR_LAYOUT) {
+      expect(Boolean(scene.getObjectByName(`room-decor-${id}`)), id).toBe(FURNISHING.models[model]);
+    }
+    expect(pickingRoots.filter(({ name }) => name.startsWith('room-decor-'))).toHaveLength(4);
+    enter.click();
+    await vi.waitFor(() => expect(createWalk).toHaveBeenCalledOnce());
+    const enabled = DECOR_LAYOUT.filter(({ model }) => FURNISHING.models[model]);
+    expect(createWalk.mock.lastCall![1]?.obstacles).toEqual(obstacleRects(decorColliders(enabled)));
   });
 
   it('moves at roof clearance before descending from the minimum Overview camera height', async () => {
@@ -737,7 +849,7 @@ describe('mountRoom', () => {
     const hook = window.__room!;
     const [scene, camera] = renderer.render.mock.lastCall!;
     scene.updateMatrixWorld(true);
-    const floor = new Vector3(4.5, 0, -1.9).project(camera);
+    const floor = new Vector3(4.5, 0, -1.1).project(camera);
     const point = { x: (floor.x + 1) * rect.width / 2, y: (1 - floor.y) * rect.height / 2 };
     expect(hook.firstHitAt(point.x, point.y)).toBe('skills');
     const label = root.querySelector<HTMLElement>('#room-hover-label')!;
@@ -1705,7 +1817,7 @@ describe('mountRoom', () => {
     if (action === 'chip') nav.querySelector<HTMLButtonElement>('[data-room="skills"]')!.click();
     else if (action === 'floor') {
       renderer.render.mock.lastCall![0].updateMatrixWorld(true);
-      const floor = new Vector3(4.5, 0, -1.9).project(rig.controls.object);
+      const floor = new Vector3(4.5, 0, -1.1).project(rig.controls.object);
       const point = { x: (floor.x + 1) * rect.width / 2, y: (1 - floor.y) * rect.height / 2 };
       expect(window.__room!.firstHitAt(point.x, point.y)).toBe('skills');
       sendPointer('pointerdown', point);

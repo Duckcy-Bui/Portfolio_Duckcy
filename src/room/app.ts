@@ -1,9 +1,12 @@
 import { Box3, Euler, Group, MathUtils, Matrix4, MeshStandardMaterial, Quaternion, Vector3, WebGLRenderer } from 'three';
 import { bindRoomUi } from './a11y';
 import { createCameraRig, ease, overviewPose, wallsToHide } from './camera';
+import { createDecor } from './decor';
+import { DECOR_LAYOUT, decorColliders } from './decor-layout';
 import { createDuckController, type DuckEvent, type DuckState } from './duck';
+import { FURNISHING } from './furnishing';
 import { renderPolicy } from './gate';
-import { doorPoint, HOUSE, objectRoom, roomOf, viewPoint, type RoomId } from './house';
+import { doorPoint, HOUSE, objectRoom, obstacleRects, roomOf, viewPoint, type RoomId } from './house';
 import { startRoomIntro } from './intro';
 import { loadModels, type LoadReport } from './loader';
 import { MODEL_URLS } from './models';
@@ -293,7 +296,12 @@ export async function mountRoom(
     };
     if (!shouldLoadModels) hideModelProgress();
     cleanups.push(hideModelProgress);
-    const pickingRoots = [...parts.objects.values(), ...parts.occluders];
+    const placements = DECOR_LAYOUT.filter(({ model }) => FURNISHING.models[model]);
+    const walkObstacles = obstacleRects(decorColliders(placements));
+    const { floorOccluders } = createDecor({
+      scene, walls: new Map(parts.walls.map(({ id, mesh }) => [id, mesh])), placements, showWallDecor: shouldLoadModels,
+    });
+    const pickingRoots = [...parts.objects.values(), ...parts.occluders, ...floorOccluders];
     const hitTest = createRoomHitTest(camera, pickingRoots);
     const modelIds = ROOM_OBJECTS.map(({ id }) => id);
     const loadedModels = new Set<string>();
@@ -706,7 +714,7 @@ export async function mountRoom(
           stage, canvas, camera, reduced, quality, onExit: exitWalk, onSelect: ui.open,
           pick: (x, y) => hitTest(walkBounds, x, y), reach: 3.5,
         }, {
-          doors: walkDoors, doorMaterial, wake: requestFrame, isReduced: () => reduced,
+          doors: walkDoors, doorMaterial, obstacles: walkObstacles, wake: requestFrame, isReduced: () => reduced,
           onHover: (id) => { hovered = id; updateHighlight(); },
           onPosition: (x, z) => {
             const room = roomOf(x, z);

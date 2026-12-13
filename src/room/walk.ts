@@ -1,7 +1,7 @@
 import { BoxGeometry, MathUtils, Mesh, MeshStandardMaterial, type Group, type Material, type PerspectiveCamera, type Vector3 } from 'three';
 import { ease } from './camera';
 import type { Quality } from './gate';
-import { HOUSE, HOUSE_DOOR_HEIGHT, obstacleRects } from './house';
+import { HOUSE, HOUSE_DOOR_HEIGHT, obstacleRects, type Rect } from './house';
 import { getObject } from './registry';
 import { eyeHeight, headBob, moveWithCollision, stepSpeed } from './walk-math';
 
@@ -25,6 +25,7 @@ interface WalkOptions {
 interface WalkScene {
   doors?: Group;
   doorMaterial?: Material;
+  obstacles?: readonly Rect[];
   wake?(): void;
   onHover?(id: string | null): void;
   onPosition?(x: number, z: number): void;
@@ -99,7 +100,8 @@ export function createWalk({
       : { minX: x - halfWall, maxX: x + halfWall, minZ: z - halfWidth, maxZ: z + halfWidth };
     return { mesh, rect, x, z, axis, width, progress: 0 };
   });
-  const obstacles = [...obstacleRects(), ...doors.map(({ rect }) => rect)];
+  const obstacles = environment.obstacles?.map((rect) => ({ ...rect })) ?? obstacleRects();
+  obstacles.push(...doors.map(({ rect }) => rect));
 
   const keys = new Set<string>();
   const cleanups: Array<() => void> = [];

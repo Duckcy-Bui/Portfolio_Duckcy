@@ -1,7 +1,9 @@
 import { describe, expect, it, vi } from 'vitest';
+import { DECOR_LAYOUT, decorColliders, isDecorModelId } from '../../src/room/decor-layout';
 import { doorPoint, HOUSE, HOUSE_DOOR_HEIGHT, objectRoom, obstacleRects, roomOf, viewPoint, type Rect } from '../../src/room/house';
 import { ROOM_OBJECTS } from '../../src/room/registry';
 import type { RoomObjectDef } from '../../src/room/types';
+import { BASE_VIEW_POINTS } from './fixtures/view-points-d6b87b2';
 
 const epsilon = 1e-9;
 const gridStep = 0.1;
@@ -266,8 +268,33 @@ describe('house', () => {
     });
   });
 
-  it('every object is reachable from the spawn on a 0.1 m grid with a 0.3 m radius', () => {
-    const obstacles = obstacleRects();
+  it('preserves the 17 view points from d6b87b2 and reaches each through the furnished house', () => {
+    const points = ROOM_OBJECTS.map(({ id }) => [id, viewPoint(id)] as const);
+    expect(Object.fromEntries(points)).toEqual(BASE_VIEW_POINTS);
+    expect(DECOR_LAYOUT).toHaveLength(13);
+    expect(new Set(DECOR_LAYOUT.map(({ id }) => id)).size).toBe(13);
+    expect(new Set(DECOR_LAYOUT.map(({ model }) => model)).size).toBe(7);
+    expect(DECOR_LAYOUT.every(({ model }) => isDecorModelId(model))).toBe(true);
+    expect(isDecorModelId('duck')).toBe(false);
+    const floor = DECOR_LAYOUT.filter(({ wallId }) => wallId === null);
+    const colliders = decorColliders(DECOR_LAYOUT);
+    expect(colliders).toHaveLength(7);
+    const passages = HOUSE.doors.map(({ center: [x, z] }) => rect([x - 0.6, x + 0.6, z - 0.6, z + 0.6]));
+    const obstacles = obstacleRects(colliders);
+    expect(obstacles).toEqual([...obstacleRects(), ...colliders]);
+    expect(obstacles.at(-1)).not.toBe(colliders.at(-1));
+    for (const [index, collider] of colliders.entries()) {
+      const { room, id } = floor[index];
+      const { bounds } = HOUSE.rooms.find(({ id }) => id === room)!;
+      expect(contains(bounds, collider.minX, collider.minZ), id).toBe(true);
+      expect(contains(bounds, collider.maxX, collider.maxZ), id).toBe(true);
+      for (const solid of [...obstacleRects(), ...colliders.slice(index + 1), ...passages]) {
+        expect(rectClearance(collider, solid), id).toBeGreaterThan(0);
+      }
+      for (const [object, { x, z }] of points) {
+        expect(clearance(collider, x, z), `${id} / ${object}`).toBeGreaterThanOrEqual(0.35);
+      }
+    }
     const walkable = (x: number, z: number) => roomOf(x, z) !== null &&
       obstacles.every((rect) => clearance(rect, x, z) >= radius - epsilon);
     const key = (x: number, z: number) => x + ',' + z;
@@ -288,13 +315,26 @@ describe('house', () => {
       }
     }
 
-    for (const { id } of ROOM_OBJECTS) {
-      const point = viewPoint(id);
+    const stops = [...points, ...HOUSE.rooms.map(({ id }) => [id, doorPoint(id)] as const)];
+    const reached = new Set<string>();
+    for (const [id, point] of stops) {
       const x = Math.round(point.x / gridStep);
       const z = Math.round(point.z / gridStep);
-      expect(seen.has(key(x, z)), id).toBe(true);
-      expect(walkable((x * gridStep + point.x) / 2, (z * gridStep + point.z) / 2), id).toBe(true);
+      if (seen.has(key(x, z)) && [0.25, 0.5, 0.75, 1].every((t) =>
+        walkable(x * gridStep * (1 - t) + point.x * t, z * gridStep * (1 - t) + point.z * t))) reached.add(id);
     }
+    expect(reached).toEqual(new Set([...ROOM_OBJECTS.map(({ id }) => id), ...HOUSE.doors.map(({ between }) => between[1]), 'hall']));
+  });
+
+  it('projects a rotated floor placement to its AABB and excludes wall mounts', () => {
+    const bench = DECOR_LAYOUT.find(({ id }) => id === 'hall-bench')!;
+    const shelf = DECOR_LAYOUT.find(({ id }) => id === 'skills-wall-shelf')!;
+    const [turned] = decorColliders([{ ...bench, yaw: Math.PI / 2 }, shelf]);
+    expect(decorColliders([shelf])).toEqual([]);
+    expect(turned.minX).toBeCloseTo(1.36);
+    expect(turned.maxX).toBeCloseTo(1.84);
+    expect(turned.minZ).toBeCloseTo(-2.67);
+    expect(turned.maxZ).toBeCloseTo(-1.57);
   });
 
   it('roomOf returns null outside the house and for a wall interior', () => {
