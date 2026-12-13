@@ -2,13 +2,14 @@
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
-import { resolve, relative, sep } from 'node:path';
+import { basename, resolve, relative, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { JSDOM, VirtualConsole } from 'jsdom';
 import { profile } from '../src/data/portfolio.ts';
-import { checkReleaseGlb, readGlb } from './room-assets.mjs';
+import { checkDecorGlb, checkReleaseGlb, measureGlb, readGlb } from './room-assets.mjs';
 import { MAX_ROOM_GLB_BYTES } from '../src/room/asset-limits.ts';
-import { documentStrings, findPrivate, glbBudget, gzipBytes, inlineScripts, jsReach, jsonStrings, staticJavaScriptStrings, redactDiagnostic, redactReport, ROOM_ROUTE, roomOnlyFiles, SITE_ORIGIN } from './room-checks.mjs';
+import { isDecorModelId } from '../src/room/decor-layout.ts';
+import { decorTriangleBudget, documentStrings, findPrivate, glbBudget, gzipBytes, inlineScripts, jsReach, jsonStrings, staticJavaScriptStrings, redactDiagnostic, redactReport, ROOM_ROUTE, roomOnlyFiles, SITE_ORIGIN } from './room-checks.mjs';
 
 export { SITE_ORIGIN };
 export const REQUIRED_ROUTES = Object.freeze([
@@ -150,22 +151,47 @@ async function runVerification({ directory = 'dist', output = 'artifacts/site-ve
         for (const content of json.sourcesContent) if (typeof content === 'string') inspectScript(content);
       }
     };
+    const decorIds = new Set();
+    const decorModels = [];
     for (const { path, bytes } of artifact.files) {
       if (/\.(?:m?js)$/i.test(path)) {
         if (ROOM_TEST_MARKERS.test(readSource(resolve(root, path)).toString('utf8'))) {
           fail(ROOM_ROUTE, 'Room test hooks found in release JavaScript');
         }
       } else if (/\.glb$/i.test(path)) {
+        const filename = basename(path);
+        const isDecor = /^decor-/i.test(filename);
+        let newDecorId;
+        if (isDecor) {
+          const id = filename.match(/^decor-([a-z0-9-]+)(?:\.[\w-]+)?\.glb$/)?.[1];
+          if (!id || !isDecorModelId(id)) fail(ROOM_ROUTE, 'Unknown decor model filename: ' + path);
+          else if (decorIds.has(id)) fail(ROOM_ROUTE, 'Duplicate decor model id ' + id + ': ' + path);
+          else {
+            decorIds.add(id);
+            newDecorId = id;
+          }
+        }
         if (bytes > MAX_ROOM_GLB_BYTES) {
           fail(ROOM_ROUTE, 'GLB exceeds per-file byte limit: ' + path);
-          continue;
+          if (!isDecor) continue;
         }
+        let decorIssues = [];
         try {
-          const glb = readGlb(readSource(resolve(root, path)));
+          const source = readSource(resolve(root, path));
+          if (isDecor) {
+            decorIssues = checkDecorGlb(source);
+            for (const problem of decorIssues) fail(ROOM_ROUTE, problem + ' ' + path);
+            if (bytes > MAX_ROOM_GLB_BYTES) continue;
+          }
+          const glb = readGlb(source);
           for (const value of jsonStrings(glb.json)) privateTexts.push(value);
-          for (const problem of checkReleaseGlb(glb)) fail(ROOM_ROUTE, problem + ' ' + path);
+          if (!isDecor) {
+            for (const problem of checkReleaseGlb(glb)) fail(ROOM_ROUTE, problem + ' ' + path);
+          } else if (newDecorId) {
+            decorModels.push({ id: newDecorId, triangles: measureGlb(glb, true).triangles });
+          }
         } catch {
-          fail(ROOM_ROUTE, 'Invalid GLB or unsupported texture dimensions: ' + path);
+          if (!decorIssues.length) fail(ROOM_ROUTE, 'Invalid GLB or unsupported texture dimensions: ' + path);
         }
       } else if (/\.(?:json|map)$/i.test(path)) {
         inspectJson(readSource(resolve(root, path)).toString('utf8'), /\.map$/i.test(path));
@@ -198,6 +224,7 @@ async function runVerification({ directory = 'dist', output = 'artifacts/site-ve
     }
     for (const field of findPrivate(privateTexts, PRIVATE_PROFILE_VALUES)) fail(ROOM_ROUTE, 'Private profile field: ' + field);
     for (const violation of glbBudget(artifact.files, { total: GLB_TOTAL_LIMIT })) fail(ROOM_ROUTE, violation);
+    for (const violation of decorTriangleBudget(decorModels)) fail(ROOM_ROUTE, violation);
 
     const checkReference = async (route, reference, kind) => {
       if (!reference || /^(?:data:|blob:|mailto:|tel:|javascript:)/i.test(reference)) return;

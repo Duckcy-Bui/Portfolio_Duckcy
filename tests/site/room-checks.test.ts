@@ -445,18 +445,22 @@ it('only exempts the inherited Astro chatbot entry shared by the room and home',
   expect(report.passed).toBe(true);
 });
 
-it('rejects limits on individual GLBs independently of the total', async () => {
+function glbWithTexture(width: number) {
   const image = Buffer.alloc(33);
   Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]).copy(image);
   image.writeUInt32BE(13, 8);
   image.write('IHDR', 12);
-  image.writeUInt32BE(1025, 16);
+  image.writeUInt32BE(width, 16);
   image.writeUInt32BE(2, 20);
+  return roomGlb({ images: [{ uri: 'data:image/png;base64,' + image.toString('base64') }] });
+}
+
+it('rejects limits on individual GLBs independently of the total', async () => {
   const fixtureFiles = {
     'room/instances.glb': roomGlb({ nodes: [{ mesh: 0 }, { mesh: 0 }], accessors: [{ count: 4 }, { count: 12_003 }] }),
     'room/nodes.glb': roomGlb({ nodes: Array.from({ length: 65 }, () => ({})) }),
     'room/transform.glb': roomGlb({ nodes: [{ mesh: 0, translation: [null, 0, 0] }] }),
-    'room/texture.glb': roomGlb({ images: [{ uri: 'data:image/png;base64,' + image.toString('base64') }] }),
+    'room/texture.glb': glbWithTexture(1025),
   };
   vi.spyOn(console, 'error').mockImplementation(() => {});
   const report = await verifySite(await fixture(fixtureFiles));
@@ -464,6 +468,77 @@ it('rejects limits on individual GLBs independently of the total', async () => {
   for (const diagnostic of ['Triangle count', 'Node count', 'Non-finite node transform', 'Texture dimension']) {
     expect(report.failures.some(({ message }) => message.includes(diagnostic))).toBe(true);
   }
+});
+
+function glbWithTriangles(triangles: number) {
+  return roomGlb({ nodes: [{ mesh: 0 }], accessors: [{ count: 4 }, { count: triangles * 3 }] });
+}
+
+it('rejects direct-copy decor that exceeds the weighted release budget', async () => {
+  vi.spyOn(console, 'error').mockImplementation(() => {});
+  const files = {
+    'room/decor-planter.glb': glbWithTriangles(1_000),
+    '_astro/decor-wall-shelf.Fixture_12.glb': glbWithTriangles(300),
+  };
+  const report = await verifySite(await fixture(files));
+  expect(report.passed).toBe(false);
+  expect(report.failures).toEqual([{ page: roomRoute, message: expect.stringMatching(/3900.*3850/) }]);
+  files['_astro/decor-wall-shelf.Fixture_12.glb'] = glbWithTriangles(283);
+  expect((await verifySite(await fixture(files))).passed).toBe(true);
+  const instancedShelf = roomGlb({
+    nodes: [{ mesh: 0, extensions: { EXT_mesh_gpu_instancing: { attributes: { TRANSLATION: 2 } } } }],
+    accessors: [{ count: 4 }, { count: 283 * 3 }, { count: 2 }],
+  });
+  files['_astro/decor-wall-shelf.Fixture_12.glb'] = instancedShelf;
+  expect((await verifySite(await fixture(files))).failures).toEqual([{ page: roomRoute, message: expect.stringMatching(/4698.*3850/) }]);
+});
+
+const paddedDecorSize = 45_000 - roomGlb({ extras: { padding: '' } }).length;
+const paddedDecor = roomGlb({ extras: { padding: 'x'.repeat(paddedDecorSize) } });
+
+it.each([
+  ['triangle count', glbWithTriangles(1_001), /Triangle count 1001 exceeds 1000/],
+  ['texture size', glbWithTexture(513), /Texture dimension 513 px exceeds 512 px/],
+  ['byte size', Buffer.concat([paddedDecor, Buffer.alloc(1)]), /45001.*45000/],
+  ['node count', roomGlb({ nodes: Array.from({ length: 65 }, () => ({})) }), /Node count exceeds 64/],
+] as const)('rejects direct-copy decor over the %s cap', async (_name, bytes, diagnostic) => {
+  vi.spyOn(console, 'error').mockImplementation(() => {});
+  expect(paddedDecor).toHaveLength(45_000);
+  const report = await verifySite(await fixture({ 'room/decor-planter.glb': bytes }));
+  expect(report.passed).toBe(false);
+  expect(report.failures).toEqual([{ page: roomRoute, message: expect.stringMatching(diagnostic) }]);
+});
+
+it('rejects unknown decor basenames and duplicate ids across differently named files', async () => {
+  vi.spyOn(console, 'error').mockImplementation(() => {});
+  const unknown = await verifySite(await fixture({ 'room/decor-unknown.Hash.glb': roomGlb() }));
+  expect(unknown.passed).toBe(false);
+  expect(unknown.failures).toEqual([{ page: roomRoute, message: expect.stringMatching(/unknown decor/i) }]);
+  const duplicate = await verifySite(await fixture({
+    'room/decor-planter.glb': roomGlb(),
+    '_astro/decor-planter.Hash.glb': roomGlb(),
+  }));
+  expect(duplicate.passed).toBe(false);
+  expect(duplicate.failures).toEqual([{ page: roomRoute, message: expect.stringMatching(/duplicate decor.*planter/i) }]);
+});
+
+it.each([
+  ['numeric value', { count: Number(profile.telephone) }],
+  ['key name', { [profile.telephone]: true }],
+] as const)('scans the decor JSON %s and reports only its private field name', async (_label, extras) => {
+  const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+  const logs = vi.spyOn(console, 'log').mockImplementation(() => {});
+  const options = await fixture({ 'room/decor-planter.glb': roomGlb({ extras }) });
+  const report = await verifySite(options);
+  expect(report.passed).toBe(false);
+  expect(report.failures).toEqual([{ page: roomRoute, message: 'Private profile field: telephone' }]);
+  const outputs = [JSON.stringify(report), await readFile(options.output, 'utf8'), JSON.stringify(errors.mock.calls), JSON.stringify(logs.mock.calls)];
+  expect(outputs.some((output) => containsPrivateOutput(output, [profile.telephone]))).toBe(false);
+});
+
+it('accepts an interactive GLB with a 1024 px texture and no decor', async () => {
+  const report = await verifySite(await fixture({ '_astro/duck.Fixture.glb': glbWithTexture(1_024) }));
+  expect(report.passed).toBe(true);
 });
 
 it('documents the independent release and hooks builds and the fixed window contract', () => {

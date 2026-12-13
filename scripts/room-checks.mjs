@@ -2,6 +2,7 @@ import { resolve } from 'node:path';
 import { gzipSync } from 'node:zlib';
 import { JSDOM } from 'jsdom';
 import ts from 'typescript';
+import { DECOR_LAYOUT } from '../src/room/decor-layout.ts';
 
 export const SITE_ORIGIN = 'https://duckcy.me';
 export const ROOM_ROUTE = '/room/';
@@ -331,6 +332,18 @@ export function redactReport(value, values) {
 export function glbBudget(files, { total }) {
   const size = files.reduce((sum, { path, bytes }) => sum + (/\.glb$/i.test(path) ? bytes : 0), 0);
   return size > total ? [`GLB total is ${size} bytes (limit ${total})`] : [];
+}
+
+const decorPlacements = new Map();
+for (const { model } of DECOR_LAYOUT) {
+  decorPlacements.set(model, (decorPlacements.get(model) ?? 0) + 1);
+}
+
+/** @param {readonly { id: import('../src/room/furnishing.ts').DecorModelId; triangles: number }[]} models */
+export function decorTriangleBudget(models) {
+  const limit = 3_850;
+  const triangles = models.reduce((sum, model) => sum + model.triangles * (decorPlacements.get(model.id) ?? 0), 0);
+  return triangles > limit ? [`Decor triangle total is ${triangles} (limit ${limit}).`] : [];
 }
 
 export function gzipBytes(buf) {

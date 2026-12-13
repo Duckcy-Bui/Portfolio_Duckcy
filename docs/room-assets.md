@@ -27,6 +27,22 @@ Phòng nạp tệp có buffer fallback EXT meshopt khi `extensionsRequired` ch�
 
 Nếu vượt số tam giác, giảm lưới ở bản nguồn rồi xuất lại. Với tệp báo thiếu kích thước texture, kiểm tra ảnh có nhúng trong GLB dưới dạng PNG, JPEG hoặc WebP. Chạy `npm run build` rồi `npm run verify` để kiểm tra ngân sách toàn bản phát hành.
 
+## GLB nội thất
+
+Tên nguồn đưa vào repository có dạng `src/room/models/decor/decor-<id>.glb`. Bản dựng có tên `decor-<id>.<hash>.glb`. Các ID gồm `hall-bench`, `planter`, `window-frame`, `wall-shelf`, `desk-console`, `display-plinth` và `wall-display`. Cần chỉ định rõ `--out` trong thư mục decor.
+
+```sh
+mkdir -p src/room/models/decor
+node scripts/room-assets.mjs ~/work/portfolio-room-assets/out-furnish/planter/planter.glb --out src/room/models/decor/decor-planter.glb --dry-run
+npm_config_offline=true node scripts/room-assets.mjs ~/work/portfolio-room-assets/out-furnish/planter/planter.glb --out src/room/models/decor/decor-planter.glb
+```
+
+Chạy khô chỉ in lệnh đã ẩn đường dẫn. Lệnh nén offline cần `@gltf-transform/cli@4.5.1` có sẵn trong cache npm. Nén Meshopt và WebP với cạnh texture tối đa 512 px.
+
+- Mỗi GLB nội thất tối đa 45.000 byte, 1.000 tam giác đã tính số instance, 64 node và cạnh texture 512 px.
+- Verify kiểm lại cả tệp chép trực tiếp, từ chối ID lạ hoặc hai tệp cùng ID và quét riêng tư trên JSON. Tổng tam giác nội thất tối đa 3.850 sau khi nhân số tam giác mỗi mẫu với số vị trí trong `DECOR_LAYOUT`. Ngân sách toàn bản phát hành vẫn là 8.000.000 byte GLB và 250.000 byte gzip cho JavaScript riêng của phòng.
+- Sau hai lượt thử mà một mẫu vẫn trượt cổng hoặc lệch hình dáng hay kích thước đã duyệt, giữ hình thủ tục cho vị trí đó và bỏ tệp GLB của mẫu khỏi thư mục decor.
+
 ## ID mô hình
 
 | ID | Đồ vật |
