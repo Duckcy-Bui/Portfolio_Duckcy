@@ -9,7 +9,8 @@ export default defineConfig({
   forbidOnly: Boolean(process.env.CI),
   retries: process.env.CI ? 1 : 0,
   workers: process.env.CI ? 2 : undefined,
-  timeout: 30_000,
+  // Runner CI chậm đã làm nhiều ca vượt 30 s (cả lúc dựng context), nên CI được 60 s; máy cục bộ giữ 30 s.
+  timeout: process.env.CI ? 60_000 : 30_000,
   expect: { timeout: 5_000 },
   outputDir: 'artifacts/playwright-results',
   reporter: [
