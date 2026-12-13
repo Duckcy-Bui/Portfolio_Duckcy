@@ -555,23 +555,32 @@ function glbWithExtrasTokens(members: string) {
   return bytes;
 }
 
-it.each([
-  ['decor', '_astro/decor-planter.Hash.glb', 'first'],
-  ['decor', '_astro/decor-planter.Hash.glb', 'last'],
-  ['interactive', '_astro/duck.Hash.glb', 'first'],
-  ['interactive', '_astro/duck.Hash.glb', 'last'],
-] as const)('scans %s GLB duplicate members at %s with the private number %s', async (_kind, path, order) => {
-  const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
-  const logs = vi.spyOn(console, 'log').mockImplementation(() => {});
-  const members = [`"label":${profile.telephone}`, String.raw`"\u006cabel":"safe \" text"`];
-  if (order === 'last') members.reverse();
-  const options = await fixture({ [path]: glbWithExtrasTokens(members.join(',')) });
-  const report = await verifySite(options);
-  expect(report.passed).toBe(false);
-  expect(report.failures).toEqual([{ page: roomRoute, message: 'Private profile field: telephone' }]);
-  expect(errors.mock.calls).toEqual([[roomRoute + ': Private profile field: telephone']]);
-  const outputs = [JSON.stringify(report), await readFile(options.output, 'utf8'), JSON.stringify(errors.mock.calls), JSON.stringify(logs.mock.calls)];
-  expect(outputs.some((output) => containsPrivateOutput(output, [profile.telephone]))).toBe(false);
+describe.each([
+  ['decor', '_astro/decor-planter.Hash.glb'],
+  ['interactive', '_astro/duck.Hash.glb'],
+] as const)('duplicate keys in %s GLB JSON', (_group, path) => {
+  it.each([
+    ['plain number', (value: string) => value],
+    ['long rounded integer', (value: string) => '123456789012345678901234567890' + value],
+    ['overflowing exponent', (value: string) => '1e+' + value],
+    ['number only matching in normalized form', (value: string) => (Number(value) - 1) + '.999999999999999'],
+  ] as const)('scans a %s in both member orders without disclosing it', async (_form, numberToken) => {
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const logs = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const token = numberToken(profile.telephone);
+    const members = [`"label":${token}`, String.raw`"\u006cabel":"safe \" text"`];
+    for (const order of [members, [...members].reverse()]) {
+      errors.mockClear();
+      logs.mockClear();
+      const options = await fixture({ [path]: glbWithExtrasTokens(order.join(',')) });
+      const report = await verifySite(options);
+      expect(report.passed).toBe(false);
+      expect(report.failures).toEqual([{ page: roomRoute, message: 'Private profile field: telephone' }]);
+      expect(errors.mock.calls).toEqual([[roomRoute + ': Private profile field: telephone']]);
+      const outputs = [JSON.stringify(report), await readFile(options.output, 'utf8'), JSON.stringify(errors.mock.calls), JSON.stringify(logs.mock.calls)];
+      expect(outputs.some((output) => containsPrivateOutput(output, [profile.telephone, token]))).toBe(false);
+    }
+  });
 });
 
 it.each([

@@ -257,8 +257,11 @@ export function jsonTokenStrings(source) {
       const token = numberToken.exec(source);
       if (!token) throw new Error('Invalid JSON number token.');
       tokenStart.lastIndex = numberToken.lastIndex;
-      const value = Number(token[0]);
-      if (Number.isFinite(value)) strings.push(String(value));
+      const raw = token[0];
+      // Number có thể làm tròn chữ số hoặc trả về Infinity cho token JSON hợp lệ.
+      strings.push(raw);
+      const value = Number(raw);
+      if (Number.isFinite(value) && String(value) !== raw) strings.push(String(value));
     }
   }
   return strings;

@@ -310,18 +310,53 @@ describe('room-assets CLI', () => {
       const input = join(decor, 'decor-planter.glb');
       const alias = join(raw, 'unclassified-export.glb');
       const plainId = join(raw, 'planter.glb');
+      const rawAlias = join(raw, 'unclassified-raw.glb');
       const existing = join(models, 'duck.glb');
       writeFileSync(input, source);
       writeFileSync(plainId, source);
       writeFileSync(existing, source);
       symlinkSync(input, alias);
+      symlinkSync(plainId, rawAlias);
       const flags = mode === 'dry-run' ? ['--dry-run'] : [];
-      for (const candidate of [input, alias, plainId]) {
+      for (const candidate of [input, alias, plainId, rawAlias]) {
         const result = cli(candidate, '--out', existing, ...flags);
         expect.soft(result.status).toBe(1);
         expect.soft(result.output).toMatch(/decor input.*interactive/i);
       }
       expect(readFileSync(existing)).toEqual(source);
+    });
+  });
+
+  it.each([
+    ['decor', 'optimize'], ['decor', 'dry-run'],
+    ['interactive', 'optimize'], ['interactive', 'dry-run'],
+  ] as const)('identifies a neutrally named hard link to the %s registry on %s', (group, mode) => {
+    fakeProject(({ cli, raw, models, decor, source }) => {
+      const registered = group === 'decor' ? join(decor, 'decor-planter.glb') : join(models, 'cv.glb');
+      const output = group === 'decor' ? join(models, 'duck.glb') : join(decor, 'decor-planter.glb');
+      const input = join(raw, 'unclassified-export.glb');
+      writeFileSync(registered, source);
+      writeFileSync(output, source);
+      linkSync(registered, input);
+      const flags = mode === 'dry-run' ? ['--dry-run'] : [];
+      const result = cli(input, '--out', output, ...flags);
+      expect(result.status).toBe(1);
+      expect(result.output).toMatch(/input requires .* registry/i);
+      expect(readFileSync(output)).toEqual(source);
+      expect(readFileSync(registered)).toEqual(source);
+    });
+  });
+
+  it.each(['decor', 'interactive'] as const)('optimizes a hard link into the same %s group', (group) => {
+    fakeProject(({ run, raw, models, decor, source, optimized }) => {
+      const registered = group === 'decor' ? join(decor, 'decor-planter.glb') : join(models, 'cv.glb');
+      const output = group === 'decor' ? join(decor, 'decor-wall-shelf.glb') : join(models, 'duck.glb');
+      const input = join(raw, 'unclassified-export.glb');
+      writeFileSync(registered, source);
+      linkSync(registered, input);
+      expect(run(input, output).status).toBe(0);
+      expect(readFileSync(output)).toEqual(optimized);
+      expect(readFileSync(registered)).toEqual(source);
     });
   });
 

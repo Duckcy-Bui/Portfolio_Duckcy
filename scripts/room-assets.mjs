@@ -5,8 +5,8 @@ import { mkdtemp, readFile, rename, rm } from 'node:fs/promises';
 import { basename, dirname, extname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL, URL } from 'node:url';
 import { parseArgs } from 'node:util';
-import { isDecorModelId } from '../src/room/decor-layout.ts';
-import { getObject } from '../src/room/registry.ts';
+import { DECOR_LAYOUT, isDecorModelId } from '../src/room/decor-layout.ts';
+import { getObject, ROOM_OBJECTS } from '../src/room/registry.ts';
 
 const MAX_TRIANGLES = 8_000;
 const MAX_TEXTURE = 1_024;
@@ -234,6 +234,18 @@ function isDecorInput(file, decorDirectory) {
     && isDecorModelId(basename(file, extension).replace(/^decor-/i, '')));
 }
 
+const interactiveNames = ROOM_OBJECTS.map(({ model }) => model + '.glb');
+const decorNames = [...new Set(DECOR_LAYOUT.map(({ model }) => 'decor-' + model + '.glb'))];
+const identityOptions = { bigint: true, throwIfNoEntry: false };
+
+function sameFile(left, right) {
+  return left && right && left.dev === right.dev && left.ino === right.ino;
+}
+
+function matchesRegistryFile(source, directory, names) {
+  return source && names.some((name) => sameFile(source, statSync(join(directory, name), identityOptions)));
+}
+
 async function main(args) {
   const usage = 'Usage: node scripts/room-assets.mjs <input.glb> [--out src/room/models/<id>.glb | --out src/room/models/decor/decor-<id>.glb] [--dry-run]';
   let options;
@@ -269,12 +281,17 @@ async function main(args) {
   if (lstatSync(output, { throwIfNoEntry: false })?.isSymbolicLink() && dirname(realpathSync(output)) !== directory) {
     throw new Error('Output symlink must stay in its models directory.');
   }
-  const sourceStat = statSync(input, { bigint: true, throwIfNoEntry: false });
-  if (!decor && (isDecorInput(input, decorDirectory) || (sourceStat && isDecorInput(realpathSync(input), decorDirectory)))) {
+  const sourceStat = statSync(input, identityOptions);
+  if (decor && matchesRegistryFile(sourceStat, models, interactiveNames)) {
+    throw new Error('Interactive input requires an output in the interactive registry.');
+  }
+  if (!decor && (isDecorInput(input, decorDirectory)
+    || (sourceStat && isDecorInput(realpathSync(input), decorDirectory))
+    || matchesRegistryFile(sourceStat, decorDirectory, decorNames))) {
     throw new Error('Decor input requires a decor output outside the interactive registry.');
   }
-  const outputStat = statSync(output, { bigint: true, throwIfNoEntry: false });
-  if (output === input || (sourceStat && outputStat && sourceStat.dev === outputStat.dev && sourceStat.ino === outputStat.ino)) {
+  const outputStat = statSync(output, identityOptions);
+  if (output === input || sameFile(sourceStat, outputStat)) {
     throw new Error('Input and output must be different files.');
   }
   const textureLimit = decor ? MAX_DECOR_TEXTURE : MAX_TEXTURE;

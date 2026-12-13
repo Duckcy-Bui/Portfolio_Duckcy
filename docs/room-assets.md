@@ -41,9 +41,9 @@ Chạy khô chỉ in lệnh đã ẩn đường dẫn. Lệnh nén offline cần
 
 Tầng phần cứng và bản hooks tải từng mẫu nội thất sau khi batch 17 vật tương tác hoàn tất. Mỗi mẫu thay các khối giữ chỗ tương ứng và giữ collider theo bố cục đã duyệt.
 
-- Hai thư mục chuẩn `models/` và `models/decor/` phải là thư mục thật. Có thể dùng đường dẫn alias dẫn vào đúng thư mục thật. CLI kiểm nguồn theo tên và đường dẫn thực để giữ GLB decor trong nhóm nội thất.
+- Hai thư mục chuẩn `models/` và `models/decor/` phải là thư mục thật. Có thể dùng đường dẫn alias dẫn vào đúng thư mục thật. CLI kiểm tên, đường dẫn thực và cặp device/inode để nhận đúng nhóm của GLB đã đăng ký, kể cả qua hard link.
 - Mỗi GLB nội thất tối đa 45.000 byte, 1.000 tam giác đã tính số instance, 64 node và cạnh texture 512 px.
-- Verify yêu cầu tên trần đúng mẫu trong `models/decor/` và nhận tên có hash trong thư mục phẳng của bản dựng. Cổng từ chối ID lạ hoặc hai tệp cùng ID, đồng thời quét khóa và giá trị JSON của mọi GLB, kể cả thành viên có khóa lặp. Tổng tam giác nội thất tối đa 4.700 sau khi nhân số tam giác mỗi mẫu với số vị trí trong `DECOR_LAYOUT`. Lưới Meshy không đạt mục tiêu ban đầu khi cần giữ hình dạng đã duyệt. Bộ mẫu phát hành dùng 4.612 tam giác theo cách đếm này. Ngân sách toàn bản phát hành vẫn là 8.000.000 byte GLB và 250.000 byte gzip cho JavaScript riêng của phòng.
+- Verify yêu cầu tên trần đúng mẫu trong `models/decor/` và nhận tên có hash trong thư mục phẳng của bản dựng. Cổng từ chối ID lạ hoặc hai tệp cùng ID, đồng thời quét khóa và giá trị JSON của mọi GLB, kể cả thành viên có khóa lặp. Với số, cổng quét token gốc và dạng chuẩn hóa nếu giá trị hữu hạn. Tổng tam giác nội thất tối đa 4.700 sau khi nhân số tam giác mỗi mẫu với số vị trí trong `DECOR_LAYOUT`. Lưới Meshy không đạt mục tiêu ban đầu khi cần giữ hình dạng đã duyệt. Bộ mẫu phát hành dùng 4.612 tam giác theo cách đếm này. Ngân sách toàn bản phát hành vẫn là 8.000.000 byte GLB và 250.000 byte gzip cho JavaScript riêng của phòng.
 - Sau hai lượt thử mà một mẫu vẫn trượt cổng hoặc lệch hình dáng hay kích thước đã duyệt, giữ hình thủ tục cho vị trí đó và bỏ tệp GLB của mẫu khỏi thư mục decor.
 
 ## ID mô hình
