@@ -1,4 +1,7 @@
-import { CanvasTexture, DataTexture, DoubleSide, Mesh, MeshBasicMaterial, MeshStandardMaterial, Raycaster, Vector3 } from 'three';
+import {
+  CanvasTexture, Color, DataTexture, DoubleSide, LinearFilter, Mesh, MeshBasicMaterial,
+  MeshStandardMaterial, Raycaster, SRGBColorSpace, Vector3,
+} from 'three';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { FURNISHING } from '../../src/room/furnishing';
 import { HOUSE, HOUSE_DOOR_HEIGHT, type HouseDoor, type HouseRoom } from '../../src/room/house';
@@ -43,6 +46,43 @@ function doorwayRay(door: HouseDoor, offset: number, height: number) {
   const direction = new Vector3(alongX ? 0 : 1, 0, alongX ? 1 : 0);
   const origin = new Vector3(x + (alongX ? offset : 0), height, z + (alongX ? 0 : offset));
   return new Raycaster(origin.addScaledVector(direction, -0.4), direction, 0, 0.8);
+}
+
+function uvBounds(mesh: Mesh) {
+  const uv = mesh.geometry.getAttribute('uv');
+  const u = Array.from({ length: uv.count }, (_, i) => uv.getX(i));
+  const v = Array.from({ length: uv.count }, (_, i) => uv.getY(i));
+  return [Math.min(...u), Math.min(...v), Math.max(...u), Math.max(...v)] as const;
+}
+
+function averageSurfaceColor(mesh: Mesh) {
+  const material = mesh.material as MeshStandardMaterial;
+  const { data, width, height } = material.map!.image;
+  const [uMin, vMin, uMax, vMax] = uvBounds(mesh);
+  const average = new Color(0);
+  const sample = new Color();
+  let count = 0;
+  for (let y = Math.floor(vMin * height); y <= Math.floor(vMax * height); y++) {
+    for (let x = Math.floor(uMin * width); x <= Math.floor(uMax * width); x++) {
+      const i = (y * width + x) * 4;
+      average.add(sample.setRGB(data[i] / 255, data[i + 1] / 255, data[i + 2] / 255, SRGBColorSpace));
+      count++;
+    }
+  }
+  return average.multiplyScalar(1 / count).multiply(material.color);
+}
+
+function luminance({ r, g, b }: Color) {
+  return 0.2126729 * r + 0.7151522 * g + 0.0721750 * b;
+}
+
+function lab(color: Color) {
+  const { r, g, b } = color;
+  const f = (value: number) => value > (6 / 29) ** 3 ? Math.cbrt(value) : value / (3 * (6 / 29) ** 2) + 4 / 29;
+  const x = f((0.4124564 * r + 0.3575761 * g + 0.1804375 * b) / 0.95047);
+  const y = f(luminance(color));
+  const z = f((0.0193339 * r + 0.1191920 * g + 0.9503041 * b) / 1.08883);
+  return [116 * y - 16, 500 * (x - y), 200 * (y - z)];
 }
 
 describe('shell finishing', () => {
@@ -123,6 +163,65 @@ describe('shell finishing', () => {
     expect(new Set(colorsByTheme).size).toBe(5);
   });
 
+  it.each(['dark', 'light', 'forest', 'ocean', 'sunset'])('keeps the five shell finishes legible and distinct in %s', (key) => {
+    const parts = furnishedScene({ theme: themeScene(key) });
+    const rooms = HOUSE.rooms.map(({ id }) => {
+      const floor = averageSurfaceColor(parts.rooms.get(id)!);
+      const { id: wallId, between } = HOUSE.walls.find(({ between: [room, neighbor] }) =>
+        room === id && (id === 'hall' || neighbor === 'outside'))!;
+      const wall = parts.walls.find((wall) => wall.id === wallId)!.mesh;
+      const paint = averageSurfaceColor(wall);
+      if (between[1] !== 'outside') {
+        // Mặt trong của sảnh ở vách Bắc dùng màu đỉnh của nửa z dương.
+        const normal = wall.geometry.getAttribute('normal');
+        const colors = wall.geometry.getAttribute('color');
+        const front = Array.from({ length: normal.count }, (_, i) => i).find((i) => normal.getZ(i) > 0)!;
+        paint.multiply(new Color().fromBufferAttribute(colors, front));
+      }
+      const trim = (meshAt(parts.scene, `room-trim-${id}`).material as MeshStandardMaterial).color;
+      expect.soft(luminance(floor), `${id}: sàn`).toBeGreaterThanOrEqual(0.02);
+      expect.soft(luminance(paint), `${id}: tường`).toBeGreaterThanOrEqual(0.02);
+      expect.soft(luminance(trim), `${id}: phào`).toBeGreaterThanOrEqual(0.02);
+      expect.soft(luminance(trim) - luminance(paint), `${id}: phào - tường`).toBeGreaterThanOrEqual(0.012);
+      return { id, floor: lab(floor), wall: lab(paint) };
+    });
+    for (const [i, first] of rooms.entries()) {
+      for (const second of rooms.slice(i + 1)) {
+        const pair = `${first.id}/${second.id}`;
+        expect.soft(Math.hypot(...first.floor.map((value, j) => value - second.floor[j])), `${pair}: sàn`).toBeGreaterThanOrEqual(8);
+        expect.soft(Math.hypot(...first.wall.map((value, j) => value - second.wall[j])), `${pair}: tường`).toBeGreaterThanOrEqual(6);
+      }
+    }
+  });
+
+  it('samples no neighboring texels at the inner edges and corners of any atlas patch', () => {
+    const parts = furnishedScene();
+    const hall = parts.rooms.get('hall')!;
+    const map = (hall.material as MeshStandardMaterial).map!;
+    const { width } = map.image;
+    const plaster = uvBounds(parts.walls[0].mesh);
+    const plank = uvBounds(parts.rooms.get('duckcy')!);
+    const tile = uvBounds(hall);
+    const fabric = [plaster[0], tile[1], plaster[2], tile[3]];
+    const lastMip = map.minFilter === LinearFilter ? 0 : map.generateMipmaps
+      ? Math.log2(width) : Math.max(0, map.mipmaps.length - 1);
+
+    for (const [patch, bounds] of Object.entries({ plank, plaster, tile, fabric })) {
+      const [uMin, vMin, uMax, vMax] = bounds;
+      for (let mip = 0; mip <= lastMip; mip++) {
+        const texels = width / 2 ** mip;
+        // Bốn mẫu của bilinear phải cùng ô, kể cả footprint của mip ở xa.
+        for (const [min, max] of [[uMin, uMax], [vMin, vMax]]) {
+          const quadrant = Math.floor(2 * (min + max) / 2);
+          const first = Math.max(0, Math.floor(min * texels - 0.5));
+          const last = Math.min(texels - 1, Math.ceil(max * texels - 0.5));
+          expect.soft(first / texels, `${patch} mip ${mip}: mép dưới`).toBeGreaterThanOrEqual(quadrant / 2);
+          expect.soft((last + 1) / texels, `${patch} mip ${mip}: mép trên`).toBeLessThanOrEqual((quadrant + 1) / 2);
+        }
+      }
+    }
+  });
+
   it('writes the same pixel atlas to a supplied 2D canvas', () => {
     const image = { data: new Uint8ClampedArray(512 * 512 * 4) };
     const context = { createImageData: vi.fn(() => image), putImageData: vi.fn() };
@@ -130,6 +229,8 @@ describe('shell finishing', () => {
     const parts = furnishedScene({ createCanvas: () => canvas as unknown as HTMLCanvasElement });
     const { map } = parts.rooms.get('hall')!.material as MeshStandardMaterial;
     expect(map).toBeInstanceOf(CanvasTexture);
+    expect(map?.minFilter).toBe(LinearFilter);
+    expect(map?.generateMipmaps).toBe(false);
     expect(canvas.getContext).toHaveBeenCalledExactlyOnceWith('2d');
     expect(context.createImageData).toHaveBeenCalledExactlyOnceWith(512, 512);
     expect(context.putImageData).toHaveBeenCalledExactlyOnceWith(image, 0, 0);

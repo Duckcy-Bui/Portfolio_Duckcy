@@ -117,30 +117,36 @@ describe('house scene', () => {
     expect(box.max.z).toBeLessThan(room.maxZ);
   });
 
-  it('tints each floor, wall, trim and door frame with the theme and preserves the window and rug colors', () => {
+  it('restores the original Light finishes after a darker theme', () => {
+    const light = themeScene('light');
+    const finishes = () => HOUSE.rooms.map(({ id }) => {
+      const floor = parts.rooms.get(id)!.material as MeshStandardMaterial;
+      const trim = parts.scene.getObjectByName(`room-trim-${id}`) as Mesh<BufferGeometry, MeshStandardMaterial>;
+      const wall = HOUSE.walls.find(({ between: [from, to] }) => from === id && to === 'outside');
+      const paint = wall ? parts.walls.find((entry) => entry.id === wall.id)!.mesh.material as MeshStandardMaterial : undefined;
+      return [floor.color.getHexString(), paint?.color.getHexString(), trim.material.color.getHexString()];
+    });
+    const expected = [
+      ['b9bab7', undefined, 'cdc8c1'],
+      ['af9a83', 'dfc9af', 'cdbba4'],
+      ['84a2bc', 'b4d1e0', 'a5c2d3'],
+      ['9ca8be', 'c5c5e2', 'b5b7d4'],
+      ['85706a', 'c8b2b2', 'b8a5a8'],
+    ];
+    applyThemeScene(parts, light);
+    expect(finishes()).toEqual(expected);
+    applyThemeScene(parts, themeScene('sunset'));
+    expect(finishes()).not.toEqual(expected);
+    applyThemeScene(parts, light);
+    expect(finishes()).toEqual(expected);
+  });
+
+  it('preserves the door frame, window and rug colors when switching themes', () => {
     for (const key of ['dark', 'light', 'forest', 'ocean', 'sunset']) {
       const theme = themeScene(key);
       applyThemeScene(parts, theme);
-      for (const [id, { material }] of parts.rooms) {
-        expect((material as MeshStandardMaterial).color, `${key}: ${id}`)
-          .toEqual(new Color(theme.floor).multiply(new Color(ROOM_FINISHES[id].floorTint)));
-      }
-      for (const { id, between: [room, adjacent] } of HOUSE.walls) {
-        const { mesh } = parts.walls.find((wall) => wall.id === id)!;
-        const material = mesh.material as MeshStandardMaterial;
-        const expected = new Color(theme.wall);
-        if (adjacent === 'outside') expected.multiply(new Color(ROOM_FINISHES[room].wallTint));
-        expect(material.color, `${key}: ${id}`).toEqual(expected);
-      }
-      for (const { id } of HOUSE.rooms) {
-        const trim = parts.scene.getObjectByName(`room-trim-${id}`) as Mesh<BufferGeometry, MeshStandardMaterial>;
-        expect(trim.material.color, `${key}: ${id}`)
-          .toEqual(new Color(theme.wall).lerp(new Color(theme.floor), 0.5).multiply(new Color(ROOM_FINISHES[id].wallTint)));
-      }
-      for (const { id, wallId } of HOUSE.doors) {
+      for (const { id } of HOUSE.doors) {
         const frame = parts.scene.getObjectByName(`room-door-frame-${id}`) as Mesh<BufferGeometry, MeshStandardMaterial>;
-        const wall = parts.walls.find((candidate) => candidate.id === wallId)!.mesh;
-        expect(frame.material.color).not.toEqual((wall.material as MeshStandardMaterial).color);
         expect(frame.material.color).toEqual(new Color(theme.wall).lerp(new Color(theme.windowGlow), 0.32));
       }
       expect(parts.pane.material.color.getHexString(), key).toBe(theme.windowGlow.slice(1));
@@ -148,11 +154,14 @@ describe('house scene', () => {
     }
   });
 
-  it('keeps the two finishes of each shared wall in one mesh and one material', () => {
+  it.each(['dark', 'light'])('keeps the two finishes of each shared wall in one mesh and one material in %s', (key) => {
+    const theme = themeScene(key);
+    applyThemeScene(parts, theme);
     for (const { wallId, axis, between: [hall, room], center: [x, z] } of HOUSE.doors) {
       const wall = parts.walls.find(({ id }) => id === wallId)!.mesh;
       expect(wall.material).toBeInstanceOf(MeshStandardMaterial);
-      expect((wall.material as MeshStandardMaterial).vertexColors).toBe(true);
+      const material = wall.material as MeshStandardMaterial;
+      expect(material.vertexColors).toBe(true);
       const colors = wall.geometry.getAttribute('color');
       const points = wall.geometry.getAttribute('position');
       const normals = wall.geometry.getAttribute('normal');
@@ -164,10 +173,14 @@ describe('house scene', () => {
         const normal = axis === 'x' ? normals.getZ(i) : normals.getX(i);
         if (!normal) continue;
         const facing = (normal > 0) === roomOnPositive ? room : hall;
-        const tint = new Color(ROOM_FINISHES[facing].wallTint);
-        expect(colors.getX(i), wallId).toBeCloseTo(tint.r, 6);
-        expect(colors.getY(i), wallId).toBeCloseTo(tint.g, 6);
-        expect(colors.getZ(i), wallId).toBeCloseTo(tint.b, 6);
+        const finish = ROOM_FINISHES[facing];
+        const expected = theme.shell
+          ? new Color(finish.darkWall).lerp(new Color(theme.shell.wall), 0.22)
+          : new Color(theme.wall).multiply(new Color(finish.wallTint));
+        const rendered = new Color().fromBufferAttribute(colors, i).multiply(material.color);
+        expect(rendered.r, wallId).toBeCloseTo(expected.r, 6);
+        expect(rendered.g, wallId).toBeCloseTo(expected.g, 6);
+        expect(rendered.b, wallId).toBeCloseTo(expected.b, 6);
         checked.add(facing);
       }
       expect(checked).toEqual(new Set([hall, room]));

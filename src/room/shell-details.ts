@@ -1,6 +1,6 @@
 import {
   BoxGeometry, CanvasTexture, Color, DataTexture, DynamicDrawUsage, Float32BufferAttribute,
-  LinearFilter, LinearMipmapLinearFilter, Mesh, MeshStandardMaterial, SRGBColorSpace,
+  LinearFilter, Mesh, MeshStandardMaterial, SRGBColorSpace,
   type BufferGeometry, type Scene,
 } from 'three';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
@@ -75,8 +75,9 @@ function createAtlas(createCanvas?: () => HTMLCanvasElement) {
   texture.flipY = false;
   texture.colorSpace = SRGBColorSpace;
   texture.magFilter = LinearFilter;
-  texture.minFilter = LinearMipmapLinearFilter;
-  texture.generateMipmaps = true;
+  // Các mip thô của atlas có thể lấy màu từ ô bên cạnh dù có lề.
+  texture.minFilter = LinearFilter;
+  texture.generateMipmaps = false;
   texture.needsUpdate = true;
   return texture;
 }
@@ -99,22 +100,26 @@ function onPositiveSide(room: Rect, wall: Rect, alongX: boolean) {
   return alongX ? room.minZ + room.maxZ > wall.minZ + wall.maxZ : room.minX + room.maxX > wall.minX + wall.maxX;
 }
 
-function colorPartition(geometry: BufferGeometry, wall: HouseWall, hallBounds: Rect) {
+function colorPartition(geometry: BufferGeometry, wall: HouseWall, hallBounds: Rect, wallColors: ReadonlyMap<RoomId, Color>) {
   const alongX = wallAlongX(wall.rect);
   const hallOnPositiveSide = onPositiveSide(hallBounds, wall.rect, alongX);
   const centre = alongX ? (wall.rect.minZ + wall.rect.maxZ) / 2 : (wall.rect.minX + wall.rect.maxX) / 2;
-  const hall = new Color(ROOM_FINISHES.hall.wallTint);
   const other = wall.between[1];
   if (other === 'outside') return;
-  const neighbor = new Color(ROOM_FINISHES[other].wallTint);
+  const hall = wallColors.get('hall')!;
+  const neighbor = wallColors.get(other)!;
   const points = geometry.getAttribute('position');
-  const colors = new Float32BufferAttribute(points.count * 3, 3);
+  let colors = geometry.getAttribute('color');
+  if (!colors) {
+    colors = new Float32BufferAttribute(points.count * 3, 3);
+    geometry.setAttribute('color', colors);
+  }
   for (let i = 0; i < points.count; i++) {
     const positive = (alongX ? points.getZ(i) : points.getX(i)) > centre;
     const tint = positive === hallOnPositiveSide ? hall : neighbor;
     colors.setXYZ(i, tint.r, tint.g, tint.b);
   }
-  geometry.setAttribute('color', colors);
+  colors.needsUpdate = true;
 }
 
 function box(rect: Rect, bottom: number, top: number) {
@@ -251,38 +256,62 @@ export function createShellDetails({ scene, floors, walls, theme, furnishing, cr
   const floorSurfaces = HOUSE.rooms.map(({ id }) => ({ id, ...finishSurface(floors.get(id), id) }));
   const wallSurfaces = HOUSE.walls.map((wall) => ({ wall, ...finishSurface(walls.get(wall.id), wall.id) }));
   const atlas = createAtlas(createCanvas);
-  const floorFinishes = floorSurfaces.map(({ id, geometry, material }) => {
+  for (const { id, geometry, material } of floorSurfaces) {
     material.map = atlas;
     mapToPatch(geometry, ROOM_FINISHES[id].floor);
-    return { material, tint: new Color(ROOM_FINISHES[id].floorTint) };
-  });
+  }
   const hall = HOUSE.rooms.find(({ id }) => id === 'hall')!.bounds;
-  const wallFinishes = new Map<MeshStandardMaterial, Color | undefined>();
+  const wallFinishes = new Map<MeshStandardMaterial, RoomId | undefined>();
+  const partitions = wallSurfaces.filter(({ wall }) => wall.between[1] !== 'outside');
   for (const { wall, geometry, material } of wallSurfaces) {
     material.map = atlas;
     mapToPatch(geometry, 'plaster');
-    const shared = wall.between[1] !== 'outside';
-    if (shared) colorPartition(geometry, wall, hall);
-    if (!wallFinishes.has(material)) wallFinishes.set(material, shared ? undefined : new Color(ROOM_FINISHES[wall.between[0]].wallTint));
+    wallFinishes.set(material, wall.between[1] === 'outside' ? wall.between[0] : undefined);
   }
 
   const trims = furnishing.baseboards || furnishing.crownMolding
-    ? HOUSE.rooms.map((room) => ({ ...makeTrim(room, scene, furnishing), tint: new Color(ROOM_FINISHES[room.id].wallTint) }))
+    ? HOUSE.rooms.map((room) => ({ ...makeTrim(room, scene, furnishing), id: room.id }))
     : [];
   const frames = furnishing.doorFrames ? addDoorFrames(walls) : undefined;
-  const accent = new Color();
+  const wallColors = new Map(HOUSE.rooms.map(({ id }) => [id, new Color()]));
   const floorColor = new Color();
+  const wallColor = new Color();
+  const trimLight = new Color('#d8cfc1');
+  const tint = new Color();
   const shell: ShellDetails = {
     applyTheme(next) {
-      accent.set(next.windowGlow);
-      floorColor.set(next.floor);
-      for (const { material, tint } of floorFinishes) material.color.copy(floorColor).multiply(tint);
-      for (const [material, tint] of wallFinishes) {
-        material.color.set(next.wall);
-        if (tint) material.color.multiply(tint);
+      const palette = next.shell;
+      floorColor.set(palette?.floor ?? next.floor);
+      wallColor.set(palette?.wall ?? next.wall);
+      for (const { id, material } of floorSurfaces) {
+        const finish = ROOM_FINISHES[id];
+        const paint = wallColors.get(id)!;
+        if (palette) {
+          material.color.set(finish.darkFloor).lerp(floorColor, 0.22);
+          paint.set(finish.darkWall).lerp(wallColor, 0.22);
+        } else {
+          material.color.copy(floorColor).multiply(tint.set(finish.floorTint));
+          paint.set(finish.wallTint);
+        }
       }
-      for (const { material, tint } of trims) material.color.set(next.wall).lerp(floorColor, 0.5).multiply(tint);
-      frames?.color.set(next.wall).lerp(accent, 0.32);
+      for (const [material, id] of wallFinishes) {
+        material.color.copy(wallColor);
+        if (id) {
+          const paint = wallColors.get(id)!;
+          if (palette) material.color.copy(paint);
+          else material.color.multiply(paint);
+        } else if (palette) {
+          // Tông hai mặt của tường chung đã mang đủ màu ở từng đỉnh.
+          material.color.set(0xffffff);
+        }
+      }
+      for (const { wall, geometry } of partitions) colorPartition(geometry, wall, hall, wallColors);
+      for (const { material, id } of trims) {
+        const paint = wallColors.get(id)!;
+        if (palette) material.color.copy(paint).lerp(trimLight, 0.16);
+        else material.color.copy(wallColor).lerp(floorColor, 0.5).multiply(paint);
+      }
+      frames?.color.set(next.wall).lerp(tint.set(next.windowGlow), 0.32);
     },
     setCutaway(hidden) {
       for (const trim of trims) trim.setCutaway(hidden);

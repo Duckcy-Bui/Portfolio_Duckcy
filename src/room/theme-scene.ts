@@ -9,18 +9,21 @@ export interface ThemeScene {
   windowGlow: string;
   floor: string;
   wall: string;
+  shell?: { floor: string; wall: string };
 }
 
 export const ROOM_FINISHES: Readonly<Record<RoomId, {
   floor: 'tile' | 'plank' | 'plaster' | 'fabric';
   floorTint: string;
   wallTint: string;
+  darkFloor: string;
+  darkWall: string;
 }>> = {
-  hall: { floor: 'tile', floorTint: '#fff4de', wallTint: '#fff0d9' },
-  duckcy: { floor: 'plank', floorTint: '#f2ca9f', wallTint: '#ffe0b9' },
-  skills: { floor: 'plank', floorTint: '#b8d4e3', wallTint: '#cee9ed' },
-  projects: { floor: 'plaster', floorTint: '#d8dce6', wallTint: '#e1dcef' },
-  experience: { floor: 'plank', floorTint: '#b99482', wallTint: '#e5c6bd' },
+  hall: { floor: 'tile', floorTint: '#fff4de', wallTint: '#fff0d9', darkFloor: '#918b80', darkWall: '#8b8376' },
+  duckcy: { floor: 'plank', floorTint: '#f2ca9f', wallTint: '#ffe0b9', darkFloor: '#956d49', darkWall: '#88654c' },
+  skills: { floor: 'plank', floorTint: '#b8d4e3', wallTint: '#cee9ed', darkFloor: '#4e829c', darkWall: '#4e788d' },
+  projects: { floor: 'plaster', floorTint: '#d8dce6', wallTint: '#e1dcef', darkFloor: '#787a7c', darkWall: '#707275' },
+  experience: { floor: 'plank', floorTint: '#b99482', wallTint: '#e5c6bd', darkFloor: '#624234', darkWall: '#71594c' },
 };
 
 const scenes: Record<ThemeKey, ThemeScene> = {
@@ -32,6 +35,7 @@ const scenes: Record<ThemeKey, ThemeScene> = {
     windowGlow: '#f7d154',
     floor: '#22283d',
     wall: '#171e32',
+    shell: { floor: '#536278', wall: '#424f64' },
   },
   light: {
     sky: '#f0f2f8',
@@ -50,6 +54,7 @@ const scenes: Record<ThemeKey, ThemeScene> = {
     windowGlow: '#4ade80',
     floor: '#344638',
     wall: '#243c2c',
+    shell: { floor: '#59705f', wall: '#506856' },
   },
   ocean: {
     sky: '#020b18',
@@ -59,6 +64,7 @@ const scenes: Record<ThemeKey, ThemeScene> = {
     windowGlow: '#22d3ee',
     floor: '#25384d',
     wall: '#152d42',
+    shell: { floor: '#506f83', wall: '#435f73' },
   },
   sunset: {
     sky: '#0f0a05',
@@ -68,6 +74,7 @@ const scenes: Record<ThemeKey, ThemeScene> = {
     windowGlow: '#f97316',
     floor: '#49362d',
     wall: '#422c26',
+    shell: { floor: '#795e4e', wall: '#6c5346' },
   },
 };
 
