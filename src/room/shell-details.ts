@@ -5,7 +5,7 @@ import {
 } from 'three';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import type { FurnishingOptions } from './furnishing';
-import { doorPieces, HOUSE, HOUSE_DOOR_HEIGHT, type HouseRoom, type HouseWall, type Rect, type RoomId } from './house';
+import { doorPieces, doorPoint, HOUSE, HOUSE_DOOR_HEIGHT, type HouseRoom, type HouseWall, type Rect, type RoomId } from './house';
 import { ROOM_FINISHES, type ThemeScene } from './theme-scene';
 
 export interface ShellDetails {
@@ -255,9 +255,14 @@ function walkLayer(scene: Scene, name: string) {
   return group;
 }
 
-function roomLightPosition({ id, bounds }: HouseRoom): [number, number] {
-  // Phòng Duckcy đặt vệt sáng về phía cửa để tâm vệt nằm ngoài thảm.
-  return [(bounds.minX + bounds.maxX) / 2, (bounds.minZ + bounds.maxZ) / 2 + (id === 'duckcy' ? 1.25 : 0)];
+const panelDistances = [2.05, 3] as const;
+const duckcyGlowInset = 0.8;
+
+function panelAnchor({ id, bounds }: HouseRoom) {
+  const entry = doorPoint(id);
+  // Neo tấm xa của Duckcy ngay trên dải sàn trống giữa thảm và tường Bắc.
+  if (id === 'duckcy') entry.z = bounds.minZ + duckcyGlowInset + panelDistances[1];
+  return entry;
 }
 
 function walkDetail(group: Group, name: string, geometry: BufferGeometry, material: Material, x: number, y: number, z: number) {
@@ -266,22 +271,24 @@ function walkDetail(group: Group, name: string, geometry: BufferGeometry, materi
   mesh.position.set(x, y, z);
   mesh.raycast = () => {};
   group.add(mesh);
+  return mesh;
 }
 
 function addCeilings(scene: Scene) {
   const group = walkLayer(scene, 'room-ceilings');
   const materials = new Map<RoomId, MeshStandardMaterial>();
   const panels = new MeshStandardMaterial({ roughness: 0.85 });
-  const panelGeometry = mergePieces([-0.8, 0.8].map((x) => new PlaneGeometry(0.84, 0.48)
-    .rotateX(Math.PI / 2).applyMatrix4(new Matrix4().makeTranslation(x, 0, 0))), true);
+  const panelGeometry = mergePieces(panelDistances.map((distance) => new PlaneGeometry(0.84, 0.48)
+    .rotateX(Math.PI / 2).applyMatrix4(new Matrix4().makeTranslation(0, 0, -distance))), true);
   for (const room of HOUSE.rooms) {
     const { id, bounds: { minX, minZ, maxX, maxZ } } = room;
     const material = new MeshStandardMaterial({ roughness: 0.96, emissive: '#e9e2d6' });
     materials.set(id, material);
     const geometry = new PlaneGeometry(maxX - minX, maxZ - minZ).rotateX(Math.PI / 2);
     walkDetail(group, `room-ceiling-${id}`, geometry, material, (minX + maxX) / 2, HOUSE.height, (minZ + maxZ) / 2);
-    const [x, z] = roomLightPosition(room);
-    walkDetail(group, `room-ceiling-panels-${id}`, panelGeometry, panels, x, HOUSE.height - 0.012, z);
+    const { x, z, yaw } = panelAnchor(room);
+    const pair = walkDetail(group, `room-ceiling-panels-${id}`, panelGeometry, panels, x, HOUSE.height - 0.012, z);
+    pair.rotation.y = yaw;
   }
   return { group, materials, panels };
 }
@@ -304,9 +311,13 @@ function addFloorGlows(scene: Scene) {
   const material = new MeshBasicMaterial({ alphaMap, transparent: true, depthWrite: false });
   const group = walkLayer(scene, 'room-floor-glows');
   const geometry = new PlaneGeometry(2.2, 2.2).rotateX(-Math.PI / 2);
+  const duckcyGeometry = new PlaneGeometry(1.26, 1.26).rotateX(-Math.PI / 2);
   for (const room of HOUSE.rooms) {
-    const [x, z] = roomLightPosition(room);
-    walkDetail(group, `room-floor-glow-${room.id}`, geometry, material, x, 0.004, z);
+    const { x, z, yaw } = panelAnchor(room);
+    const duckcy = room.id === 'duckcy';
+    const distance = panelDistances[duckcy ? 1 : 0];
+    walkDetail(group, `room-floor-glow-${room.id}`, duckcy ? duckcyGeometry : geometry, material,
+      x - distance * Math.sin(yaw), 0.004, z - distance * Math.cos(yaw));
   }
   return { group, material };
 }

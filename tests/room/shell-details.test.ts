@@ -1,12 +1,13 @@
 import {
   Box3, CanvasTexture, Color, DataTexture, DoubleSide, Light, LinearFilter, Mesh, MeshBasicMaterial,
-  MeshStandardMaterial, Raycaster, SRGBColorSpace, Vector3,
+  MeshStandardMaterial, PerspectiveCamera, Raycaster, SRGBColorSpace, Vector3,
 } from 'three';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { FURNISHING } from '../../src/room/furnishing';
-import { HOUSE, HOUSE_DOOR_HEIGHT, type HouseDoor, type HouseRoom } from '../../src/room/house';
+import { doorPoint, HOUSE, HOUSE_DOOR_HEIGHT, type HouseDoor, type HouseRoom } from '../../src/room/house';
 import { applyThemeScene, createScene, disposeScene, setWallCutaway } from '../../src/room/scene';
 import { themeScene } from '../../src/room/theme-scene';
+import { eyeHeight, walkFov } from '../../src/room/walk';
 
 const cleanups: Array<() => void> = [];
 const quality = { pixelRatioMax: 2, shadows: true };
@@ -23,6 +24,17 @@ function meshAt(scene: ReturnType<typeof furnishedScene>['scene'], name: string)
   const mesh = scene.getObjectByName(name);
   expect(mesh, name).toBeInstanceOf(Mesh);
   return mesh as Mesh;
+}
+
+function panelCorners(mesh: Mesh): Vector3[][] {
+  const { geometry } = mesh;
+  const positions = geometry.getAttribute('position');
+  const index = geometry.getIndex()!;
+  return geometry.groups.map(({ start, count }) => {
+    const vertices = new Set<number>();
+    for (let i = start; i < start + count; i++) vertices.add(index.getX(i));
+    return [...vertices].map((i) => new Vector3().fromBufferAttribute(positions, i).applyMatrix4(mesh.matrixWorld));
+  });
 }
 
 function visibleTriangleWallIds(mesh: Mesh, room: HouseRoom, y: number) {
@@ -283,9 +295,6 @@ describe('shell finishing', () => {
       expect(point.y).toBeLessThan(0.01);
       const down = new Raycaster(point.clone().setY(1.55), new Vector3(0, -1, 0));
       expect(down.intersectObjects([glow, full.rooms.get(id)!])[0]?.object).toBe(full.rooms.get(id));
-      const centre = new Box3().setFromObject(panel).getCenter(new Vector3());
-      const up = new Raycaster(centre.setY(1.55), new Vector3(0, 1, 0));
-      expect(up.intersectObjects([ceiling, panel])).toHaveLength(0);
     }
     expect(ceilingColors.size).toBe(5);
     expect(new Set([...full.rooms.values()].map(({ material }) => (material as MeshStandardMaterial).color.getHexString())).size).toBe(5);
@@ -305,6 +314,79 @@ describe('shell finishing', () => {
     applyThemeScene(full, themeScene('dark'));
     expect(panel.emissiveIntensity).toBe(darkPanel);
     expect(glow.opacity).toBe(darkGlow);
+  });
+
+  it.each([[1100, 700], [390, 844]])('shows an uncut ceiling panel on room entry at %i × %i', (width, height) => {
+    const parts = furnishedScene();
+    parts.shell.setWalkVisible(true);
+    const camera = new PerspectiveCamera(walkFov, width / height, parts.camera.near, parts.camera.far);
+    for (const { id } of HOUSE.rooms) {
+      const entry = doorPoint(id);
+      const door = HOUSE.doors.find(({ between }) => between[1] === id);
+      const poses = [{ name: 'điểm đáp', ...entry }];
+      if (door) {
+        const [x, z] = door.center;
+        const inset = HOUSE.wallThickness / 2 + 0.005;
+        poses.push({
+          name: 'vừa qua ô cửa', yaw: entry.yaw,
+          x: x - inset * Math.sin(entry.yaw), z: z - inset * Math.cos(entry.yaw),
+        });
+      }
+      const panels = panelCorners(meshAt(parts.scene, `room-ceiling-panels-${id}`));
+      expect(panels).toHaveLength(2);
+      for (const { name, x, z, yaw } of poses) {
+        camera.position.set(x, eyeHeight, z);
+        camera.rotation.set(0, yaw, 0, 'YXZ');
+        camera.updateMatrixWorld(true);
+        const projected = panels.map((panel) => panel.map((corner) => corner.clone().project(camera)));
+        const fits = projected.map((panel) => panel.every(({ x, y, z }) =>
+          Math.abs(x) <= 1 && Math.abs(y) <= 1 && Math.abs(z) <= 1));
+        const bounds = projected.map((panel) => new Box3().setFromPoints(panel));
+        expect.soft(fits.some(Boolean), `${id} / ${name}: ${JSON.stringify(bounds)}`).toBe(true);
+      }
+    }
+  });
+
+  it('keeps the full Duckcy floor glow on open floor clear of the raised rug', () => {
+    const { scene } = furnishedScene();
+    const glow = new Box3().setFromObject(meshAt(scene, 'room-floor-glow-duckcy'));
+    const rug = new Box3().setFromObject(meshAt(scene, 'room-rug'));
+    const room = HOUSE.rooms.find(({ id }) => id === 'duckcy')!;
+    const centre = glow.getCenter(new Vector3());
+    const radius = Math.max(glow.max.x - glow.min.x, glow.max.z - glow.min.z) / 2;
+    const distanceToRug = Math.hypot(
+      Math.max(rug.min.x - centre.x, centre.x - rug.max.x, 0),
+      Math.max(rug.min.z - centre.z, centre.z - rug.max.z, 0),
+    );
+    const wall = HOUSE.wallThickness / 2;
+    expect(glow.max.y).toBeLessThan(rug.max.y);
+    expect(glow.min.x).toBeGreaterThan(room.bounds.minX + wall);
+    expect(glow.max.x).toBeLessThan(room.bounds.maxX - wall);
+    expect(glow.min.z).toBeGreaterThan(room.bounds.minZ + wall);
+    expect(glow.max.z).toBeLessThan(room.bounds.maxZ - wall);
+    expect(distanceToRug).toBeGreaterThan(radius);
+  });
+
+  it('casts through both panel centres with a real hit as the control', () => {
+    const parts = furnishedScene();
+    parts.shell.setWalkVisible(true);
+    for (const { id } of HOUSE.rooms) {
+      const panels = meshAt(parts.scene, `room-ceiling-panels-${id}`);
+      const ceiling = meshAt(parts.scene, `room-ceiling-${id}`);
+      const control = new Mesh(panels.geometry, panels.material);
+      control.applyMatrix4(panels.matrixWorld);
+      control.updateMatrixWorld(true);
+      const footprints = panelCorners(panels);
+      expect(footprints).toHaveLength(2);
+      for (const [i, corners] of footprints.entries()) {
+        const centre = new Box3().setFromPoints(corners).getCenter(new Vector3());
+        const ray = new Raycaster(centre.clone().setY(eyeHeight), new Vector3(0, 1, 0));
+        const [hit] = ray.intersectObject(control);
+        expect(hit, `${id} / tấm ${i + 1}`).toBeDefined();
+        expect(hit.point.distanceTo(centre)).toBeLessThan(1e-7);
+        expect(ray.intersectObjects([panels, ceiling])).toHaveLength(0);
+      }
+    }
   });
 
   it('disposes overhead resources and the shared floor glow once even when hidden', () => {
