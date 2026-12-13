@@ -1,5 +1,5 @@
 import { readFile } from 'node:fs/promises';
-import { Box3, BoxGeometry, Group, Mesh, MeshStandardMaterial, PlaneGeometry, Raycaster, Texture, Vector3 } from 'three';
+import { Box3, BoxGeometry, Group, Mesh, MeshStandardMaterial, PlaneGeometry, Raycaster, Texture, Vector3, type Object3D } from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { afterEach, expect, it, vi } from 'vitest';
 import { overviewPose, wallsToHide } from '../../src/room/camera';
@@ -41,6 +41,24 @@ function meshGroup(material = new MeshStandardMaterial({ color: '#b36c43', map: 
   const child = new Group().add(mesh);
   child.position.set(-1, 2, -3);
   return { root: new Group().add(child), mesh, material };
+}
+
+function scanPane(pane: Box3, frame: Object3D) {
+  const front = Math.max(pane.max.z, new Box3().setFromObject(frame, true).max.z) + 1;
+  const ray = new Raycaster(new Vector3(0, 0, front), new Vector3(0, 0, -1), 0, front - pane.max.z);
+  let checked = 0;
+  let blocked = 0;
+  // Chọn 47 × 53 ô giữa từ lưới 81 × 81 trên mặt kính thật.
+  for (let row = 14; row < 67; row++) for (let column = 17; column < 64; column++) {
+    ray.ray.origin.set(
+      pane.min.x + (column + 0.5) / 81 * (pane.max.x - pane.min.x),
+      pane.min.y + (row + 0.5) / 81 * (pane.max.y - pane.min.y),
+      front,
+    );
+    checked++;
+    if (ray.intersectObject(frame).length) blocked++;
+  }
+  return { checked, blocked };
 }
 
 it('normalizes a nested off-centre mesh and keeps its stable raycasting root', () => {
@@ -137,8 +155,9 @@ it('rejects a solid window donor before transferring ownership or changing the p
 });
 
 it('rejects four window slats that cover the pane between the old sample rays', () => {
-  const { decor } = furnished();
-  const original = decor.roots.get('duckcy-window-frame')!.children[0];
+  const { parts, decor } = furnished();
+  const root = decor.roots.get('duckcy-window-frame')!;
+  const original = root.children[0];
   const donor = new Group();
   const material = new MeshStandardMaterial();
   for (const [bottom, top] of [[-0.365, -0.19], [-0.175, -0.0075], [0.0075, 0.175], [0.19, 0.365]]) {
@@ -147,13 +166,23 @@ it('rejects four window slats that cover the pane between the old sample rays', 
     donor.add(bar);
   }
   const release = vi.spyOn(material, 'dispose');
+  const rays = vi.spyOn(Raycaster.prototype, 'intersectObject');
   try {
     expect(() => decor.replaceModel('window-frame', donor)).toThrow(/opening/i);
-    expect(decor.roots.get('duckcy-window-frame')!.children).toEqual([original]);
+    expect(rays.mock.calls.length).toBeLessThanOrEqual(150);
+    expect(root.children).toEqual([original]);
     expect(decor.modelState()['duckcy-window-frame']).toBe('placeholder');
     expect(donor.parent).toBeNull();
     expect(release).not.toHaveBeenCalled();
+    rays.mockRestore();
+    // Donor đã có đúng kích thước mount. Gắn tạm để đo tại vị trí của khung.
+    root.add(donor);
+    root.updateWorldMatrix(true, true);
+    const { checked, blocked } = scanPane(new Box3().setFromObject(parts.pane, true), donor);
+    expect(checked).toBe(2491);
+    expect(blocked / checked).toBeGreaterThanOrEqual(0.05);
   } finally {
+    if (donor.parent === root) donor.removeFromParent();
     if (!donor.parent) disposeObject(donor);
   }
 });
@@ -162,9 +191,11 @@ it('allows a donor behind the actual pane front', () => {
   const { parts, decor } = furnished();
   parts.pane.position.z += 0.25;
   const donor = meshGroup();
+  const rays = vi.spyOn(Raycaster.prototype, 'intersectObject');
   try {
     decor.replaceModel('window-frame', donor.root);
     expect(decor.modelState()['duckcy-window-frame']).toBe('glb');
+    expect(rays.mock.calls.length).toBeLessThanOrEqual(150);
   } finally {
     if (!donor.root.parent) disposeObject(donor.root);
   }
@@ -233,20 +264,7 @@ it('keeps the pane and all interactive picks with the approved real GLBs', async
     expect(ray.intersectObject(frame)).toEqual([]);
     expect(ray.ray.intersectBox(pane, new Vector3())).not.toBeNull();
   }
-  const front = bounds.max.z + 1;
-  const ray = new Raycaster(new Vector3(0, 0, front), new Vector3(0, 0, -1), 0, front - pane.max.z);
-  let checked = 0;
-  let blocked = 0;
-  for (let row = 14; row < 67; row++) for (let column = 17; column < 64; column++) {
-    ray.ray.origin.set(
-      pane.min.x + (column + 0.5) / 81 * (pane.max.x - pane.min.x),
-      pane.min.y + (row + 0.5) / 81 * (pane.max.y - pane.min.y),
-      front,
-    );
-    checked++;
-    if (ray.intersectObject(frame).length) blocked++;
-  }
-  expect({ checked, blocked }).toEqual({ checked: 2491, blocked: 0 });
+  expect(scanPane(pane, frame)).toEqual({ checked: 2491, blocked: 0 });
 
   const { camera, objects, occluders } = parts;
   const canvas = document.createElement('canvas');

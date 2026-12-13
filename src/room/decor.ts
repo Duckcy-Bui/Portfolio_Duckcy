@@ -82,26 +82,23 @@ function requireWindowOpening(model: Group, bounds: Box3, root: Group, fit: Grou
   const reach = Math.max(1, 1 + bounds.getCenter(new Vector3()).sub(front).dot(normal)
     + half.x * Math.abs(normal.x) + half.y * Math.abs(normal.y) + half.z * Math.abs(normal.z));
   const ray = new Raycaster(front, normal.clone().negate(), 0, reach);
-  const samples = 81;
+  // Lưới dày dùng trong kiểm thử tài sản. Khi đổi GLB chỉ lấy 121 mẫu vùng giữa kính.
+  const samples = 11;
   const hits: Intersection[] = [];
-  let checked = 0;
   let blocked = 0;
   for (let row = 0; row < samples; row++) {
-    const v = (row + 0.5) / samples;
-    if (v < 0.17 || v > 0.83) continue;
+    const v = 0.17 + (row + 0.5) / samples * 0.66;
     for (let column = 0; column < samples; column++) {
-      const u = (column + 0.5) / samples;
       // Chừa lề để vành khung có thể phủ mép kính.
-      if (u < 0.21 || u > 0.79) continue;
+      const u = 0.21 + (column + 0.5) / samples * 0.58;
       ray.ray.origin.set(glass.min.x + u * (glass.max.x - glass.min.x), glass.min.y + v * (glass.max.y - glass.min.y), glass.max.z)
         .applyMatrix4(paneToModel).addScaledVector(normal, reach);
       ray.intersectObject(model, true, hits);
-      checked++;
-      if (hits.some(({ distance }) => distance < reach)) blocked++;
+      if (hits.length && hits[0].distance < reach) blocked++;
       hits.length = 0;
     }
   }
-  if (blocked / checked >= 0.05) throw new Error('Window-frame model blocks the opening.');
+  if (blocked / (samples * samples) >= 0.05) throw new Error('Window-frame model blocks the opening.');
 }
 
 export function createDecor({ scene, walls, placements, showWallDecor, pane }: {

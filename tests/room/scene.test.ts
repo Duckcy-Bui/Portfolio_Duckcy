@@ -1,11 +1,11 @@
 import { Box3, BufferGeometry, Color, Material, Mesh, MeshStandardMaterial, Raycaster, Scene, Texture, Vector3, type Object3D } from 'three';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { FURNISHING } from '../../src/room/furnishing';
 import * as house from '../../src/room/house';
 import { OVERVIEW_CAMERA_FAR, OVERVIEW_FOG_NEAR } from '../../src/room/camera';
 import * as placeholders from '../../src/room/placeholders';
 import { applyThemeScene, createScene, disposeScene, ROOM_WALL_HEIGHT, setWallCutaway, WINDOW_PANE_NAME } from '../../src/room/scene';
 import { ROOM_FINISHES, themeScene } from '../../src/room/theme-scene';
+import { fullFurnishing } from './furnishing-fixture';
 
 const { HOUSE, HOUSE_DOOR_HEIGHT } = house;
 
@@ -13,7 +13,7 @@ describe('house scene', () => {
   let parts: ReturnType<typeof createScene>;
 
   beforeEach(() => {
-    parts = createScene({ quality: { pixelRatioMax: 2, shadows: true }, theme: themeScene('dark') });
+    parts = createScene({ quality: { pixelRatioMax: 2, shadows: true }, theme: themeScene('dark'), furnishing: fullFurnishing });
     parts.scene.updateMatrixWorld(true);
   });
 
@@ -250,7 +250,7 @@ function meshResources(root: Object3D) {
 }
 
 describe('house scene disposal', () => {
-  const options = { quality: { pixelRatioMax: 2, shadows: true }, theme: themeScene('dark') };
+  const options = { quality: { pixelRatioMax: 2, shadows: true }, theme: themeScene('dark'), furnishing: fullFurnishing };
   afterEach(() => vi.restoreAllMocks());
 
   it('disposes temporary doorway pieces and every geometry and material in the scene', () => {
@@ -258,7 +258,7 @@ describe('house scene disposal', () => {
     const geometriesDisposed = vi.spyOn(BufferGeometry.prototype, 'dispose');
     const materialsDisposed = vi.spyOn(Material.prototype, 'dispose');
     const { scene } = createScene({
-      ...options, furnishing: { ...FURNISHING, baseboards: false, crownMolding: false, doorFrames: false },
+      ...options, furnishing: { ...fullFurnishing, baseboards: false, crownMolding: false, doorFrames: false },
     });
     const { geometries, materials } = meshResources(scene);
     const temporaryPieces = translated.mock.contexts.filter((geometry) => !geometries.has(geometry));

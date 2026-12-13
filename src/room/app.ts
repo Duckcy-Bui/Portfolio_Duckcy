@@ -19,6 +19,7 @@ import { getObject, ROOM_OBJECTS } from './registry';
 import { isVisibleInScene } from './resources';
 import { applyThemeScene, createScene, disposeScene, highlightRoomObject, replaceRoomModel, setWallCutaway } from './scene';
 import { createScreenPicker } from './screen-picking';
+import type { ShellDetails } from './shell-details';
 import { themeScene } from './theme-scene';
 import type { PanelContent } from './types';
 
@@ -54,6 +55,7 @@ interface RoomTestHook {
   effectState(): { active: string | null; presented: boolean };
   wallsHidden(): string[];
   ceilingRooms(): RoomId[];
+  walkDetails(): ReturnType<ShellDetails['visibleWalkDetails']>;
   cutawayDetails(): { decor: string[]; trimWalls: string[] };
   decorState(): Readonly<Record<string, 'glb' | 'placeholder'>>;
 }
@@ -983,6 +985,7 @@ export async function mountRoom(
         effectState: () => ({ active: effects?.active() ?? null, presented: selection?.presented === true }),
         wallsHidden: () => parts.walls.filter(({ mesh }) => !mesh.visible).map(({ id }) => id),
         ceilingRooms: () => parts.shell.visibleCeilingRooms(),
+        walkDetails: () => parts.shell.visibleWalkDetails(),
         cutawayDetails() {
           const visibleDecor: string[] = [];
           for (const [id, root] of decor.roots) {

@@ -3,18 +3,19 @@ import {
   MeshStandardMaterial, PerspectiveCamera, Raycaster, SRGBColorSpace, Vector3,
 } from 'three';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { FURNISHING } from '../../src/room/furnishing';
 import { doorPoint, HOUSE, HOUSE_DOOR_HEIGHT, type HouseDoor, type HouseRoom } from '../../src/room/house';
+import { isVisibleInScene } from '../../src/room/resources';
 import { applyThemeScene, createScene, disposeScene, setWallCutaway } from '../../src/room/scene';
 import { themeScene } from '../../src/room/theme-scene';
 import { eyeHeight, walkFov } from '../../src/room/walk';
+import { fullFurnishing } from './furnishing-fixture';
 
 const cleanups: Array<() => void> = [];
 const quality = { pixelRatioMax: 2, shadows: true };
 afterEach(() => cleanups.splice(0).reverse().forEach((dispose) => dispose()));
 
 function furnishedScene(options?: Partial<Parameters<typeof createScene>[0]>) {
-  const parts = createScene({ quality, theme: themeScene('dark'), ...options });
+  const parts = createScene({ quality, theme: themeScene('dark'), furnishing: fullFurnishing, ...options });
   parts.scene.updateMatrixWorld(true);
   cleanups.push(() => disposeScene(parts.scene));
   return parts;
@@ -256,18 +257,22 @@ describe('shell finishing', () => {
       scene.traverse((object) => { if (object instanceof Light) names.push(object.type); });
       return names;
     };
-    const noCeiling = furnishedScene({ furnishing: { ...FURNISHING, ceiling: false } });
-    const noGlow = furnishedScene({ furnishing: { ...FURNISHING, lightDecals: false } });
-    const bare = furnishedScene({ furnishing: { ...FURNISHING, ceiling: false, lightDecals: false } });
+    const noCeiling = furnishedScene({ furnishing: { ...fullFurnishing, ceiling: false } });
+    const noGlow = furnishedScene({ furnishing: { ...fullFurnishing, lightDecals: false } });
+    const bare = furnishedScene({ furnishing: { ...fullFurnishing, ceiling: false, lightDecals: false } });
     const full = furnishedScene();
     expect(lightNames(full)).toEqual(lightNames(bare));
     expect(full.shell.visibleCeilingRooms()).toEqual([]);
+    expect(full.shell.visibleWalkDetails()).toEqual({ ceilings: [], panels: [], floorGlows: [] });
     full.shell.setWalkVisible(true);
     noCeiling.shell.setWalkVisible(true);
     noGlow.shell.setWalkVisible(true);
     expect(full.shell.visibleCeilingRooms()).toEqual(roomIds);
+    expect(full.shell.visibleWalkDetails()).toEqual({ ceilings: roomIds, panels: roomIds, floorGlows: roomIds });
     expect(noCeiling.shell.visibleCeilingRooms()).toEqual([]);
+    expect(noCeiling.shell.visibleWalkDetails()).toEqual({ ceilings: [], panels: [], floorGlows: roomIds });
     expect(noGlow.shell.visibleCeilingRooms()).toEqual(roomIds);
+    expect(noGlow.shell.visibleWalkDetails()).toEqual({ ceilings: roomIds, panels: roomIds, floorGlows: [] });
     expect(noCeiling.scene.getObjectByName('room-ceilings')).toBeUndefined();
     expect(noGlow.scene.getObjectByName('room-floor-glows')).toBeUndefined();
     expect(noCeiling.scene.getObjectByName('room-floor-glows')?.visible).toBe(true);
@@ -282,6 +287,8 @@ describe('shell finishing', () => {
       expect(luminance(ceilingMaterial.color), id).toBeGreaterThan(luminance((full.rooms.get(id)!.material as MeshStandardMaterial).color));
       ceilingColors.add(ceilingMaterial.color.getHexString());
       const panel = meshAt(full.scene, `room-ceiling-panels-${id}`);
+      expect(isVisibleInScene(ceiling, full.scene), ceiling.name).toBe(true);
+      expect(isVisibleInScene(panel, full.scene), panel.name).toBe(true);
       expect(panel.geometry.groups.length, id).toBeGreaterThanOrEqual(2);
       expect(panel.geometry.groups.length, id).toBeLessThanOrEqual(4);
       const panelMaterial = panel.material as MeshStandardMaterial;
@@ -409,9 +416,8 @@ describe('shell finishing', () => {
   });
 
   it('supports switching the two trims and frames off independently', () => {
-    expect([...Object.values(FURNISHING.models), FURNISHING.ceiling, FURNISHING.lightDecals].every(Boolean)).toBe(true);
     for (const feature of ['baseboards', 'crownMolding', 'doorFrames'] as const) {
-      const { scene } = furnishedScene({ furnishing: { ...FURNISHING, [feature]: false } });
+      const { scene } = furnishedScene({ furnishing: { ...fullFurnishing, [feature]: false } });
       const hall = meshAt(scene, 'room-trim-hall');
       hall.geometry.computeBoundingBox();
       expect(hall.geometry.boundingBox!.min.y > 1, feature).toBe(feature === 'baseboards');

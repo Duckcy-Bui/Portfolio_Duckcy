@@ -14,6 +14,7 @@ export interface ShellDetails {
   setCutaway(hidden: ReadonlySet<string>): void;
   setWalkVisible(visible: boolean): void;
   visibleCeilingRooms(): RoomId[];
+  visibleWalkDetails(): { ceilings: RoomId[]; panels: RoomId[]; floorGlows: RoomId[] };
   visibleTrimWalls(): string[];
 }
 
@@ -368,6 +369,10 @@ export function createShellDetails({ scene, floors, walls, theme, furnishing, cr
   const trimLight = new Color('#d8cfc1');
   const ceilingLight = new Color('#c7c2b6');
   const tint = new Color();
+  const visibleRooms = (prefix: string) => HOUSE.rooms.filter(({ id }) => {
+    const mesh = scene.getObjectByName(`${prefix}-${id}`);
+    return mesh instanceof Mesh && isVisibleInScene(mesh, scene);
+  }).map(({ id }) => id);
   const shell: ShellDetails = {
     applyTheme(next) {
       const palette = next.shell;
@@ -427,7 +432,10 @@ export function createShellDetails({ scene, floors, walls, theme, furnishing, cr
       if (floorGlows) floorGlows.group.visible = visible;
     },
     visibleCeilingRooms() {
-      return ceilings?.group.visible && ceilings.group.parent === scene ? [...ceilings.materials.keys()] : [];
+      return visibleRooms('room-ceiling');
+    },
+    visibleWalkDetails() {
+      return { ceilings: visibleRooms('room-ceiling'), panels: visibleRooms('room-ceiling-panels'), floorGlows: visibleRooms('room-floor-glow') };
     },
     visibleTrimWalls() {
       return [...new Set(trims.flatMap((trim) => trim.visibleWalls()))];

@@ -1,4 +1,5 @@
 import { expect, test } from '@playwright/test';
+import { FURNISHING } from '../../src/room/furnishing';
 import { HOUSE } from '../../src/room/house';
 
 for (const query of ['', '?room-test', '?room-test=0', '?room-intro', '?room-test&room-intro']) {
@@ -96,7 +97,7 @@ test('software release keeps the room interactive without requesting GLBs', asyn
   const atBench = await pixels();
   expect(atBench === besideBench).toBe(false);
   await move('w', 600);
-  expect(await pixels() === atBench).toBe(true);
+  expect(await pixels() === atBench).toBe(FURNISHING.models['hall-bench']);
 
   await expect(progress).toBeHidden();
   await expect(progress).not.toHaveAttribute('aria-busy', 'true');

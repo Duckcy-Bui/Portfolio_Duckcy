@@ -1,9 +1,10 @@
 import AxeBuilder from '@axe-core/playwright';
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test, type Page, type Request } from '@playwright/test';
 import { Box3, PerspectiveCamera, Raycaster, Vector2, Vector3 } from 'three';
 import { overviewPose, type CameraPose } from '../../src/room/camera';
 import { buildRoomContent } from '../../src/room/content';
 import { DECOR_LAYOUT } from '../../src/room/decor-layout';
+import { FURNISHING } from '../../src/room/furnishing';
 import { HOUSE, objectRoom, roomOf, viewPoint } from '../../src/room/house';
 import { getObject, ROOM_OBJECTS } from '../../src/room/registry';
 import { eyeHeight } from '../../src/room/walk-math';
@@ -92,14 +93,26 @@ async function holdKey(page: Page, key: string, milliseconds: number) {
 }
 
 async function openFurnishedHouse(page: Page) {
-  await page.emulateMedia({ reducedMotion: 'reduce' });
-  await page.goto('/room/?room-test', { waitUntil: 'domcontentloaded', timeout: readyTimeout });
-  await expect(page.locator('#room-root')).toHaveAttribute('data-room-ready', 'true', { timeout: readyTimeout });
-  await expect.poll(() => page.evaluate(() => window.__room!.modelState()), { timeout: 60_000 })
-    .toEqual(Object.fromEntries(ROOM_OBJECTS.map(({ id }) => [id, 'glb'])));
-  // Cả bảy mẫu đã duyệt tạo đủ 13 placement trong bản hook.
-  await expect.poll(() => page.evaluate(() => window.__room!.decorState()), { timeout: 60_000 })
-    .toEqual(Object.fromEntries(DECOR_LAYOUT.map(({ id }) => [id, 'glb'])));
+  const placements = DECOR_LAYOUT.filter(({ model }) => FURNISHING.models[model]);
+  const enabledModels = [...new Set(placements.map(({ model }) => model))].sort();
+  const requested: string[] = [];
+  const onRequest = (request: Request) => {
+    const id = new URL(request.url()).pathname.match(/^\/_astro\/decor-([^/.]+)\.[^/.]+\.glb$/)?.[1];
+    if (id) requested.push(id);
+  };
+  page.on('request', onRequest);
+  try {
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    await page.goto('/room/?room-test', { waitUntil: 'domcontentloaded', timeout: readyTimeout });
+    await expect(page.locator('#room-root')).toHaveAttribute('data-room-ready', 'true', { timeout: readyTimeout });
+    await expect.poll(() => page.evaluate(() => window.__room!.modelState()), { timeout: 60_000 })
+      .toEqual(Object.fromEntries(ROOM_OBJECTS.map(({ id }) => [id, 'glb'])));
+    await expect.poll(() => page.evaluate(() => window.__room!.decorState()), { timeout: 60_000 })
+      .toEqual(Object.fromEntries(placements.map(({ id }) => [id, 'glb'])));
+    expect(requested.sort()).toEqual(enabledModels);
+  } finally {
+    page.off('request', onRequest);
+  }
 }
 
 test('furnished Walk crosses all four doors and returns to Hall', async ({ page }) => {
@@ -204,14 +217,17 @@ test('hides cutaway decor and trim and shows ceilings only once Walk lands', asy
   await openFurnishedHouse(page);
   const snapshot = () => page.evaluate(() => {
     const hook = window.__room!;
-    return { player: hook.player(), position: hook.cameraPose().position, ceilings: hook.ceilingRooms() };
+    return { player: hook.player(), position: hook.cameraPose().position, walkDetails: hook.walkDetails() };
   });
   const details = () => page.evaluate(() => window.__room!.cutawayDetails());
-  expect((await snapshot()).ceilings).toEqual([]);
+  const hiddenDetails = { ceilings: [], panels: [], floorGlows: [] };
+  expect((await snapshot()).walkDetails).toEqual(hiddenDetails);
   await chip(page, 'duckcy').click();
-  const beforeCutaway = await details();
-  expect(beforeCutaway.decor).toContain('duckcy-window-frame');
-  expect(beforeCutaway.trimWalls).toContain('duckcy-north');
+  const expectRestored = ({ decor, trimWalls }: Awaited<ReturnType<typeof details>>) => {
+    expect(decor.includes('duckcy-window-frame')).toBe(FURNISHING.models['window-frame']);
+    expect(trimWalls.includes('duckcy-north')).toBe(FURNISHING.baseboards || FURNISHING.crownMolding);
+  };
+  expectRestored(await details());
   const canvas = page.locator('#room-canvas');
   await canvas.scrollIntoViewIfNeeded();
   const { x, y, width, height } = (await canvas.boundingBox())!;
@@ -252,7 +268,7 @@ test('hides cutaway decor and trim and shows ceilings only once Walk lands', asy
   await expect(page.locator('#room-root')).toHaveClass(/room--walk/);
   const launch = await snapshot();
   expect(launch.player).toBeNull();
-  expect(launch.ceilings).toEqual([]);
+  expect(launch.walkDetails).toEqual(hiddenDetails);
   const waitFor = async (reached: (state: Awaited<ReturnType<typeof snapshot>>) => boolean) => {
     for (let elapsed = 0; elapsed <= 4_000; elapsed += 16) {
       const state = await snapshot();
@@ -262,15 +278,16 @@ test('hides cutaway decor and trim and shows ceilings only once Walk lands', asy
     throw new Error('Camera transition did not settle within 4 seconds.');
   };
   const rooms = HOUSE.rooms.map(({ id }) => id);
+  const ceilings = FURNISHING.ceiling ? rooms : [];
   let sawFlight = false;
-  await waitFor(({ player, ceilings, position }) => {
+  await waitFor(({ player, walkDetails, position }) => {
     if (player === null) {
       sawFlight ||= position.some((value, axis) => Math.abs(value - launch.position[axis]) > 1e-6);
-      expect(ceilings).toEqual([]);
+      expect(walkDetails).toEqual(hiddenDetails);
       return false;
     }
     expect(position).toEqual([player.x, eyeHeight, player.z]);
-    expect(ceilings).toEqual(rooms);
+    expect(walkDetails).toEqual({ ceilings, panels: ceilings, floorGlows: FURNISHING.lightDecals ? rooms : [] });
     return true;
   });
   expect(sawFlight).toBe(true);
@@ -279,15 +296,20 @@ test('hides cutaway decor and trim and shows ceilings only once Walk lands', asy
   await testInfo.attach('furnished-walk-ceilings', { body: await canvas.screenshot(), contentType: 'image/png' });
   await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1_000));
   await page.getByRole('button', { name: 'Overview', exact: true }).evaluate((button) => (button as HTMLButtonElement).click());
+  const departure = await snapshot();
+  expect(departure.player).toBeNull();
+  expect(departure.walkDetails).toEqual(hiddenDetails);
   const returnedPosition = overviewPose('duckcy').position;
-  await waitFor(({ player, ceilings, position }) => {
+  let sawAscent = false;
+  await waitFor(({ player, walkDetails, position }) => {
     if (player !== null) return false;
-    expect(ceilings).toEqual([]);
-    return position.every((value, axis) => Math.abs(value - returnedPosition[axis]) < 1e-6);
+    expect(walkDetails).toEqual(hiddenDetails);
+    if (position.every((value, axis) => Math.abs(value - returnedPosition[axis]) < 1e-6)) return true;
+    sawAscent ||= position.some((value, axis) => Math.abs(value - departure.position[axis]) > 1e-6);
+    return false;
   });
-  const restored = await details();
-  expect(restored.decor).toContain('duckcy-window-frame');
-  expect(restored.trimWalls).toContain('duckcy-north');
+  expect(sawAscent).toBe(true);
+  expectRestored(await details());
 });
 
 test('has no serious or critical Axe findings in furnished Overview, Walk and list', async ({ page }) => {
