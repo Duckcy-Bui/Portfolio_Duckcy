@@ -1,5 +1,5 @@
 import {
-  CanvasTexture, Color, DataTexture, DoubleSide, LinearFilter, Mesh, MeshBasicMaterial,
+  Box3, CanvasTexture, Color, DataTexture, DoubleSide, Light, LinearFilter, Mesh, MeshBasicMaterial,
   MeshStandardMaterial, Raycaster, SRGBColorSpace, Vector3,
 } from 'three';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -235,6 +235,95 @@ describe('shell finishing', () => {
     expect(context.createImageData).toHaveBeenCalledExactlyOnceWith(512, 512);
     expect(context.putImageData).toHaveBeenCalledExactlyOnceWith(image, 0, 0);
     expect(image.data[3]).toBe(255);
+  });
+
+  it('uses two to four emissive panels per room with independent ceiling and floor-glow switches', () => {
+    const roomIds = HOUSE.rooms.map(({ id }) => id);
+    const lightNames = ({ scene }: ReturnType<typeof furnishedScene>) => {
+      const names: string[] = [];
+      scene.traverse((object) => { if (object instanceof Light) names.push(object.type); });
+      return names;
+    };
+    const noCeiling = furnishedScene({ furnishing: { ...FURNISHING, ceiling: false } });
+    const noGlow = furnishedScene({ furnishing: { ...FURNISHING, lightDecals: false } });
+    const bare = furnishedScene({ furnishing: { ...FURNISHING, ceiling: false, lightDecals: false } });
+    const full = furnishedScene();
+    expect(lightNames(full)).toEqual(lightNames(bare));
+    expect(full.shell.visibleCeilingRooms()).toEqual([]);
+    full.shell.setWalkVisible(true);
+    noCeiling.shell.setWalkVisible(true);
+    noGlow.shell.setWalkVisible(true);
+    expect(full.shell.visibleCeilingRooms()).toEqual(roomIds);
+    expect(noCeiling.shell.visibleCeilingRooms()).toEqual([]);
+    expect(noGlow.shell.visibleCeilingRooms()).toEqual(roomIds);
+    expect(noCeiling.scene.getObjectByName('room-ceilings')).toBeUndefined();
+    expect(noGlow.scene.getObjectByName('room-floor-glows')).toBeUndefined();
+    expect(noCeiling.scene.getObjectByName('room-floor-glows')?.visible).toBe(true);
+    expect(noGlow.scene.getObjectByName('room-ceilings')?.visible).toBe(true);
+
+    const glowMaps = new Set();
+    const ceilingColors = new Set<string>();
+    for (const id of roomIds) {
+      const ceiling = meshAt(full.scene, `room-ceiling-${id}`);
+      expect(new Box3().setFromObject(ceiling).min.y).toBeCloseTo(HOUSE.height);
+      const ceilingMaterial = ceiling.material as MeshStandardMaterial;
+      expect(luminance(ceilingMaterial.color), id).toBeGreaterThan(luminance((full.rooms.get(id)!.material as MeshStandardMaterial).color));
+      ceilingColors.add(ceilingMaterial.color.getHexString());
+      const panel = meshAt(full.scene, `room-ceiling-panels-${id}`);
+      expect(panel.geometry.groups.length, id).toBeGreaterThanOrEqual(2);
+      expect(panel.geometry.groups.length, id).toBeLessThanOrEqual(4);
+      const panelMaterial = panel.material as MeshStandardMaterial;
+      expect(panelMaterial.emissiveIntensity).toBeGreaterThan(0);
+      expect(luminance(panelMaterial.emissive)).toBeGreaterThan(0);
+      const glow = meshAt(full.scene, `room-floor-glow-${id}`);
+      const glowMaterial = glow.material as MeshBasicMaterial;
+      glowMaps.add(glowMaterial.alphaMap);
+      const point = glow.getWorldPosition(new Vector3());
+      expect(point.y).toBeGreaterThan(0);
+      expect(point.y).toBeLessThan(0.01);
+      const down = new Raycaster(point.clone().setY(1.55), new Vector3(0, -1, 0));
+      expect(down.intersectObjects([glow, full.rooms.get(id)!])[0]?.object).toBe(full.rooms.get(id));
+      const centre = new Box3().setFromObject(panel).getCenter(new Vector3());
+      const up = new Raycaster(centre.setY(1.55), new Vector3(0, 1, 0));
+      expect(up.intersectObjects([ceiling, panel])).toHaveLength(0);
+    }
+    expect(ceilingColors.size).toBe(5);
+    expect(new Set([...full.rooms.values()].map(({ material }) => (material as MeshStandardMaterial).color.getHexString())).size).toBe(5);
+    expect(glowMaps.size).toBe(1);
+    const gradient = [...glowMaps][0] as DataTexture;
+    expect(gradient).toBeInstanceOf(DataTexture);
+    const { data, width, height } = gradient.image;
+    expect(data[1]).toBe(0);
+    expect(data[((height >> 1) * width + (width >> 1)) * 4 + 1]).toBeGreaterThan(240);
+    const panel = meshAt(full.scene, 'room-ceiling-panels-hall').material as MeshStandardMaterial;
+    const glow = meshAt(full.scene, 'room-floor-glow-hall').material as MeshBasicMaterial;
+    const darkPanel = panel.emissiveIntensity;
+    const darkGlow = glow.opacity;
+    applyThemeScene(full, themeScene('light'));
+    expect(panel.emissiveIntensity).toBeLessThan(darkPanel);
+    expect(glow.opacity).toBeLessThan(darkGlow);
+    applyThemeScene(full, themeScene('dark'));
+    expect(panel.emissiveIntensity).toBe(darkPanel);
+    expect(glow.opacity).toBe(darkGlow);
+  });
+
+  it('disposes overhead resources and the shared floor glow once even when hidden', () => {
+    const { scene } = furnishedScene();
+    const resources = new Set();
+    for (const name of ['room-ceilings', 'room-floor-glows']) {
+      const group = scene.getObjectByName(name)!;
+      expect(group.visible).toBe(false);
+      group.traverse((object) => {
+        if (!(object instanceof Mesh)) return;
+        resources.add(object.geometry);
+        resources.add(object.material);
+        if (object.material instanceof MeshBasicMaterial && object.material.alphaMap) resources.add(object.material.alphaMap);
+      });
+    }
+    expect(resources.size).toBeGreaterThan(0);
+    const disposals = [...resources].map((resource) => vi.spyOn(resource as { dispose(): void }, 'dispose'));
+    disposeScene(scene);
+    for (const dispose of disposals) expect(dispose).toHaveBeenCalledTimes(1);
   });
 
   it('supports switching the two trims and frames off independently', () => {

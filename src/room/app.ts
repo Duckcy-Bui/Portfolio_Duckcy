@@ -109,7 +109,7 @@ export async function mountRoom(
 
     const currentTheme = () => themeScene(doc.documentElement.dataset.theme ?? 'dark');
     const initialTheme = currentTheme();
-    const parts = createScene({ quality, theme: initialTheme });
+    const parts = createScene({ quality, theme: initialTheme, createCanvas: () => doc.createElement('canvas') });
     const { camera, scene } = parts;
     cleanups.push(() => disposeScene(scene));
     const doorMaterial = new MeshStandardMaterial({ color: initialTheme.windowGlow, roughness: 0.88 });
@@ -720,9 +720,11 @@ export async function mountRoom(
         animateMode(new Vector3(point.x, walkModule!.eyeHeight, point.z), rotation, mode, () => {
           controller.enter(point);
           controller.setInputEnabled(!paused() && !ui.hasSelection());
+          parts.shell.setWalkVisible(true);
         });
       },
       onExit(mode) {
+        parts.shell.setWalkVisible(false);
         modeFlight = undefined;
         if (mode === 'overview') {
           if (!disposed) {

@@ -359,6 +359,64 @@ describe('mountRoom', () => {
     expect(camera.position.toArray()).toEqual([point.x, 1.55, point.z]);
   });
 
+  it('keeps overhead hidden during both flights and settles immediately on reduced motion', async () => {
+    const { advance } = fakeFrames();
+    history.replaceState(null, '', '/room/?room-test');
+    const { enter } = addWalkControls();
+    const build = vi.spyOn(roomScene, 'createScene');
+    const mounted = await mountRoom(root, {}, undefined, true, async () => walkModule);
+    cleanups.push(mounted.dispose);
+    const { camera, scene, shell } = build.mock.results[0].value!;
+    const hook = window.__room!;
+    const roomIds = HOUSE.rooms.map(({ id }) => id);
+    const stage = canvas.parentElement!;
+    const expectVisible = (visible: boolean) => {
+      expect(shell.visibleCeilingRooms()).toEqual(visible ? roomIds : []);
+      expect(scene.getObjectByName('room-floor-glows')?.visible).toBe(visible);
+    };
+    const beginWalk = async () => {
+      enter.click();
+      await vi.waitFor(() => expect(root.classList.contains('room--walk')).toBe(true));
+      advance(450);
+      expect(hook.player()).toBeNull();
+      expectVisible(false);
+    };
+
+    expectVisible(false);
+    await beginWalk();
+    advance(500);
+    expect(camera.position.y).toBe(walkModule.eyeHeight);
+    expectVisible(true);
+    expect(pressKey('Escape', stage)).toBe(true);
+    expect(hook.mode()).toBe('overview');
+    expect(camera.position.y).toBe(walkModule.eyeHeight);
+    expectVisible(false);
+    advance(450);
+    expectVisible(false);
+    advance(500);
+
+    await beginWalk();
+    expect(pressKey('Escape', stage)).toBe(true);
+    expectVisible(false);
+    advance(1000);
+    expect(hook.mode()).toBe('overview');
+    expectVisible(false);
+
+    await beginWalk();
+    document.documentElement.dataset.motionPreference = 'paused';
+    await vi.waitFor(() => expect(hook.player()).toEqual(HOUSE.spawn));
+    expect(camera.position.y).toBe(walkModule.eyeHeight);
+    expectVisible(true);
+    expect(pressKey('Escape', stage)).toBe(true);
+    expect(camera.position.y).toBeGreaterThan(HOUSE.height);
+    expectVisible(false);
+    enter.click();
+    await vi.waitFor(() => expect(hook.player()).toEqual(HOUSE.spawn));
+    expectVisible(true);
+    mounted.dispose();
+    expect(shell.visibleCeilingRooms()).toEqual([]);
+  });
+
   it('interpolates fov and zoom on both mode flights', async () => {
     const { advance } = fakeFrames();
     sizeCanvas(1200, 720);

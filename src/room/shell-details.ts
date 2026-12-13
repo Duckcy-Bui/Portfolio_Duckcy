@@ -1,7 +1,7 @@
 import {
   BoxGeometry, CanvasTexture, Color, DataTexture, DynamicDrawUsage, Float32BufferAttribute,
-  LinearFilter, Mesh, MeshStandardMaterial, SRGBColorSpace,
-  type BufferGeometry, type Scene,
+  Group, LinearFilter, Matrix4, Mesh, MeshBasicMaterial, MeshStandardMaterial, PlaneGeometry,
+  SRGBColorSpace, type BufferGeometry, type Material, type Scene,
 } from 'three';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import type { FurnishingOptions } from './furnishing';
@@ -11,6 +11,8 @@ import { ROOM_FINISHES, type ThemeScene } from './theme-scene';
 export interface ShellDetails {
   applyTheme(theme: ThemeScene): void;
   setCutaway(hidden: ReadonlySet<string>): void;
+  setWalkVisible(visible: boolean): void;
+  visibleCeilingRooms(): RoomId[];
 }
 
 interface ShellOptions {
@@ -128,13 +130,13 @@ function box(rect: Rect, bottom: number, top: number) {
     .translate((minX + maxX) / 2, (top + bottom) / 2, (minZ + maxZ) / 2);
 }
 
-function mergeBoxes(boxes: BoxGeometry[]) {
+function mergePieces(pieces: BufferGeometry[], groups = false) {
   try {
-    const merged = mergeGeometries(boxes);
+    const merged = mergeGeometries(pieces, groups);
     if (!merged) throw new Error('Cannot merge room finishing geometry.');
     return merged;
   } finally {
-    for (const piece of boxes) piece.dispose();
+    for (const piece of pieces) piece.dispose();
   }
 }
 
@@ -185,7 +187,7 @@ function makeTrim(room: HouseRoom, scene: Scene, { baseboards, crownMolding }: F
     }
     ranges.push({ id: wall.id, start, end });
   }
-  const geometry = mergeBoxes(pieces);
+  const geometry = mergePieces(pieces);
   const index = geometry.getIndex()!.setUsage(DynamicDrawUsage);
   const source = index.array.slice();
   geometry.setDrawRange(0, index.count);
@@ -230,7 +232,7 @@ function addDoorFrames(walls: ReadonlyMap<string, Mesh>) {
     const frameRect = (min: number, max: number): Rect => alongX
       ? { minX: min, maxX: max, minZ: opening.minZ - depth, maxZ: opening.maxZ + depth }
       : { minX: opening.minX - depth, maxX: opening.maxX + depth, minZ: min, maxZ: max };
-    const geometry = mergeBoxes([
+    const geometry = mergePieces([
       box(frameRect(start - rim, start), 0, HOUSE_DOOR_HEIGHT),
       box(frameRect(end, end + rim), 0, HOUSE_DOOR_HEIGHT),
       box(frameRect(start - rim, end + rim), HOUSE_DOOR_HEIGHT, HOUSE_DOOR_HEIGHT + rim),
@@ -243,6 +245,70 @@ function addDoorFrames(walls: ReadonlyMap<string, Mesh>) {
     walls.get(door.wallId)!.add(frame);
   }
   return material;
+}
+
+function walkLayer(scene: Scene, name: string) {
+  const group = new Group();
+  group.name = name;
+  group.visible = false;
+  scene.add(group);
+  return group;
+}
+
+function roomLightPosition({ id, bounds }: HouseRoom): [number, number] {
+  // Phòng Duckcy đặt vệt sáng về phía cửa để tâm vệt nằm ngoài thảm.
+  return [(bounds.minX + bounds.maxX) / 2, (bounds.minZ + bounds.maxZ) / 2 + (id === 'duckcy' ? 1.25 : 0)];
+}
+
+function walkDetail(group: Group, name: string, geometry: BufferGeometry, material: Material, x: number, y: number, z: number) {
+  const mesh = new Mesh(geometry, material);
+  mesh.name = name;
+  mesh.position.set(x, y, z);
+  mesh.raycast = () => {};
+  group.add(mesh);
+}
+
+function addCeilings(scene: Scene) {
+  const group = walkLayer(scene, 'room-ceilings');
+  const materials = new Map<RoomId, MeshStandardMaterial>();
+  const panels = new MeshStandardMaterial({ roughness: 0.85 });
+  const panelGeometry = mergePieces([-0.8, 0.8].map((x) => new PlaneGeometry(0.84, 0.48)
+    .rotateX(Math.PI / 2).applyMatrix4(new Matrix4().makeTranslation(x, 0, 0))), true);
+  for (const room of HOUSE.rooms) {
+    const { id, bounds: { minX, minZ, maxX, maxZ } } = room;
+    const material = new MeshStandardMaterial({ roughness: 0.96, emissive: '#e9e2d6' });
+    materials.set(id, material);
+    const geometry = new PlaneGeometry(maxX - minX, maxZ - minZ).rotateX(Math.PI / 2);
+    walkDetail(group, `room-ceiling-${id}`, geometry, material, (minX + maxX) / 2, HOUSE.height, (minZ + maxZ) / 2);
+    const [x, z] = roomLightPosition(room);
+    walkDetail(group, `room-ceiling-panels-${id}`, panelGeometry, panels, x, HOUSE.height - 0.012, z);
+  }
+  return { group, materials, panels };
+}
+
+function addFloorGlows(scene: Scene) {
+  const size = 64;
+  const pixels = new Uint8Array(size * size * 4);
+  for (let row = 0; row < size; row++) {
+    const z = (row + 0.5) * 2 / size - 1;
+    for (let column = 0; column < size; column++) {
+      const x = (column + 0.5) * 2 / size - 1;
+      const index = (row * size + column) * 4;
+      // alphaMap của Three.js đọc kênh xanh lá.
+      pixels[index + 1] = Math.round(255 * Math.max(0, 1 - x * x - z * z) ** 2);
+    }
+  }
+  const alphaMap = new DataTexture(pixels, size, size);
+  alphaMap.magFilter = alphaMap.minFilter = LinearFilter;
+  alphaMap.needsUpdate = true;
+  const material = new MeshBasicMaterial({ alphaMap, transparent: true, depthWrite: false });
+  const group = walkLayer(scene, 'room-floor-glows');
+  const geometry = new PlaneGeometry(2.2, 2.2).rotateX(-Math.PI / 2);
+  for (const room of HOUSE.rooms) {
+    const [x, z] = roomLightPosition(room);
+    walkDetail(group, `room-floor-glow-${room.id}`, geometry, material, x, 0.004, z);
+  }
+  return { group, material };
 }
 
 function finishSurface(mesh: Mesh | undefined, id: string) {
@@ -273,10 +339,13 @@ export function createShellDetails({ scene, floors, walls, theme, furnishing, cr
     ? HOUSE.rooms.map((room) => ({ ...makeTrim(room, scene, furnishing), id: room.id }))
     : [];
   const frames = furnishing.doorFrames ? addDoorFrames(walls) : undefined;
+  const ceilings = furnishing.ceiling ? addCeilings(scene) : undefined;
+  const floorGlows = furnishing.lightDecals ? addFloorGlows(scene) : undefined;
   const wallColors = new Map(HOUSE.rooms.map(({ id }) => [id, new Color()]));
   const floorColor = new Color();
   const wallColor = new Color();
   const trimLight = new Color('#d8cfc1');
+  const ceilingLight = new Color('#c7c2b6');
   const tint = new Color();
   const shell: ShellDetails = {
     applyTheme(next) {
@@ -311,10 +380,33 @@ export function createShellDetails({ scene, floors, walls, theme, furnishing, cr
         if (palette) material.color.copy(paint).lerp(trimLight, 0.16);
         else material.color.copy(wallColor).lerp(floorColor, 0.5).multiply(paint);
       }
-      frames?.color.set(next.wall).lerp(tint.set(next.windowGlow), 0.32);
+      const accent = tint.set(next.windowGlow);
+      frames?.color.set(next.wall).lerp(accent, 0.32);
+      if (ceilings) {
+        for (const [id, material] of ceilings.materials) {
+          material.color.copy(wallColors.get(id)!);
+          if (!palette) material.color.multiply(wallColor);
+          material.color.lerp(ceilingLight, 0.45);
+          material.emissiveIntensity = palette ? 0.08 : 0.025;
+        }
+        ceilings.panels.color.set('#d7d0c6').lerp(accent, 0.12);
+        ceilings.panels.emissive.set('#fff4df').lerp(accent, 0.1);
+        ceilings.panels.emissiveIntensity = palette ? 0.64 : 0.32;
+      }
+      if (floorGlows) {
+        floorGlows.material.color.set('#fff0d1').lerp(accent, 0.18);
+        floorGlows.material.opacity = palette ? 0.22 : 0.075;
+      }
     },
     setCutaway(hidden) {
       for (const trim of trims) trim.setCutaway(hidden);
+    },
+    setWalkVisible(visible) {
+      if (ceilings) ceilings.group.visible = visible;
+      if (floorGlows) floorGlows.group.visible = visible;
+    },
+    visibleCeilingRooms() {
+      return ceilings?.group.visible && ceilings.group.parent === scene ? [...ceilings.materials.keys()] : [];
     },
   };
   shell.applyTheme(theme);
