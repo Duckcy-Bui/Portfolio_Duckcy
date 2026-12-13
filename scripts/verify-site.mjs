@@ -9,7 +9,7 @@ import { profile } from '../src/data/portfolio.ts';
 import { checkDecorGlb, checkReleaseGlb, measureGlb, readGlb } from './room-assets.mjs';
 import { MAX_ROOM_GLB_BYTES } from '../src/room/asset-limits.ts';
 import { isDecorModelId } from '../src/room/decor-layout.ts';
-import { decorTriangleBudget, documentStrings, findPrivate, glbBudget, gzipBytes, inlineScripts, jsReach, jsonStrings, staticJavaScriptStrings, redactDiagnostic, redactReport, ROOM_ROUTE, roomOnlyFiles, SITE_ORIGIN } from './room-checks.mjs';
+import { decorTriangleBudget, documentStrings, findPrivate, glbBudget, gzipBytes, inlineScripts, jsReach, jsonStrings, jsonTokenStrings, staticJavaScriptStrings, redactDiagnostic, redactReport, ROOM_ROUTE, roomOnlyFiles, SITE_ORIGIN } from './room-checks.mjs';
 
 export { SITE_ORIGIN };
 export const REQUIRED_ROUTES = Object.freeze([
@@ -160,10 +160,12 @@ async function runVerification({ directory = 'dist', output = 'artifacts/site-ve
         }
       } else if (/\.glb$/i.test(path)) {
         const filename = basename(path);
-        const isDecor = /^decor-/i.test(filename);
+        const inDecorDirectory = /(?:^|\/)models\/decor\//.test(path);
+        const isDecor = inDecorDirectory || /^decor-/i.test(filename);
         let newDecorId;
         if (isDecor) {
-          const id = filename.match(/^decor-([a-z0-9-]+)(?:\.[\w-]+)?\.glb$/)?.[1];
+          const namePattern = inDecorDirectory ? /^decor-([a-z0-9-]+)\.glb$/ : /^decor-([a-z0-9-]+)(?:\.[\w-]+)?\.glb$/;
+          const id = filename.match(namePattern)?.[1];
           if (!id || !isDecorModelId(id)) fail(ROOM_ROUTE, 'Unknown decor model filename: ' + path);
           else if (decorIds.has(id)) fail(ROOM_ROUTE, 'Duplicate decor model id ' + id + ': ' + path);
           else {
@@ -184,7 +186,7 @@ async function runVerification({ directory = 'dist', output = 'artifacts/site-ve
             if (bytes > MAX_ROOM_GLB_BYTES) continue;
           }
           const glb = readGlb(source);
-          for (const value of jsonStrings(glb.json)) privateTexts.push(value);
+          for (const value of jsonTokenStrings(glb.jsonSource)) privateTexts.push(value);
           if (!isDecor) {
             for (const problem of checkReleaseGlb(glb)) fail(ROOM_ROUTE, problem + ' ' + path);
           } else if (newDecorId) {

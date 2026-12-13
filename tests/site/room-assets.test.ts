@@ -248,11 +248,14 @@ describe('room-assets CLI', () => {
   });
 
   it('allows an alias into the decor group and rejects source identity and symlinks out', () => {
-    fakeProject(({ run, raw, outside, decor, source, optimized }) => {
+    fakeProject(({ cli, run, raw, outside, decor, source, optimized }) => {
       const input = join(raw, 'duck.glb');
       const alias = join(outside, 'decor');
       symlinkSync(decor, alias, 'dir');
       const allowed = join(alias, 'decor-planter.glb');
+      const dryRun = cli(input, '--out', allowed, '--dry-run');
+      expect(dryRun.status).toBe(0);
+      expect(dryRun.output).toContain('--texture-size 512');
       expect(run(input, allowed).status).toBe(0);
       expect(readFileSync(allowed)).toEqual(optimized);
       expect(run(allowed, join(decor, 'decor-planter.glb')).status).toBe(1);
@@ -269,6 +272,56 @@ describe('room-assets CLI', () => {
       symlinkSync(outside, decor, 'dir');
       expect(run(input, join(decor, 'decor-planter.glb')).status).toBe(1);
       expect(readFileSync(target)).toEqual(source);
+    });
+  });
+
+  it.each(['optimize', 'dry-run'] as const)('rejects a decor directory symlink into the interactive group on %s', (mode) => {
+    fakeProject(({ cli, raw, models, decor, source }) => {
+      renameSync(decor, decor + '-original');
+      symlinkSync(models, decor, 'dir');
+      const existing = join(models, 'duck.glb');
+      writeFileSync(existing, source);
+      const flags = mode === 'dry-run' ? ['--dry-run'] : [];
+      const result = cli(join(raw, 'duck.glb'), '--out', join(decor, 'duck.glb'), ...flags);
+      expect(result.status).toBe(1);
+      expect(result.output).toMatch(/models group.*symlink/i);
+      expect(readFileSync(existing)).toEqual(source);
+    });
+  });
+
+  it.each(['optimize', 'dry-run'] as const)('rejects an interactive directory symlink into the decor group on %s', (mode) => {
+    fakeProject(({ cli, raw, models, decor, outside, source }) => {
+      const actualDecor = join(outside, 'decor');
+      renameSync(decor, actualDecor);
+      renameSync(models, models + '-original');
+      symlinkSync(actualDecor, models, 'dir');
+      const existing = join(actualDecor, 'decor-planter.glb');
+      writeFileSync(existing, source);
+      const flags = mode === 'dry-run' ? ['--dry-run'] : [];
+      const result = cli(join(raw, 'duck.glb'), '--out', join(models, 'decor-planter.glb'), ...flags);
+      expect(result.status).toBe(1);
+      expect(result.output).toMatch(/models group.*symlink/i);
+      expect(readFileSync(existing)).toEqual(source);
+    });
+  });
+
+  it.each(['optimize', 'dry-run'] as const)('rejects decor input into the interactive registry on %s', (mode) => {
+    fakeProject(({ cli, raw, models, decor, source }) => {
+      const input = join(decor, 'decor-planter.glb');
+      const alias = join(raw, 'unclassified-export.glb');
+      const plainId = join(raw, 'planter.glb');
+      const existing = join(models, 'duck.glb');
+      writeFileSync(input, source);
+      writeFileSync(plainId, source);
+      writeFileSync(existing, source);
+      symlinkSync(input, alias);
+      const flags = mode === 'dry-run' ? ['--dry-run'] : [];
+      for (const candidate of [input, alias, plainId]) {
+        const result = cli(candidate, '--out', existing, ...flags);
+        expect.soft(result.status).toBe(1);
+        expect.soft(result.output).toMatch(/decor input.*interactive/i);
+      }
+      expect(readFileSync(existing)).toEqual(source);
     });
   });
 

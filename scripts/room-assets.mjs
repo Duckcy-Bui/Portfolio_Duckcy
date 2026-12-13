@@ -25,6 +25,7 @@ export function readGlb(bytes) {
     throw new Error('Invalid GLB 2.0 header.');
   }
   let json;
+  let jsonSource;
   let bin;
   for (let offset = 12; offset < bytes.length;) {
     if (offset + 8 > bytes.length) throw new Error('Truncated GLB chunk header.');
@@ -35,7 +36,8 @@ export function readGlb(bytes) {
     if (length % 4 !== 0 || end > bytes.length) throw new Error('Invalid GLB chunk length.');
     if (type === JSON_CHUNK) {
       if (offset !== 12) throw new Error('GLB contains more than one JSON chunk.');
-      try { json = JSON.parse(bytes.toString('utf8', start, end)); }
+      jsonSource = bytes.toString('utf8', start, end);
+      try { json = JSON.parse(jsonSource); }
       catch { throw new Error('Invalid GLB JSON chunk.'); }
     }
     if (type === BIN_CHUNK) {
@@ -45,7 +47,7 @@ export function readGlb(bytes) {
     offset = end;
   }
   if (!json || typeof json !== 'object' || Array.isArray(json)) throw new Error('Invalid GLB JSON object.');
-  return { json, bin };
+  return { json, bin, jsonSource };
 }
 
 function triangleCount({ meshes = [], accessors = [], nodes = [] }, countInstances) {
@@ -226,6 +228,12 @@ function optimizeArgs(input, output, textureLimit) {
     '--compress', 'meshopt', '--texture-compress', 'webp', '--texture-size', String(textureLimit)];
 }
 
+function isDecorInput(file, decorDirectory) {
+  const extension = extname(file);
+  return dirname(file) === decorDirectory || (extension.toLowerCase() === '.glb'
+    && isDecorModelId(basename(file, extension).replace(/^decor-/i, '')));
+}
+
 async function main(args) {
   const usage = 'Usage: node scripts/room-assets.mjs <input.glb> [--out src/room/models/<id>.glb | --out src/room/models/decor/decor-<id>.glb] [--dry-run]';
   let options;
@@ -240,10 +248,14 @@ async function main(args) {
   }
   const input = resolve(positionals[0]);
   const models = join(realpathSync(fileURLToPath(new URL('../src/room', import.meta.url))), 'models');
+  const decorDirectory = join(models, 'decor');
+  if ([models, decorDirectory].some((path) => lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink())) {
+    throw new Error('A standard models group directory is a symlink.');
+  }
   const filename = basename(values.out ?? input);
   const requestedOutput = values.out === undefined ? join(models, filename) : resolve(values.out);
   const directory = realpathSync(dirname(requestedOutput));
-  const decor = directory === join(models, 'decor') && values.out !== undefined;
+  const decor = directory === decorDirectory && values.out !== undefined;
   if (decor) {
     const id = filename.match(/^decor-(.+)\.glb$/)?.[1];
     if (!id || !isDecorModelId(id)) throw new Error('Decor output must be named decor-<decor registry id>.glb.');
@@ -258,6 +270,9 @@ async function main(args) {
     throw new Error('Output symlink must stay in its models directory.');
   }
   const sourceStat = statSync(input, { bigint: true, throwIfNoEntry: false });
+  if (!decor && (isDecorInput(input, decorDirectory) || (sourceStat && isDecorInput(realpathSync(input), decorDirectory)))) {
+    throw new Error('Decor input requires a decor output outside the interactive registry.');
+  }
   const outputStat = statSync(output, { bigint: true, throwIfNoEntry: false });
   if (output === input || (sourceStat && outputStat && sourceStat.dev === outputStat.dev && sourceStat.ino === outputStat.ino)) {
     throw new Error('Input and output must be different files.');

@@ -235,6 +235,35 @@ export function jsonStrings(value) {
   return strings;
 }
 
+// Quét trên JSON đã xác thực cú pháp để giữ các thành viên có khóa trùng nhau.
+export function jsonTokenStrings(source) {
+  const strings = [];
+  const tokenStart = /["\d-]/g;
+  const stringBoundary = /["\\]/g;
+  const numberToken = /-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/y;
+  for (let start; (start = tokenStart.exec(source));) {
+    if (start[0] === '"') {
+      stringBoundary.lastIndex = tokenStart.lastIndex;
+      let boundary = stringBoundary.exec(source);
+      while (boundary?.[0] === '\\') {
+        stringBoundary.lastIndex++;
+        boundary = stringBoundary.exec(source);
+      }
+      if (!boundary) throw new Error('Invalid JSON string token.');
+      tokenStart.lastIndex = stringBoundary.lastIndex;
+      strings.push(JSON.parse(source.slice(start.index, tokenStart.lastIndex)));
+    } else {
+      numberToken.lastIndex = start.index;
+      const token = numberToken.exec(source);
+      if (!token) throw new Error('Invalid JSON number token.');
+      tokenStart.lastIndex = numberToken.lastIndex;
+      const value = Number(token[0]);
+      if (Number.isFinite(value)) strings.push(String(value));
+    }
+  }
+  return strings;
+}
+
 export function staticJavaScriptStrings(source) {
   const parsed = ts.createSourceFile('inspection.js', source, ts.ScriptTarget.Latest, false, ts.ScriptKind.JS);
   const strings = [];

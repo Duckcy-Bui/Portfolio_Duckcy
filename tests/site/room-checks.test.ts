@@ -522,6 +522,57 @@ it('rejects unknown decor basenames and duplicate ids across differently named f
   expect(duplicate.failures).toEqual([{ page: roomRoute, message: expect.stringMatching(/duplicate decor.*planter/i) }]);
 });
 
+it.each(['planter.glb', 'decor-unknown.glb', 'decor-planter.Hash.glb'])('requires the exact decor basename under models/decor for %s', async (filename) => {
+  vi.spyOn(console, 'error').mockImplementation(() => {});
+  const path = `room/models/decor/${filename}`;
+  const report = await verifySite(await fixture({ [path]: glbWithTriangles(1_001) }));
+  expect(report.passed).toBe(false);
+  expect(report.failures).toEqual([
+    { page: roomRoute, message: 'Unknown decor model filename: ' + path },
+    { page: roomRoute, message: 'Triangle count 1001 exceeds 1000. ' + path },
+  ]);
+});
+
+it('accepts a registry decor basename under models/decor and a hashed basename in the flat build', async () => {
+  const report = await verifySite(await fixture({
+    'room/models/decor/decor-planter.glb': roomGlb(),
+    '_astro/decor-wall-shelf.Hash_12.glb': roomGlb(),
+  }));
+  expect(report.passed).toBe(true);
+});
+
+function glbWithExtrasTokens(members: string) {
+  const json = `{"asset":{"version":"2.0","extras":{${members}}}}`;
+  const jsonBytes = Math.ceil(Buffer.byteLength(json) / 4) * 4;
+  const bytes = Buffer.alloc(20 + jsonBytes, 0x20);
+  bytes.write('glTF', 0);
+  bytes.writeUInt32LE(2, 4);
+  bytes.writeUInt32LE(bytes.length, 8);
+  bytes.writeUInt32LE(jsonBytes, 12);
+  bytes.write('JSON', 16);
+  bytes.write(json, 20);
+  return bytes;
+}
+
+it.each([
+  ['decor', '_astro/decor-planter.Hash.glb', 'first'],
+  ['decor', '_astro/decor-planter.Hash.glb', 'last'],
+  ['interactive', '_astro/duck.Hash.glb', 'first'],
+  ['interactive', '_astro/duck.Hash.glb', 'last'],
+] as const)('scans %s GLB duplicate members at %s with the private number %s', async (_kind, path, order) => {
+  const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+  const logs = vi.spyOn(console, 'log').mockImplementation(() => {});
+  const members = [`"label":${profile.telephone}`, String.raw`"\u006cabel":"safe \" text"`];
+  if (order === 'last') members.reverse();
+  const options = await fixture({ [path]: glbWithExtrasTokens(members.join(',')) });
+  const report = await verifySite(options);
+  expect(report.passed).toBe(false);
+  expect(report.failures).toEqual([{ page: roomRoute, message: 'Private profile field: telephone' }]);
+  expect(errors.mock.calls).toEqual([[roomRoute + ': Private profile field: telephone']]);
+  const outputs = [JSON.stringify(report), await readFile(options.output, 'utf8'), JSON.stringify(errors.mock.calls), JSON.stringify(logs.mock.calls)];
+  expect(outputs.some((output) => containsPrivateOutput(output, [profile.telephone]))).toBe(false);
+});
+
 it.each([
   ['numeric value', { count: Number(profile.telephone) }],
   ['key name', { [profile.telephone]: true }],
