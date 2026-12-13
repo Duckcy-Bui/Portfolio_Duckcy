@@ -1,4 +1,5 @@
 import { Raycaster, SkinnedMesh, Vector2, Vector3, type Object3D, type OrthographicCamera, type PerspectiveCamera } from 'three';
+import { createTapClickGuard } from './tap-click';
 
 export type PickingCamera = PerspectiveCamera | OrthographicCamera;
 
@@ -69,6 +70,7 @@ interface PickerOptions {
 }
 
 export function createPicker({ canvas, camera, roots, hitTest, canPick = () => true, onHover, onSelect, onMiss, raycast }: PickerOptions): { dispose(): void } {
+  const tapClick = createTapClickGuard(canvas.ownerDocument);
   const firstHit = hitTest ?? createRoomHitTest(camera, roots);
   const pick = (event: PointerEvent) => {
     if (!raycast) return firstHit(canvas.getBoundingClientRect(), event.clientX, event.clientY);
@@ -109,7 +111,10 @@ export function createPicker({ canvas, camera, roots, hitTest, canPick = () => t
     down = undefined;
     if (!onlyPointer || event.timeStamp - start.timeStamp > 250 || distance(start, event) > 5 || !canPick(event)) return;
     const id = pick(event);
-    if (id !== null) onSelect(id);
+    if (id !== null) {
+      tapClick.arm(event);
+      onSelect(id);
+    }
     else onMiss?.();
   };
   const onCancel = (event: PointerEvent) => {
@@ -135,6 +140,7 @@ export function createPicker({ canvas, camera, roots, hitTest, canPick = () => t
   canvas.addEventListener('webglcontextlost', onContextLost);
   return {
     dispose() {
+      tapClick.dispose();
       canvas.removeEventListener('pointerdown', onDown);
       canvas.removeEventListener('pointermove', onMove);
       canvas.removeEventListener('pointerup', onUp);

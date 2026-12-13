@@ -6,6 +6,7 @@ import { buildRoomContent } from '../../src/room/content';
 import { DECOR_LAYOUT } from '../../src/room/decor-layout';
 import { HOUSE, objectRoom, roomOf, viewPoint } from '../../src/room/house';
 import { getObject, ROOM_OBJECTS } from '../../src/room/registry';
+import { eyeHeight } from '../../src/room/walk-math';
 
 test.use({
   launchOptions: {
@@ -103,28 +104,42 @@ async function openFurnishedHouse(page: Page) {
 
 test('furnished Walk crosses all four doors and returns to Hall', async ({ page }) => {
   test.setTimeout(120_000);
+  await page.clock.install();
   await openFurnishedHouse(page);
-  await pauseClock(page);
+  await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1_000));
   await page.evaluate(() => window.__room!.setMode('walk'));
   const routes = [
-    { room: 'duckcy', out: 'w', back: 's', ms: 2_250 },
-    { room: 'skills', out: 'd', back: 'a', ms: 2_450 },
-    { room: 'projects', out: 's', back: 'w', ms: 1_920 },
-    { room: 'experience', out: 'a', back: 'd', ms: 2_450 },
+    { room: 'duckcy', out: 'w', back: 's' },
+    { room: 'skills', out: 'd', back: 'a' },
+    { room: 'projects', out: 's', back: 'w' },
+    { room: 'experience', out: 'a', back: 'd' },
   ];
+  async function moveUntil(key: string, destination: string, reached: (position: NonNullable<Awaited<ReturnType<typeof player>>>) => boolean) {
+    await page.keyboard.down(key);
+    try {
+      for (let elapsed = 0; elapsed < 8_000; elapsed += 80) {
+        await page.clock.runFor(80);
+        const position = await player(page);
+        if (position && reached(position)) return;
+      }
+      throw new Error(`Walk did not reach ${destination} within 8 seconds using ${key}.`);
+    } finally {
+      await page.keyboard.up(key);
+    }
+  }
   async function expectRoom(id: string) {
     const position = await player(page);
     expect(position).not.toBeNull();
     expect(roomOf(position!.x, position!.z)).toBe(id);
     await expect(chip(page, id)).toHaveAttribute('aria-current', 'true');
   }
-  for (const { room, out, back, ms } of routes) {
+  for (const { room, out, back } of routes) {
     await page.evaluate(() => window.__room!.teleport('hall'));
     await expectRoom('hall');
-    if (out === 'a' || out === 'd') await holdKey(page, 'w', 535);
-    await holdKey(page, out, ms);
+    if (out === 'a' || out === 'd') await moveUntil('w', 'the Hall door axis', ({ z }) => Math.abs(z) <= 0.2);
+    await moveUntil(out, room, ({ x, z }) => roomOf(x, z) === room);
     await expectRoom(room);
-    await holdKey(page, back, ms);
+    await moveUntil(back, 'Hall', ({ x, z }) => roomOf(x, z) === 'hall');
     await expectRoom('hall');
   }
 });
@@ -144,6 +159,7 @@ test('keeps all seventeen picks and list openers with real furnishing', async ({
     const point = await pointFor(page, id);
     if (isMobile) await page.touchscreen.tap(point.x, point.y);
     else await page.mouse.click(point.x, point.y);
+    await expect(page).toHaveURL(/\/room\/\?room-test$/);
     await expect(title(page)).toHaveText(content[id].title);
     await expect(title(page)).toBeFocused();
     await page.keyboard.press('Escape');
@@ -184,10 +200,18 @@ test('keeps all seventeen picks and list openers with real furnishing', async ({
 
 test('hides cutaway decor and trim and shows ceilings only once Walk lands', async ({ page }, testInfo) => {
   test.setTimeout(120_000);
+  await page.clock.install();
   await openFurnishedHouse(page);
-  const ceilings = () => page.evaluate(() => window.__room!.ceilingRooms());
-  await expect.poll(ceilings).toEqual([]);
+  const snapshot = () => page.evaluate(() => {
+    const hook = window.__room!;
+    return { player: hook.player(), position: hook.cameraPose().position, ceilings: hook.ceilingRooms() };
+  });
+  const details = () => page.evaluate(() => window.__room!.cutawayDetails());
+  expect((await snapshot()).ceilings).toEqual([]);
   await chip(page, 'duckcy').click();
+  const beforeCutaway = await details();
+  expect(beforeCutaway.decor).toContain('duckcy-window-frame');
+  expect(beforeCutaway.trimWalls).toContain('duckcy-north');
   const canvas = page.locator('#room-canvas');
   await canvas.scrollIntoViewIfNeeded();
   const { x, y, width, height } = (await canvas.boundingBox())!;
@@ -199,6 +223,9 @@ test('hides cutaway decor and trim and shows ceilings only once Walk lands', asy
     await page.mouse.up();
   }
   expect(await page.evaluate(() => window.__room!.wallsHidden())).toContain('duckcy-north');
+  const duringCutaway = await details();
+  expect(duringCutaway.decor).not.toContain('duckcy-window-frame');
+  expect(duringCutaway.trimWalls).not.toContain('duckcy-north');
   const point = await pointFor(page, 'bookshelf');
   const overview = await pose(page);
   expect(overview.position[1]).toBeLessThan(4);
@@ -216,18 +243,45 @@ test('hides cutaway decor and trim and shows ceilings only once Walk lands', asy
   await testInfo.attach('furnished-overview-cutaway', { body: await canvas.screenshot(), contentType: 'image/png' });
 
   await page.emulateMedia({ reducedMotion: 'no-preference' });
-  await pauseClock(page);
+  await page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => resolve())));
+  await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1_000));
   await page.getByRole('button', { name: 'Walk', exact: true }).evaluate((button) => (button as HTMLButtonElement).click());
   await expect(page.locator('#room-root')).toHaveClass(/room--walk/);
-  await page.clock.runFor(40);
-  await page.clock.fastForward(440);
-  expect(await player(page)).toBeNull();
-  expect(await ceilings()).toEqual([]);
-  await page.clock.fastForward(560);
-  expect(await player(page)).not.toBeNull();
-  expect(await ceilings()).toEqual(HOUSE.rooms.map(({ id }) => id));
+  const waitFor = async (reached: (state: Awaited<ReturnType<typeof snapshot>>) => boolean) => {
+    for (let elapsed = 0; elapsed <= 4_000; elapsed += 16) {
+      const state = await snapshot();
+      if (reached(state)) return;
+      await page.clock.runFor(16);
+    }
+    throw new Error('Camera transition did not settle within 4 seconds.');
+  };
+  const rooms = HOUSE.rooms.map(({ id }) => id);
+  let sawFlight = false;
+  await waitFor(({ player, ceilings, position }) => {
+    if (player === null) {
+      sawFlight = true;
+      expect(ceilings).toEqual([]);
+      return false;
+    }
+    expect(position).toEqual([player.x, eyeHeight, player.z]);
+    expect(ceilings).toEqual(rooms);
+    return true;
+  });
+  expect(sawFlight).toBe(true);
+  // Để screenshot dùng RAF thật rồi dừng đồng hồ trước khi rời Walk.
   await page.clock.resume();
   await testInfo.attach('furnished-walk-ceilings', { body: await canvas.screenshot(), contentType: 'image/png' });
+  await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1_000));
+  await page.getByRole('button', { name: 'Overview', exact: true }).evaluate((button) => (button as HTMLButtonElement).click());
+  const returnedPosition = overviewPose('duckcy').position;
+  await waitFor(({ player, ceilings, position }) => {
+    if (player !== null) return false;
+    expect(ceilings).toEqual([]);
+    return position.every((value, axis) => Math.abs(value - returnedPosition[axis]) < 1e-6);
+  });
+  const restored = await details();
+  expect(restored.decor).toContain('duckcy-window-frame');
+  expect(restored.trimWalls).toContain('duckcy-north');
 });
 
 test('has no serious or critical Axe findings in furnished Overview, Walk and list', async ({ page }) => {

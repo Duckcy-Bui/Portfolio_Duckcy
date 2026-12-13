@@ -1,5 +1,13 @@
 import { DirectionalLight, InstancedMesh, Line, Mesh, PointLight, Points, Scene, SkinnedMesh, Sprite, Texture, type Object3D } from 'three';
 
+export function isVisibleInScene(object: Object3D, scene: Scene): boolean {
+  for (let node: Object3D | null = object; node; node = node.parent) {
+    if (!node.visible) return false;
+    if (node === scene) return true;
+  }
+  return false;
+}
+
 function collectResources(roots: Object3D[]) {
   const resources = new Set<{ dispose(): void }>();
   const images = new Set<ImageBitmap>();

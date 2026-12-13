@@ -544,6 +544,32 @@ describe('mountRoom', () => {
     expect(camera.position.toArray()).toEqual([point.x, 1.55, point.z]);
   });
 
+  it('reports actual decor visibility and drawn trim during cutaway', async () => {
+    history.replaceState(null, '', '/room/?room-test');
+    const build = vi.spyOn(roomScene, 'createScene');
+    cleanups.push((await mountRoom(root, {})).dispose);
+    const parts = build.mock.results[0].value!;
+    const { scene } = parts;
+    const frame = scene.getObjectByName('room-decor-duckcy-window-frame')!;
+    const trim = scene.getObjectByName('room-trim-duckcy') as Mesh;
+    const details = () => window.__room!.cutawayDetails();
+    roomScene.setWallCutaway(parts, new Set());
+    expect(details().decor).toContain('duckcy-window-frame');
+    expect(details().trimWalls).toContain('duckcy-north');
+
+    roomScene.setWallCutaway(parts, new Set(['duckcy-north']));
+    expect(frame.visible).toBe(true);
+    expect(details().decor).not.toContain('duckcy-window-frame');
+    expect(details().trimWalls).not.toContain('duckcy-north');
+    expect(details().trimWalls).toContain('duckcy-east');
+
+    scene.attach(frame);
+    expect(details().decor).toContain('duckcy-window-frame');
+    roomScene.setWallCutaway(parts, new Set());
+    trim.geometry.setDrawRange(0, 0);
+    expect(details().trimWalls).not.toContain('duckcy-north');
+  });
+
   it('keeps overhead hidden during both flights and settles immediately on reduced motion', async () => {
     const { advance } = fakeFrames();
     history.replaceState(null, '', '/room/?room-test');

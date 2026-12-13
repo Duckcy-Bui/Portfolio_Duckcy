@@ -1,5 +1,5 @@
 import { readFile } from 'node:fs/promises';
-import { Box3, BoxGeometry, Group, Mesh, MeshStandardMaterial, Raycaster, Texture, Vector3 } from 'three';
+import { Box3, BoxGeometry, Group, Mesh, MeshStandardMaterial, PlaneGeometry, Raycaster, Texture, Vector3 } from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { afterEach, expect, it, vi } from 'vitest';
 import { overviewPose, wallsToHide } from '../../src/room/camera';
@@ -28,7 +28,7 @@ function furnished(placements = DECOR_LAYOUT) {
   const dispose = vi.fn(() => disposeObject(parts.scene));
   cleanups.push(() => { if (!dispose.mock.calls.length) dispose(); });
   const decor = createDecor({
-    scene: parts.scene, walls: new Map(parts.walls.map(({ id, mesh }) => [id, mesh])), placements, showWallDecor: true,
+    scene: parts.scene, walls: new Map(parts.walls.map(({ id, mesh }) => [id, mesh])), pane: parts.pane, placements, showWallDecor: true,
   });
   parts.scene.updateMatrixWorld(true);
   return { parts, decor, dispose };
@@ -136,6 +136,63 @@ it('rejects a solid window donor before transferring ownership or changing the p
   expect(release).toHaveBeenCalledOnce();
 });
 
+it('rejects four window slats that cover the pane between the old sample rays', () => {
+  const { decor } = furnished();
+  const original = decor.roots.get('duckcy-window-frame')!.children[0];
+  const donor = new Group();
+  const material = new MeshStandardMaterial();
+  for (const [bottom, top] of [[-0.365, -0.19], [-0.175, -0.0075], [0.0075, 0.175], [0.19, 0.365]]) {
+    const bar = new Mesh(new BoxGeometry(1.36, top - bottom, 0.18), material);
+    bar.position.y = (top + bottom) / 2;
+    donor.add(bar);
+  }
+  const release = vi.spyOn(material, 'dispose');
+  try {
+    expect(() => decor.replaceModel('window-frame', donor)).toThrow(/opening/i);
+    expect(decor.roots.get('duckcy-window-frame')!.children).toEqual([original]);
+    expect(decor.modelState()['duckcy-window-frame']).toBe('placeholder');
+    expect(donor.parent).toBeNull();
+    expect(release).not.toHaveBeenCalled();
+  } finally {
+    if (!donor.parent) disposeObject(donor);
+  }
+});
+
+it('allows a donor behind the actual pane front', () => {
+  const { parts, decor } = furnished();
+  parts.pane.position.z += 0.25;
+  const donor = meshGroup();
+  try {
+    decor.replaceModel('window-frame', donor.root);
+    expect(decor.modelState()['duckcy-window-frame']).toBe('glb');
+  } finally {
+    if (!donor.root.parent) disposeObject(donor.root);
+  }
+});
+
+it.each([
+  ['plane', () => new PlaneGeometry(1, 1).rotateX(-Math.PI / 2)],
+  ['thin slab', () => new BoxGeometry(1, 0.001, 1)],
+] as const)('keeps the planter placeholders when a %s has negligible height', (_kind, makeGeometry) => {
+  const { decor } = furnished();
+  const planters = ['hall-planter', 'duckcy-planter', 'skills-planter'].map((id) => decor.roots.get(id)!);
+  const placeholders = planters.map((root) => root.children[0]);
+  const geometry = makeGeometry();
+  const donor = new Group().add(new Mesh(geometry, new MeshStandardMaterial()));
+  const release = vi.spyOn(geometry, 'dispose');
+  try {
+    expect(() => decor.replaceModel('planter', donor)).toThrow(/height/i);
+    expect(decor.modelState()).toMatchObject({
+      'hall-planter': 'placeholder', 'duckcy-planter': 'placeholder', 'skills-planter': 'placeholder',
+    });
+    planters.forEach((root, index) => expect(root.children).toEqual([placeholders[index]]));
+    expect(donor.parent).toBeNull();
+    expect(release).not.toHaveBeenCalled();
+  } finally {
+    if (!donor.parent) disposeObject(donor);
+  }
+});
+
 it('keeps the pane and all interactive picks with the approved real GLBs', async () => {
   const { parts, decor } = furnished();
   vi.stubGlobal('URL', class extends URL {
@@ -176,6 +233,20 @@ it('keeps the pane and all interactive picks with the approved real GLBs', async
     expect(ray.intersectObject(frame)).toEqual([]);
     expect(ray.ray.intersectBox(pane, new Vector3())).not.toBeNull();
   }
+  const front = bounds.max.z + 1;
+  const ray = new Raycaster(new Vector3(0, 0, front), new Vector3(0, 0, -1), 0, front - pane.max.z);
+  let checked = 0;
+  let blocked = 0;
+  for (let row = 14; row < 67; row++) for (let column = 17; column < 64; column++) {
+    ray.ray.origin.set(
+      pane.min.x + (column + 0.5) / 81 * (pane.max.x - pane.min.x),
+      pane.min.y + (row + 0.5) / 81 * (pane.max.y - pane.min.y),
+      front,
+    );
+    checked++;
+    if (ray.intersectObject(frame).length) blocked++;
+  }
+  expect({ checked, blocked }).toEqual({ checked: 2491, blocked: 0 });
 
   const { camera, objects, occluders } = parts;
   const canvas = document.createElement('canvas');

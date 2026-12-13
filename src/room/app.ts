@@ -1,4 +1,4 @@
-import { Box3, Euler, Group, MathUtils, Matrix4, MeshStandardMaterial, Quaternion, Vector3, WebGLRenderer } from 'three';
+import { Box3, Euler, Group, MathUtils, Matrix4, Mesh, MeshStandardMaterial, Quaternion, Vector3, WebGLRenderer } from 'three';
 import { bindRoomUi } from './a11y';
 import { createCameraRig, ease, overviewPose, wallsToHide } from './camera';
 import { createDecor } from './decor';
@@ -16,6 +16,7 @@ import { motionReduced, onMotionChange } from './motion';
 import type { PanelCloseReason } from './panel';
 import { createPicker, createRoomHitTest } from './picking';
 import { getObject, ROOM_OBJECTS } from './registry';
+import { isVisibleInScene } from './resources';
 import { applyThemeScene, createScene, disposeScene, highlightRoomObject, replaceRoomModel, setWallCutaway } from './scene';
 import { createScreenPicker } from './screen-picking';
 import { themeScene } from './theme-scene';
@@ -53,6 +54,7 @@ interface RoomTestHook {
   effectState(): { active: string | null; presented: boolean };
   wallsHidden(): string[];
   ceilingRooms(): RoomId[];
+  cutawayDetails(): { decor: string[]; trimWalls: string[] };
   decorState(): Readonly<Record<string, 'glb' | 'placeholder'>>;
 }
 
@@ -302,7 +304,7 @@ export async function mountRoom(
     const placements = DECOR_LAYOUT.filter(({ model }) => FURNISHING.models[model]);
     const walkObstacles = obstacleRects(decorColliders(placements));
     const decor = createDecor({
-      scene, walls: new Map(parts.walls.map(({ id, mesh }) => [id, mesh])), placements, showWallDecor: shouldLoadModels,
+      scene, walls: new Map(parts.walls.map(({ id, mesh }) => [id, mesh])), pane: parts.pane, placements, showWallDecor: shouldLoadModels,
     });
     const pickingRoots = [...parts.objects.values(), ...parts.occluders, ...decor.floorOccluders];
     const hitTest = createRoomHitTest(camera, pickingRoots);
@@ -981,6 +983,20 @@ export async function mountRoom(
         effectState: () => ({ active: effects?.active() ?? null, presented: selection?.presented === true }),
         wallsHidden: () => parts.walls.filter(({ mesh }) => !mesh.visible).map(({ id }) => id),
         ceilingRooms: () => parts.shell.visibleCeilingRooms(),
+        cutawayDetails() {
+          const visibleDecor: string[] = [];
+          for (const [id, root] of decor.roots) {
+            if (!isVisibleInScene(root, scene)) continue;
+            let visible = false;
+            root.traverseVisible((object) => {
+              if (object instanceof Mesh && object.geometry.drawRange.count > 0) {
+                visible ||= [object.material].flat().some((material) => material.visible);
+              }
+            });
+            if (visible) visibleDecor.push(id);
+          }
+          return { decor: visibleDecor, trimWalls: parts.shell.visibleTrimWalls() };
+        },
         decorState: decor.modelState,
       };
       win.__room = hook;

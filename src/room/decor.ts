@@ -1,4 +1,4 @@
-import { Box3, BoxGeometry, Group, Mesh, MeshStandardMaterial, Raycaster, SkinnedMesh, Vector3, type BufferGeometry, type Scene } from 'three';
+import { Box3, BoxGeometry, Group, Matrix4, Mesh, MeshStandardMaterial, Raycaster, SkinnedMesh, Vector3, type BufferGeometry, type Intersection, type Scene } from 'three';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import type { DecorPlacement } from './decor-layout';
 import type { DecorModelId } from './furnishing';
@@ -66,25 +66,50 @@ function guardWallMesh(mesh: Mesh, wall: Mesh) {
   mesh.raycast = (ray, hits) => { if (wall.visible) raycast.call(mesh, ray, hits); };
 }
 
-function requireWindowOpening(model: Group, bounds: Box3, centre: Vector3, placement: DecorPlacement, scale: number) {
-  const ray = new Raycaster();
-  const halfWidth = placement.size[0] / (4 * scale);
-  const halfHeight = placement.size[1] / (4 * scale);
-  // Vành có thể phủ cạnh kính, phần giữa pane phải còn nhìn xuyên qua.
-  for (const x of [-halfWidth, 0, halfWidth]) for (const y of [-halfHeight, 0, halfHeight]) {
-    for (const direction of [-1, 1]) {
-      ray.ray.origin.set(centre.x + x, centre.y + y, direction < 0 ? bounds.max.z + 1 : bounds.min.z - 1);
-      ray.ray.direction.set(0, 0, direction);
-      if (ray.intersectObject(model).length) throw new Error('Window-frame model blocks the opening.');
+function requireWindowOpening(model: Group, bounds: Box3, root: Group, fit: Group, pane: Mesh) {
+  pane.geometry.computeBoundingBox();
+  const glass = pane.geometry.boundingBox!;
+  pane.updateWorldMatrix(true, false);
+  root.updateWorldMatrix(true, false);
+  fit.updateMatrix();
+  // Đưa mặt kính về hệ tọa độ của donor khi nó vẫn đứng riêng.
+  const paneToModel = new Matrix4().multiplyMatrices(root.matrixWorld, fit.matrix).invert().multiply(pane.matrixWorld);
+  const normal = new Vector3(0, 0, 1).transformDirection(paneToModel);
+  const front = glass.getCenter(new Vector3());
+  front.z = glass.max.z;
+  front.applyMatrix4(paneToModel);
+  const half = bounds.getSize(new Vector3()).multiplyScalar(0.5);
+  const reach = Math.max(1, 1 + bounds.getCenter(new Vector3()).sub(front).dot(normal)
+    + half.x * Math.abs(normal.x) + half.y * Math.abs(normal.y) + half.z * Math.abs(normal.z));
+  const ray = new Raycaster(front, normal.clone().negate(), 0, reach);
+  const samples = 81;
+  const hits: Intersection[] = [];
+  let checked = 0;
+  let blocked = 0;
+  for (let row = 0; row < samples; row++) {
+    const v = (row + 0.5) / samples;
+    if (v < 0.17 || v > 0.83) continue;
+    for (let column = 0; column < samples; column++) {
+      const u = (column + 0.5) / samples;
+      // Chừa lề để vành khung có thể phủ mép kính.
+      if (u < 0.21 || u > 0.79) continue;
+      ray.ray.origin.set(glass.min.x + u * (glass.max.x - glass.min.x), glass.min.y + v * (glass.max.y - glass.min.y), glass.max.z)
+        .applyMatrix4(paneToModel).addScaledVector(normal, reach);
+      ray.intersectObject(model, true, hits);
+      checked++;
+      if (hits.some(({ distance }) => distance < reach)) blocked++;
+      hits.length = 0;
     }
   }
+  if (blocked / checked >= 0.05) throw new Error('Window-frame model blocks the opening.');
 }
 
-export function createDecor({ scene, walls, placements, showWallDecor }: {
+export function createDecor({ scene, walls, placements, showWallDecor, pane }: {
   scene: Scene;
   walls: ReadonlyMap<string, Mesh>;
   placements: readonly DecorPlacement[];
   showWallDecor: boolean;
+  pane?: Mesh;
 }): DecorParts {
   const roots = new Map<string, Group>();
   const floorOccluders: Group[] = [];
@@ -141,13 +166,17 @@ export function createDecor({ scene, walls, placements, showWallDecor }: {
     const dimensions = bounds.getSize(new Vector3()).toArray();
     if (!hasMesh || bounds.isEmpty() || !dimensions.every(Number.isFinite)) throw new Error('Decor model has no usable bounds.');
     const centre = bounds.getCenter(new Vector3());
-    const normalized = targets.map(({ placement }) => {
+    const normalized = targets.map(({ placement, root }) => {
       const scale = Math.min(...dimensions.map((edge, axis) => placement.size[axis] / edge));
       if (!Number.isFinite(scale) || scale <= 0) throw new Error('Decor model has no usable bounds.');
-      if (id === 'window-frame') requireWindowOpening(model, bounds, centre, placement, scale);
+      if (placement.wallId === null && dimensions[1] * scale < 0.01) throw new Error('Floor decor model has no usable height.');
       const group = new Group();
       group.scale.setScalar(scale);
       group.position.set(-centre.x * scale, -(placement.wallId === null ? bounds.min.y : centre.y) * scale, -centre.z * scale);
+      if (id === 'window-frame') {
+        if (!pane) throw new Error('Window-frame model has no pane to validate.');
+        requireWindowOpening(model, bounds, root, group, pane);
+      }
       return group;
     });
 

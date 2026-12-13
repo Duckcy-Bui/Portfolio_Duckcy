@@ -97,6 +97,49 @@ describe('room picking', () => {
     }
   });
 
+  it('stops retargeted compatibility clicks until expiry or a fresh touch', () => {
+    vi.useFakeTimers();
+    const { canvas, picker, pointer, onSelect } = setup();
+    document.body.append(canvas);
+    const link = document.createElement('a');
+    link.href = '/';
+    const activate = vi.fn((event: Event) => event.preventDefault());
+    link.addEventListener('click', activate);
+    onSelect.mockImplementation(() => document.body.append(link));
+    const click = () => {
+      const event = new MouseEvent('click', { clientX: 20, clientY: 20, detail: 1, bubbles: true, cancelable: true });
+      Object.defineProperty(event, 'sourceCapabilities', { value: { firesTouchEvents: true } });
+      link.dispatchEvent(event);
+      return event;
+    };
+    try {
+      pointer('pointerdown', 20, 10, 'touch');
+      pointer('pointerup', 20, 40, 'touch');
+      expect(onSelect).toHaveBeenCalledExactlyOnceWith('duck');
+      expect(click().defaultPrevented).toBe(true);
+      expect(activate).not.toHaveBeenCalled();
+
+      pointer('pointerdown', 20, 50, 'touch');
+      pointer('pointerup', 20, 80, 'touch');
+      vi.advanceTimersByTime(401);
+      click();
+      expect(activate).toHaveBeenCalledOnce();
+
+      pointer('pointerdown', 20, 90, 'touch');
+      pointer('pointerup', 20, 120, 'touch');
+      link.dispatchEvent(Object.assign(new MouseEvent('pointerdown', { bubbles: true }), {
+        pointerType: 'touch', pointerId: 21,
+      }));
+      click();
+      expect(activate).toHaveBeenCalledTimes(2);
+    } finally {
+      picker.dispose();
+      canvas.remove();
+      link.remove();
+      vi.useRealTimers();
+    }
+  });
+
   it('rejects a drag, a drag back to the origin, a long press, and a cancelled tap', () => {
     const { picker, pointer, onSelect, onMiss } = setup();
     pointer('pointerdown', 20, 0);

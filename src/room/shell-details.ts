@@ -6,6 +6,7 @@ import {
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import type { FurnishingOptions } from './furnishing';
 import { doorPieces, doorPoint, HOUSE, HOUSE_DOOR_HEIGHT, type HouseRoom, type HouseWall, type Rect, type RoomId } from './house';
+import { isVisibleInScene } from './resources';
 import { ROOM_FINISHES, type ThemeScene } from './theme-scene';
 
 export interface ShellDetails {
@@ -13,6 +14,7 @@ export interface ShellDetails {
   setCutaway(hidden: ReadonlySet<string>): void;
   setWalkVisible(visible: boolean): void;
   visibleCeilingRooms(): RoomId[];
+  visibleTrimWalls(): string[];
 }
 
 interface ShellOptions {
@@ -201,6 +203,14 @@ function makeTrim(room: HouseRoom, scene: Scene, { baseboards, crownMolding }: F
   let visibleMask = (1 << ranges.length) - 1;
   return {
     material,
+    visibleWalls() {
+      if (!isVisibleInScene(mesh, scene) || !material.visible) return [];
+      const { start, count } = geometry.drawRange;
+      // Các phần phào được gộp có dải đỉnh riêng. Kiểm buffer đang được vẽ.
+      const drawn = new Set(index.array.subarray(start, start + count));
+      return ranges.filter(({ start, end }) => source.subarray(start, end).some((vertex) => drawn.has(vertex)))
+        .map(({ id }) => id);
+    },
     setCutaway(hidden: ReadonlySet<string>) {
       let mask = 0;
       for (let i = 0; i < ranges.length; i++) if (!hidden.has(ranges[i].id)) mask |= 1 << i;
@@ -418,6 +428,9 @@ export function createShellDetails({ scene, floors, walls, theme, furnishing, cr
     },
     visibleCeilingRooms() {
       return ceilings?.group.visible && ceilings.group.parent === scene ? [...ceilings.materials.keys()] : [];
+    },
+    visibleTrimWalls() {
+      return [...new Set(trims.flatMap((trim) => trim.visibleWalls()))];
     },
   };
   shell.applyTheme(theme);
