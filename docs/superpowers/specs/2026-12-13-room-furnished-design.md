@@ -73,7 +73,7 @@ Hành vi:
 
 ## 6. Tài sản Meshy (Claude chốt)
 
-- Bảy mẫu như bảng ở mục 4, mỗi mẫu ≤ 1.000 tam giác (tổng ≤ 3.850 tam giác với 13 vị trí), ≤ 45.000 byte, màu theo bảng màu của `~/work/portfolio-room-assets/PROMPTS.md` (kem ấm, than xanh, xanh ngọc trầm, xanh lá xám, xanh thép, cam đất), low-poly mềm, không chữ, không logo.
+- Bảy mẫu như bảng ở mục 4, mỗi mẫu ≤ 1.000 tam giác (tổng ≤ 4.700 tam giác với 13 vị trí; mốc ban đầu 3.850 đã được thay thế ngày 13/12/2026 vì lưới Meshy không giảm tới đó mà vẫn giữ hình dạng, thực đo 4.612), ≤ 45.000 byte, màu theo bảng màu của `~/work/portfolio-room-assets/PROMPTS.md` (kem ấm, than xanh, xanh ngọc trầm, xanh lá xám, xanh thép, cam đất), low-poly mềm, không chữ, không logo.
 - Quy trình giữ như đợt trước (`~/work/portfolio-room-assets/tools/`): text-to-image, image-to-3D, Remesh, Retexture, nén bằng `scripts/room-assets.mjs`. Chạy bởi Codex `room-assets` (có mạng); khóa API chỉ đọc trong script Python, không bao giờ in ra.
 - Trần chi tiêu: tối đa 300 credit cho đợt này (ước tính 175 đến 270; số dư trước đợt khoảng 553; khóa hết hạn 19/12/2026 00:00 UTC). Dừng ngay khi chạm trần, khi số dư dưới 150, hoặc khi một bước thất bại hai lần.
 - Nếu một mẫu hỏng hai lần thì thay bằng hình thủ tục trong mã (hộp bo tròn có màu), không chi thêm.
