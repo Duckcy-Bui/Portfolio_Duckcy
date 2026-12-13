@@ -101,6 +101,89 @@ Galaxy A06 (Mali-G57 MC2, khung nhìn 384×692 CSS px, DPR 1,875, màn hình 90 
 
 Trước khi có máy thật, controller đo thay bằng Chromium SwiftShader giả lập Pixel 7 với CPU giảm 4 lần: JS mỗi khung 2,7 đến 3,8 ms. Con số đó chỉ phản ánh chi phí JavaScript, không phản ánh GPU. Lighthouse cold mobile của `/room/` đạt 95 đến 96 điểm trên bản phần mềm (bản phòng đơn cũ 91 đến 93).
 
+## Bàn giao nghiệm thu nội thất
+
+### Cổng tại máy dựng
+
+```sh
+npm test
+npm run check
+npm run build && npm run verify
+npm run build:e2e
+npx --offline playwright test --list --reporter=list
+```
+
+`dist` là bản phát hành dùng cho verify, Lighthouse và Galaxy A06. `dist-e2e` bật hook để Playwright kiểm thao tác và GLB thật, kể cả trên renderer phần mềm. Controller chạy Playwright đầy đủ với cả hai bản. Lệnh `--list` chỉ kiểm nhận diện ca. Nếu sandbox làm `tests/flappy-cloud-game/evidence.test.js` lỗi `listen EPERM: operation not permitted 127.0.0.1` hoặc `SyntaxError: Unexpected end of JSON input`, controller chạy lại `npm test` ngoài sandbox để hoàn tất cổng.
+
+### Ngân sách JavaScript và nhận dạng bản dựng
+
+Tính JavaScript riêng của `/room/` bằng `jsReach` trên tất cả trang HTML, `roomOnlyFiles` để loại tệp dùng chung và `gzipBytes` trên từng tệp như cổng verify. Dựng lại các mốc Git từ archive offline với cùng toolchain Node 24.21.0, Astro 7.4.13 và Vite 8.4.0.
+
+| Hạng mục | Mốc trước → sau | JS riêng của phòng (B gzip) | Tăng (B gzip) |
+| --- | --- | ---: | ---: |
+| Vỏ Task 2, trần và vệt sáng | `6ada1fd` → `b1288ac` | 205.352 → 206.082 | 730 |
+| Vỏ từ trước Task 1 đến hết Task 2 | `40dd02d` → `b1288ac` | 202.681 → 206.082 | 3.401 |
+| Decor thủ tục Task 3 | `b1288ac` → `633543f` | 206.082 → 207.308 | 1.226 |
+| Tải và thay GLB decor Task 5 | `35fc714` → `ad8cc96` | 207.784 → 208.804 | 1.020 |
+| Tổng bản release bàn giao | `aa8c99a` | 209.403 | |
+
+Phần tăng của vỏ đạt mục tiêu ≤ 12 KB gzip. Decor thủ tục đạt mục tiêu ≤ 6 KB gzip. Task 5 thêm chunk tải lười `decor-models`, chiếm 330 B gzip trong cả bản Task 5 và bản release bàn giao. Bản release bàn giao tăng 4.051 B so với `6ada1fd` và 3.321 B so với `b1288ac`, còn 40.597 B đến trần cứng 250.000 B.
+
+Cả hai bản dưới đây dựng từ nguồn `aa8c99a4765f081117853dd9fbb9cd404a8b4837`. Digest là SHA-256 của manifest QA, tính từ các dòng `đường-dẫn-tương-đối\0sha256-tệp\n` theo thứ tự đường dẫn. Xác nhận lại digest khi dựng bản dùng để nghiệm thu.
+
+| Bản dựng | Lệnh | Manifest SHA-256 |
+| --- | --- | --- |
+| Release `dist` | `npm run build` | `57f46d834a4f8a2c1c6455eb5b9a76769938f7f3651c581024368052454ff02f` |
+| Hooks `dist-e2e` | `npm run build:e2e` | `bc2d5d8fc7ccd7c70cc4803ae73d8153e5f933a0e7ea2ce607f1e8f1ca6ae847` |
+
+```sh
+node --input-type=module -e 'import { artifactManifest } from "./scripts/verify-site.mjs"; for (const dir of ["dist", "dist-e2e"]) console.log(dir, (await artifactManifest(dir)).digest);'
+```
+
+### Checklist công tắc `FURNISHING`
+
+Đối chiếu cấu hình trong `src/room/furnishing.ts` với bản dựng. Khi cần tắt một mục, ghi giá trị thay đổi và xác nhận lại các ca chịu ảnh hưởng.
+
+| Công tắc | Hạng mục kiểm |
+| --- | --- |
+| `FURNISHING.baseboards` | Phào chân tường trong năm khu và khi cắt tường. |
+| `FURNISHING.crownMolding` | Phào trần cắt theo tường ở Overview. |
+| `FURNISHING.doorFrames` | Khung ở bốn ô cửa và lối đi Walk. |
+| `FURNISHING.ceiling` | Trần và đèn trần hiện khi camera đã đáp trong Walk, ẩn khi rời Walk. |
+| `FURNISHING.lightDecals` | Vệt sáng sàn trong Walk và chi phí dựng khung hình. |
+| `FURNISHING.models["hall-bench"]` | Ghế sảnh và lối qua cửa. |
+| `FURNISHING.models["planter"]` | Chậu cây và collider tại ba vị trí. |
+| `FURNISHING.models["window-frame"]` | Vùng kính thông thoáng và khung ẩn theo tường. |
+| `FURNISHING.models["wall-shelf"]` | Ba kệ treo và trạng thái khi cắt tường. |
+| `FURNISHING.models["desk-console"]` | Bàn Skills và đường Walk đi qua. |
+| `FURNISHING.models["display-plinth"]` | Hai bệ trưng bày và collider. |
+| `FURNISHING.models["wall-display"]` | Hai bảng treo và trạng thái khi cắt tường. |
+
+### Nghiệm thu trên trình duyệt và Galaxy A06
+
+1. Chạy `npm run test:e2e` đầy đủ trên hai bản dựng, rà ảnh năm khu × năm theme và kiểm Axe trên Overview, Walk và danh sách. Số phát hiện Axe mức `serious` và `critical` phải bằng 0.
+2. Chạy `npm run test:performance` trên release cho ba lượt cold mobile. Lighthouse `/room/` phải đạt điểm hiệu năng trung vị ≥ 90 và accessibility ≥ 95 ở từng lượt. Thu kết quả unit bằng `npm test -- --reporter=default --reporter=json --outputFile=artifacts/vitest.json`, rồi chạy `npm run qa` để ghép bằng chứng với hai digest thực tế.
+3. Dùng script trong `~/work/portfolio-room-assets/tools/a06/`, phục vụ đúng `dist` qua `adb reverse`, tắt cache và xóa storage của origin. Đo cold intro trên Galaxy A06 với GLB thật. Ghi thiết bị, viewport/DPR, danh sách GLB và hash, thời điểm tải đủ, long task và p95 khung hình. Ngưỡng sẵn sàng ≤ 2.000 ms, ≥ 55 FPS riêng cho xoay Overview, đi Walk và chọn đồ có hiệu ứng, JS heap sau ổn định ≤ 10 MB. Mốc để so là 1.343 ms, ~90 FPS và 6 MB ở phép đo phía trên.
+4. Nếu A06 trượt, tắt `FURNISHING.lightDecals` trước. Nếu vẫn trượt, dùng phép đo để tắt đúng mẫu `FURNISHING.models[id]` nặng nhất hoặc tắt `FURNISHING.ceiling` khi trần là nguồn chi phí. Nếu vượt ngân sách JS, bỏ decal trước rồi giảm phào theo §8b của thiết kế. Dựng lại và chạy các cổng chịu ảnh hưởng theo digest mới, đo lại trên A06 trước khi merge. Chỉ merge khi đủ bằng chứng và tất cả ngưỡng đạt.
+
+### Bảng controller điền bằng chứng nghiệm thu
+
+| Bằng chứng trên bản nghiệm thu | Kết quả controller |
+| --- | --- |
+| Commit và SHA-256 manifest release `dist` | |
+| Commit và SHA-256 manifest hooks `dist-e2e` | |
+| Playwright cả hai bản, Axe và ảnh năm khu × năm theme | |
+| Ba lượt Lighthouse, trung vị hiệu năng và accessibility từng lượt | |
+| Báo cáo QA, unit, check và verify | |
+| GLB thực tế đã dùng và SHA-256 hoặc manifest kèm theo | |
+| Galaxy A06, cấu hình renderer, viewport và DPR | |
+| Cold intro, thời điểm sẵn sàng và thời điểm tải đủ | |
+| FPS khi xoay Overview | |
+| FPS khi đi Walk | |
+| FPS khi chọn đồ có hiệu ứng | |
+| JS heap sau ổn định, long task và p95 khung hình | |
+| Công tắc đã đổi, bằng chứng đo lại và quyết định merge | |
+
 ## Known gaps of the release gates
 
 - **N1.** Ngoại lệ Chatbot dựa vào tên chunk, các marker và khả năng được nạp từ Home. Xác minh nguồn gốc cần đối chiếu với một baseline của entry kế thừa.
