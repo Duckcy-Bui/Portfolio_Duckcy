@@ -1,6 +1,9 @@
+import AxeBuilder from '@axe-core/playwright';
 import { expect, test, type Page } from '@playwright/test';
+import { Box3, PerspectiveCamera, Raycaster, Vector2, Vector3 } from 'three';
 import { overviewPose, type CameraPose } from '../../src/room/camera';
 import { buildRoomContent } from '../../src/room/content';
+import { DECOR_LAYOUT } from '../../src/room/decor-layout';
 import { HOUSE, objectRoom, roomOf, viewPoint } from '../../src/room/house';
 import { getObject, ROOM_OBJECTS } from '../../src/room/registry';
 
@@ -86,6 +89,162 @@ async function holdKey(page: Page, key: string, milliseconds: number) {
     await page.keyboard.up(key);
   }
 }
+
+async function openFurnishedHouse(page: Page) {
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  await page.goto('/room/?room-test', { waitUntil: 'domcontentloaded', timeout: readyTimeout });
+  await expect(page.locator('#room-root')).toHaveAttribute('data-room-ready', 'true', { timeout: readyTimeout });
+  await expect.poll(() => page.evaluate(() => window.__room!.modelState()), { timeout: 60_000 })
+    .toEqual(Object.fromEntries(ROOM_OBJECTS.map(({ id }) => [id, 'glb'])));
+  // Cả bảy mẫu đã duyệt tạo đủ 13 placement trong bản hook.
+  await expect.poll(() => page.evaluate(() => window.__room!.decorState()), { timeout: 60_000 })
+    .toEqual(Object.fromEntries(DECOR_LAYOUT.map(({ id }) => [id, 'glb'])));
+}
+
+test('furnished Walk crosses all four doors and returns to Hall', async ({ page }) => {
+  test.setTimeout(120_000);
+  await openFurnishedHouse(page);
+  await pauseClock(page);
+  await page.evaluate(() => window.__room!.setMode('walk'));
+  const routes = [
+    { room: 'duckcy', out: 'w', back: 's', ms: 2_250 },
+    { room: 'skills', out: 'd', back: 'a', ms: 2_450 },
+    { room: 'projects', out: 's', back: 'w', ms: 1_920 },
+    { room: 'experience', out: 'a', back: 'd', ms: 2_450 },
+  ];
+  async function expectRoom(id: string) {
+    const position = await player(page);
+    expect(position).not.toBeNull();
+    expect(roomOf(position!.x, position!.z)).toBe(id);
+    await expect(chip(page, id)).toHaveAttribute('aria-current', 'true');
+  }
+  for (const { room, out, back, ms } of routes) {
+    await page.evaluate(() => window.__room!.teleport('hall'));
+    await expectRoom('hall');
+    if (out === 'a' || out === 'd') await holdKey(page, 'w', 535);
+    await holdKey(page, out, ms);
+    await expectRoom(room);
+    await holdKey(page, back, ms);
+    await expectRoom('hall');
+  }
+});
+
+test('keeps all seventeen picks and list openers with real furnishing', async ({ page, isMobile }) => {
+  test.setTimeout(150_000);
+  await openFurnishedHouse(page);
+  const ids = ROOM_OBJECTS.map(({ id }) => id);
+  const wholeHouseHits = await page.evaluate((objectIds) => objectIds.map((id) => {
+    const hook = window.__room!;
+    const point = hook.screenPoint(id);
+    return point && hook.firstHitAt(point.x, point.y);
+  }), ids);
+  expect(wholeHouseHits).toEqual(ids);
+  const pick = async (id: string) => {
+    await page.locator('#room-canvas').scrollIntoViewIfNeeded();
+    const point = await pointFor(page, id);
+    if (isMobile) await page.touchscreen.tap(point.x, point.y);
+    else await page.mouse.click(point.x, point.y);
+    await expect(title(page)).toHaveText(content[id].title);
+    await expect(title(page)).toBeFocused();
+    await page.keyboard.press('Escape');
+    await expect(panel(page)).toBeHidden();
+    await expect(page.locator('#room-stage')).toBeFocused();
+  };
+  let room: string | undefined;
+  for (const id of ids) {
+    const next = objectRoom(id);
+    if (room !== next) {
+      await chip(page, next).click();
+      await expect(chip(page, next)).toHaveAttribute('aria-current', 'true');
+      room = next;
+    }
+    await pick(id);
+  }
+
+  await page.evaluate(() => window.__room!.setMode('walk'));
+  for (const id of ids) {
+    await page.evaluate((object) => window.__room!.teleport(object), id);
+    expect(await player(page), id).toEqual(viewPoint(id));
+    await pick(id);
+  }
+
+  const list = page.locator('#room-list button[data-room-id]');
+  expect(await list.evaluateAll((buttons) => buttons.map((button) => button.getAttribute('data-room-id')))).toEqual(ids);
+  for (const id of ids) {
+    const button = opener(page, id);
+    await button.focus();
+    await page.keyboard.press('Enter');
+    await expect(title(page)).toHaveText(content[id].title);
+    await expect(title(page)).toBeFocused();
+    await page.keyboard.press('Escape');
+    await expect(panel(page)).toBeHidden();
+    await expect(button).toBeFocused();
+  }
+});
+
+test('hides cutaway decor and trim and shows ceilings only once Walk lands', async ({ page }, testInfo) => {
+  test.setTimeout(120_000);
+  await openFurnishedHouse(page);
+  const ceilings = () => page.evaluate(() => window.__room!.ceilingRooms());
+  await expect.poll(ceilings).toEqual([]);
+  await chip(page, 'duckcy').click();
+  const canvas = page.locator('#room-canvas');
+  await canvas.scrollIntoViewIfNeeded();
+  const { x, y, width, height } = (await canvas.boundingBox())!;
+  // Orbit tới phía Bắc với góc thấp, nhìn vật qua tường Bắc của Duckcy.
+  for (let step = 0; step < 2; step++) {
+    await page.mouse.move(x + width / 2 - height / 8, y + height / 2);
+    await page.mouse.down();
+    await page.mouse.move(x + width / 2 + height / 8, y + height * 0.405, { steps: 5 });
+    await page.mouse.up();
+  }
+  expect(await page.evaluate(() => window.__room!.wallsHidden())).toContain('duckcy-north');
+  const point = await pointFor(page, 'bookshelf');
+  const overview = await pose(page);
+  expect(overview.position[1]).toBeLessThan(4);
+  const camera = new PerspectiveCamera(52, width / height);
+  camera.zoom = Math.min(1.6, camera.aspect / 0.5);
+  camera.position.fromArray(overview.position);
+  camera.lookAt(new Vector3(...overview.target));
+  camera.updateProjectionMatrix();
+  camera.updateMatrixWorld(true);
+  const ray = new Raycaster();
+  ray.setFromCamera(new Vector2((point.x - x) / width * 2 - 1, 1 - (point.y - y) / height * 2), camera);
+  const wall = HOUSE.walls.find(({ id }) => id === 'duckcy-north')!;
+  const { minX, maxX, minZ, maxZ } = wall.rect;
+  expect(ray.ray.intersectsBox(new Box3(new Vector3(minX, 0, minZ), new Vector3(maxX, wall.height, maxZ)))).toBe(true);
+  await testInfo.attach('furnished-overview-cutaway', { body: await canvas.screenshot(), contentType: 'image/png' });
+
+  await page.emulateMedia({ reducedMotion: 'no-preference' });
+  await pauseClock(page);
+  await page.getByRole('button', { name: 'Walk', exact: true }).evaluate((button) => (button as HTMLButtonElement).click());
+  await expect(page.locator('#room-root')).toHaveClass(/room--walk/);
+  await page.clock.runFor(40);
+  await page.clock.fastForward(440);
+  expect(await player(page)).toBeNull();
+  expect(await ceilings()).toEqual([]);
+  await page.clock.fastForward(560);
+  expect(await player(page)).not.toBeNull();
+  expect(await ceilings()).toEqual(HOUSE.rooms.map(({ id }) => id));
+  await page.clock.resume();
+  await testInfo.attach('furnished-walk-ceilings', { body: await canvas.screenshot(), contentType: 'image/png' });
+});
+
+test('has no serious or critical Axe findings in furnished Overview, Walk and list', async ({ page }) => {
+  test.setTimeout(120_000);
+  await openFurnishedHouse(page);
+  const scan = async (state: string) => {
+    const { violations } = await new AxeBuilder({ page }).analyze();
+    expect(violations.filter((violation) => violation.impact === 'serious' || violation.impact === 'critical'), state).toEqual([]);
+  };
+  await scan('Overview');
+  await page.evaluate(() => window.__room!.setMode('walk'));
+  await scan('Walk');
+  for (let index = 0; index < HOUSE.rooms.length + 2; index++) await page.keyboard.press('Tab');
+  await expect(opener(page, 'duck')).toBeFocused();
+  await expect(page.locator('#room-list')).toHaveCSS('position', 'fixed');
+  await scan('Walk list');
+});
 
 test('starts in Overview and the whole house is visible', async ({ page, isMobile }) => {
   if (isMobile) await page.addInitScript(() => localStorage.setItem('room-mode', 'walk'));

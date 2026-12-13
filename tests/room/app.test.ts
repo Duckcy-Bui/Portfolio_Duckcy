@@ -13,7 +13,7 @@ import { FURNISHING } from '../../src/room/furnishing';
 import * as roomLoader from '../../src/room/loader';
 import type { ParseModel } from '../../src/room/loader';
 import { doorPoint, HOUSE, obstacleRects, viewPoint } from '../../src/room/house';
-import { MODEL_URLS } from '../../src/room/models';
+import { DECOR_MODEL_URLS, MODEL_URLS } from '../../src/room/models';
 import { idFromObject } from '../../src/room/picking';
 import * as roomPicking from '../../src/room/picking';
 import { getObject, ROOM_OBJECTS } from '../../src/room/registry';
@@ -25,7 +25,7 @@ import { animatedDuckGlb } from './duck-glb';
 
 const introKey = 'room-intro-seen';
 const blockedEffects = async () => { throw new Error('blocked effects chunk'); };
-vi.mock('../../src/room/models', () => ({ MODEL_URLS: {} }));
+vi.mock('../../src/room/models', () => ({ MODEL_URLS: {}, DECOR_MODEL_URLS: {} }));
 
 const renderer = vi.hoisted(() => ({
   construct: vi.fn(),
@@ -406,6 +406,70 @@ describe('mountRoom', () => {
     expect(hardwareObstacles).toEqual(obstacleRects(decorColliders(DECOR_LAYOUT)));
   });
 
+  it('loads each enabled decor model once after the initial seventeen-model batch', async () => {
+    const { advance, request } = fakeFrames();
+    hidden = true;
+    history.replaceState(null, '', '/room/?room-test');
+    document.documentElement.dataset.motionPreference = 'paused';
+    const interactive = Promise.withResolvers<roomLoader.LoadReport>();
+    const loadInteractive = vi.spyOn(roomLoader, 'loadModels').mockReturnValueOnce(interactive.promise);
+    Object.assign(DECOR_MODEL_URLS, { planter: '/planter.glb' });
+    cleanups.push(() => { Reflect.deleteProperty(DECOR_MODEL_URLS, 'planter'); });
+    const decorLoader = vi.fn<typeof import('../../src/room/decor-models').loadDecorModels>()
+      .mockResolvedValue({ loaded: ['planter'], failed: [] });
+    const decorImport = vi.fn(async () => ({ loadDecorModels: decorLoader }));
+    cleanups.push((await mountRoom(root, {}, undefined, true, undefined, undefined, decorImport)).dispose);
+    expect(renderer.render).not.toHaveBeenCalled();
+    expect(decorImport).not.toHaveBeenCalled();
+    expect(window.__room!.decorState()).toEqual(Object.fromEntries(DECOR_LAYOUT.map(({ id }) => [id, 'placeholder'])));
+    hidden = false;
+    document.dispatchEvent(new Event('visibilitychange'));
+    advance(20);
+    await vi.waitFor(() => expect(loadInteractive).toHaveBeenCalledOnce());
+    expect(loadInteractive.mock.calls[0][0]).toEqual(ROOM_OBJECTS.map(({ id }) => id));
+    expect(decorImport).not.toHaveBeenCalled();
+    interactive.resolve({ loaded: [], failed: [{ id: 'duck', reason: 'load-error' }] });
+    await vi.waitFor(() => expect(decorLoader).toHaveBeenCalledOnce());
+    expect(decorImport).toHaveBeenCalledOnce();
+    const options = decorLoader.mock.calls[0][0];
+    expect(options.signal).toBe(loadInteractive.mock.calls[0][2].signal);
+    expect(options.placements).toEqual(DECOR_LAYOUT);
+    expect(new Set(options.placements.filter(({ model }) => options.urls[model]).map(({ model }) => model))).toEqual(new Set(['planter']));
+    advance(60);
+    const wakeCount = request.mock.calls.length;
+    options.onChange();
+    expect(request.mock.calls.length).toBeGreaterThan(wakeCount);
+  });
+
+  it('leaves the decor chunk unloaded in the software release even with URLs', async () => {
+    vi.stubEnv('MODE', 'production');
+    history.replaceState(null, '', '/room/?room-test');
+    Object.assign(DECOR_MODEL_URLS, { planter: '/planter.glb' });
+    cleanups.push(() => { Reflect.deleteProperty(DECOR_MODEL_URLS, 'planter'); });
+    const loadInteractive = vi.spyOn(roomLoader, 'loadModels');
+    const decorImport = vi.fn(async () => ({ loadDecorModels: vi.fn() }));
+    cleanups.push((await mountRoom(root, {}, undefined, true, undefined, undefined, decorImport)).dispose);
+    expect(renderer.render).toHaveBeenCalled();
+    expect(loadInteractive).not.toHaveBeenCalled();
+    expect(decorImport).not.toHaveBeenCalled();
+    expect(window.__room).toBeUndefined();
+  });
+
+  it('does not start the deferred decor module after disposing the room', async () => {
+    Object.assign(DECOR_MODEL_URLS, { planter: '/planter.glb' });
+    cleanups.push(() => { Reflect.deleteProperty(DECOR_MODEL_URLS, 'planter'); });
+    const deferred = Promise.withResolvers<typeof import('../../src/room/decor-models')>();
+    const loadDecorModels = vi.fn();
+    const decorImport = vi.fn(() => deferred.promise);
+    const mounted = await mountRoom(root, {}, undefined, true, undefined, undefined, decorImport);
+    cleanups.push(mounted.dispose);
+    await vi.waitFor(() => expect(decorImport).toHaveBeenCalledOnce());
+    mounted.dispose();
+    deferred.resolve({ loadDecorModels });
+    await deferred.promise;
+    expect(loadDecorModels).not.toHaveBeenCalled();
+  });
+
   it('treats an Overview click on floor decor as a miss and returns to the whole house', async () => {
     history.replaceState(null, '', '/room/?room-test');
     document.documentElement.dataset.motionPreference = 'paused';
@@ -493,6 +557,7 @@ describe('mountRoom', () => {
     const stage = canvas.parentElement!;
     const expectVisible = (visible: boolean) => {
       expect(shell.visibleCeilingRooms()).toEqual(visible ? roomIds : []);
+      expect(hook.ceilingRooms()).toEqual(visible ? roomIds : []);
       expect(scene.getObjectByName('room-floor-glows')?.visible).toBe(visible);
     };
     const beginWalk = async () => {

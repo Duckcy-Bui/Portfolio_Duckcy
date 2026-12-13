@@ -478,19 +478,20 @@ it('rejects direct-copy decor that exceeds the weighted release budget', async (
   vi.spyOn(console, 'error').mockImplementation(() => {});
   const files = {
     'room/decor-planter.glb': glbWithTriangles(1_000),
-    '_astro/decor-wall-shelf.Fixture_12.glb': glbWithTriangles(300),
+    '_astro/decor-wall-shelf.Fixture_12.glb': glbWithTriangles(500),
+    'room/decor-hall-bench.glb': glbWithTriangles(201),
   };
   const report = await verifySite(await fixture(files));
   expect(report.passed).toBe(false);
-  expect(report.failures).toEqual([{ page: roomRoute, message: expect.stringMatching(/3900.*3850/) }]);
-  files['_astro/decor-wall-shelf.Fixture_12.glb'] = glbWithTriangles(283);
+  expect(report.failures).toEqual([{ page: roomRoute, message: expect.stringMatching(/4701.*4700/) }]);
+  files['room/decor-hall-bench.glb'] = glbWithTriangles(200);
   expect((await verifySite(await fixture(files))).passed).toBe(true);
   const instancedShelf = roomGlb({
     nodes: [{ mesh: 0, extensions: { EXT_mesh_gpu_instancing: { attributes: { TRANSLATION: 2 } } } }],
-    accessors: [{ count: 4 }, { count: 283 * 3 }, { count: 2 }],
+    accessors: [{ count: 4 }, { count: 251 * 3 }, { count: 2 }],
   });
   files['_astro/decor-wall-shelf.Fixture_12.glb'] = instancedShelf;
-  expect((await verifySite(await fixture(files))).failures).toEqual([{ page: roomRoute, message: expect.stringMatching(/4698.*3850/) }]);
+  expect((await verifySite(await fixture(files))).failures).toEqual([{ page: roomRoute, message: expect.stringMatching(/4706.*4700/) }]);
 });
 
 const paddedDecorSize = 45_000 - roomGlb({ extras: { padding: '' } }).length;

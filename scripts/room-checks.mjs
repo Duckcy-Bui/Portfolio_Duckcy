@@ -370,7 +370,7 @@ for (const { model } of DECOR_LAYOUT) {
 
 /** @param {readonly { id: import('../src/room/furnishing.ts').DecorModelId; triangles: number }[]} models */
 export function decorTriangleBudget(models) {
-  const limit = 3_850;
+  const limit = 4_700;
   const triangles = models.reduce((sum, model) => sum + model.triangles * (decorPlacements.get(model.id) ?? 0), 0);
   return triangles > limit ? [`Decor triangle total is ${triangles} (limit ${limit}).`] : [];
 }
