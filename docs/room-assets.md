@@ -170,19 +170,19 @@ node --input-type=module -e 'import { artifactManifest } from "./scripts/verify-
 
 | Bằng chứng trên bản nghiệm thu | Kết quả controller |
 | --- | --- |
-| Commit và SHA-256 manifest release `dist` | |
-| Commit và SHA-256 manifest hooks `dist-e2e` | |
-| Playwright cả hai bản, Axe và ảnh năm khu × năm theme | |
-| Ba lượt Lighthouse, trung vị hiệu năng và accessibility từng lượt | |
-| Báo cáo QA, unit, check và verify | |
-| GLB thực tế đã dùng và SHA-256 hoặc manifest kèm theo | |
-| Galaxy A06, cấu hình renderer, viewport và DPR | |
-| Cold intro, thời điểm sẵn sàng và thời điểm tải đủ | |
-| FPS khi xoay Overview | |
-| FPS khi đi Walk | |
-| FPS khi chọn đồ có hiệu ứng | |
-| JS heap sau ổn định, long task và p95 khung hình | |
-| Công tắc đã đổi, bằng chứng đo lại và quyết định merge | |
+| Commit và SHA-256 manifest release `dist` | `ba81e4e`; digest `b165b6b26254991090206d0a9d582d6d1a4b61f7f3b787b93cc00ac403bac73a` (bản lưu `git archive` của commit, dựng và đo ngày 13/12/2026) |
+| Commit và SHA-256 manifest hooks `dist-e2e` | `ba81e4e`; digest `99c483f2a25d6d1efcca03be75956f2e2d9259f51d20e1cd5724af87104e54c8` |
+| Playwright cả hai bản, Axe và ảnh năm khu × năm theme | 214/214 qua (desktop, mobile Pixel 7 và release; Axe serious/critical bằng 0 trong các ca đó). Ảnh năm khu × năm theme do controller rà trên bản có GLB thật, đạt |
+| Ba lượt Lighthouse, trung vị hiệu năng và accessibility từng lượt | `/room/` hiệu năng 92, 93, 93 (trung vị 93), accessibility 100, 100, 100; `/` và `/projects/` đều 99 và 100 |
+| Báo cáo QA, unit, check và verify | `npm run qa` thoát 0; unit 1.017/1.017; `npm run check` 0 lỗi, 0 cảnh báo; verify PASS 12 trang, 0 vấn đề |
+| GLB thực tế đã dùng và SHA-256 hoặc manifest kèm theo | 24 GLB, 1.602.124 B qua mạng (1.594.924 B trên đĩa), nằm trong manifest release ở dòng đầu; SHA-256 mười sáu ký tự đầu của bảy mẫu decor: hall-bench `727e6e0c0c3c68c2`, planter `b72fceb90bc28a11`, window-frame `9cfa6c9eb07b55f6`, wall-shelf `6ef0d717b6de7932`, desk-console `aa4966c6220523b2`, display-plinth `fc1df98397b10f28`, wall-display `ad8c952f6318d07c` |
+| Galaxy A06, cấu hình renderer, viewport và DPR | Galaxy A06, Chrome 158, ANGLE (ARM, Mali-G57 MC2, OpenGL ES 3.2), khung nhìn 384×692 CSS px, DPR 1,875; bản release phục vụ từ máy dựng qua `adb reverse`, tắt cache, xóa storage origin, ba lượt cold |
+| Cold intro, thời điểm sẵn sàng và thời điểm tải đủ | Sẵn sàng (`data-room-ready`) ở 772, 822 và 632 ms (ngưỡng ≤ 2.000 ms, đạt). GLB cuối tải xong ở 2.253, 2.128 và 1.767 ms; mốc này không phải ngưỡng, và 24 GLB đều đến sau khi phòng đã tương tác được. FCP và LCP 360 ms, CLS 0 |
+| FPS khi xoay Overview | 79,2, 89,9 và 84,4 FPS (p95 22,2, 11,2 và 22,1 ms); đứng yên 81,8, 89,9 và 88,4. Ngưỡng ≥ 55, đạt |
+| FPS khi đi Walk | Đứng yên 87,2; đẩy cần gạt 81,8 (p95 22,2 ms); vuốt nhìn quanh 89; không khung nào quá 50 ms. Ngưỡng ≥ 55, đạt |
+| FPS khi chọn đồ có hiệu ứng | 88 FPS, p95 11,2 ms, một khung 55 ms (bảng chi tiết cao 485 px nằm trọn khung nhìn); quay lại Overview 87,5 FPS. Ngưỡng ≥ 55, đạt |
+| JS heap sau ổn định, long task và p95 khung hình | Heap sau ép GC qua CDP: 5,9 MB sau tải, 6,1 MB trong Walk, 6,1 MB khi quay lại Overview, và vẫn 6,1 MB sau vòng Walk thứ hai (không tăng; ngưỡng ≤ 10 MB, đạt). `Performance.getMetrics` không ép GC ghi 6, 17 và 11 MB ở ba lượt vì rác chưa thu. Long task khi tải: tối đa 305 ms (lượt hai; lượt một 289 ms), kèm 53 đến 104 ms rải rác; một lượt Walk ghi một task 250 ms; ba vòng Walk và Overview riêng chỉ có task lớn nhất 96 ms. Sau mốc 1.000 ms của lúc tải, long task chỉ còn tối đa 95 ms |
+| Công tắc đã đổi, bằng chứng đo lại và quyết định merge | Không đổi công tắc nào: mọi ngưỡng A06 đạt với cấu hình phát hành đầy đủ (12 công tắc bật). Merge vẫn chờ chủ dự án đồng ý |
 
 ## Known gaps of the release gates
 
