@@ -1,3 +1,4 @@
+import type { RoomId } from './house';
 import type { ThemeKey } from './types';
 
 export interface ThemeScene {
@@ -9,6 +10,18 @@ export interface ThemeScene {
   floor: string;
   wall: string;
 }
+
+export const ROOM_FINISHES: Readonly<Record<RoomId, {
+  floor: 'tile' | 'plank' | 'plaster' | 'fabric';
+  floorTint: string;
+  wallTint: string;
+}>> = {
+  hall: { floor: 'tile', floorTint: '#fff4de', wallTint: '#fff0d9' },
+  duckcy: { floor: 'plank', floorTint: '#f2ca9f', wallTint: '#ffe0b9' },
+  skills: { floor: 'plank', floorTint: '#b8d4e3', wallTint: '#cee9ed' },
+  projects: { floor: 'plaster', floorTint: '#d8dce6', wallTint: '#e1dcef' },
+  experience: { floor: 'plank', floorTint: '#b99482', wallTint: '#e5c6bd' },
+};
 
 const scenes: Record<ThemeKey, ThemeScene> = {
   dark: {

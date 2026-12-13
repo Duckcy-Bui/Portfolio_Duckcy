@@ -1,0 +1,293 @@
+import {
+  BoxGeometry, CanvasTexture, Color, DataTexture, DynamicDrawUsage, Float32BufferAttribute,
+  LinearFilter, LinearMipmapLinearFilter, Mesh, MeshStandardMaterial, SRGBColorSpace,
+  type BufferGeometry, type Scene,
+} from 'three';
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+import type { FurnishingOptions } from './furnishing';
+import { doorPieces, HOUSE, HOUSE_DOOR_HEIGHT, type HouseRoom, type HouseWall, type Rect, type RoomId } from './house';
+import { ROOM_FINISHES, type ThemeScene } from './theme-scene';
+
+export interface ShellDetails {
+  applyTheme(theme: ThemeScene): void;
+  setCutaway(hidden: ReadonlySet<string>): void;
+}
+
+interface ShellOptions {
+  scene: Scene;
+  floors: ReadonlyMap<RoomId, Mesh>;
+  walls: ReadonlyMap<string, Mesh>;
+  theme: ThemeScene;
+  furnishing: FurnishingOptions;
+  createCanvas?: () => HTMLCanvasElement;
+}
+
+type Pattern = (typeof ROOM_FINISHES)[RoomId]['floor'];
+const quadrant = 256;
+const atlasSize = quadrant * 2;
+const gutter = 12;
+const patchSize = quadrant - 2 * gutter;
+const patches = {
+  plank: {
+    x: 0, y: 0, color: [229, 221, 205],
+    shade: (x: number, y: number) => y % 58 < 2 || (x + (Math.floor(y / 58) % 2) * 77) % 154 < 2
+      ? -39 : 5 * Math.sin(y * 1.7 + Math.sin(x * 0.06)),
+  },
+  plaster: {
+    x: quadrant, y: 0, color: [221, 223, 225],
+    shade: (x: number, y: number) => 3 * Math.sin(x * 0.11) * Math.cos(y * 0.09),
+  },
+  tile: {
+    x: 0, y: quadrant, color: [240, 239, 231],
+    shade: (x: number, y: number) => x % 58 < 2 || y % 58 < 2
+      ? -48 : ((Math.floor(x / 58) + Math.floor(y / 58)) % 2) * -6,
+  },
+  fabric: {
+    x: quadrant, y: quadrant, color: [209, 204, 205],
+    shade: (x: number, y: number) => x % 4 < 2 ? y % 4 * 3 : -8,
+  },
+} satisfies Record<Pattern, { x: number; y: number; color: [number, number, number]; shade(x: number, y: number): number }>;
+
+function createAtlas(createCanvas?: () => HTMLCanvasElement) {
+  const canvas = createCanvas?.() ?? (typeof CanvasRenderingContext2D === 'function' ? globalThis.document?.createElement('canvas') : undefined);
+  if (canvas) canvas.width = canvas.height = atlasSize;
+  const context = canvas?.getContext('2d');
+  const image = typeof context?.createImageData === 'function' ? context.createImageData(atlasSize, atlasSize) : undefined;
+  const pixels = image?.data ?? new Uint8Array(atlasSize * atlasSize * 4);
+  for (const { x, y, color: [red, green, blue], shade } of Object.values(patches)) {
+    for (let row = 0; row < quadrant; row++) {
+      const v = Math.max(0, Math.min(patchSize - 1, row - gutter));
+      for (let column = 0; column < quadrant; column++) {
+        const u = Math.max(0, Math.min(patchSize - 1, column - gutter));
+        const noise = ((u * 29 ^ v * 47) & 7) - 3;
+        const detail = Math.round(shade(u, v)) + noise;
+        const index = ((y + row) * atlasSize + x + column) * 4;
+        pixels[index] = red + detail;
+        pixels[index + 1] = green + detail;
+        pixels[index + 2] = blue + detail;
+        pixels[index + 3] = 255;
+      }
+    }
+  }
+  if (image) context!.putImageData(image, 0, 0);
+  const texture = image ? new CanvasTexture(canvas!) : new DataTexture(pixels, atlasSize, atlasSize);
+  texture.name = 'room-shell-atlas';
+  texture.flipY = false;
+  texture.colorSpace = SRGBColorSpace;
+  texture.magFilter = LinearFilter;
+  texture.minFilter = LinearMipmapLinearFilter;
+  texture.generateMipmaps = true;
+  texture.needsUpdate = true;
+  return texture;
+}
+
+function mapToPatch(geometry: BufferGeometry, pattern: Pattern) {
+  const uv = geometry.getAttribute('uv');
+  const { x, y } = patches[pattern];
+  for (let i = 0; i < uv.count; i++) {
+    uv.setXY(i, (x + gutter + 0.5 + uv.getX(i) * (patchSize - 1)) / atlasSize,
+      (y + gutter + 0.5 + uv.getY(i) * (patchSize - 1)) / atlasSize);
+  }
+  uv.needsUpdate = true;
+}
+
+function wallAlongX({ minX, maxX, minZ, maxZ }: Rect) {
+  return maxX - minX > maxZ - minZ;
+}
+
+function onPositiveSide(room: Rect, wall: Rect, alongX: boolean) {
+  return alongX ? room.minZ + room.maxZ > wall.minZ + wall.maxZ : room.minX + room.maxX > wall.minX + wall.maxX;
+}
+
+function colorPartition(geometry: BufferGeometry, wall: HouseWall, hallBounds: Rect) {
+  const alongX = wallAlongX(wall.rect);
+  const hallOnPositiveSide = onPositiveSide(hallBounds, wall.rect, alongX);
+  const centre = alongX ? (wall.rect.minZ + wall.rect.maxZ) / 2 : (wall.rect.minX + wall.rect.maxX) / 2;
+  const hall = new Color(ROOM_FINISHES.hall.wallTint);
+  const other = wall.between[1];
+  if (other === 'outside') return;
+  const neighbor = new Color(ROOM_FINISHES[other].wallTint);
+  const points = geometry.getAttribute('position');
+  const colors = new Float32BufferAttribute(points.count * 3, 3);
+  for (let i = 0; i < points.count; i++) {
+    const positive = (alongX ? points.getZ(i) : points.getX(i)) > centre;
+    const tint = positive === hallOnPositiveSide ? hall : neighbor;
+    colors.setXYZ(i, tint.r, tint.g, tint.b);
+  }
+  geometry.setAttribute('color', colors);
+}
+
+function box(rect: Rect, bottom: number, top: number) {
+  const { minX, maxX, minZ, maxZ } = rect;
+  return new BoxGeometry(maxX - minX, top - bottom, maxZ - minZ)
+    .translate((minX + maxX) / 2, (top + bottom) / 2, (minZ + maxZ) / 2);
+}
+
+function mergeBoxes(boxes: BoxGeometry[]) {
+  try {
+    const merged = mergeGeometries(boxes);
+    if (!merged) throw new Error('Cannot merge room finishing geometry.');
+    return merged;
+  } finally {
+    for (const piece of boxes) piece.dispose();
+  }
+}
+
+const trimDepth = 0.034;
+const baseHeight = 0.095;
+const crownHeight = 0.09;
+const wallHalf = HOUSE.wallThickness / 2;
+const doorsByWall = new Map(HOUSE.doors.map((door) => [door.wallId, door]));
+
+function insideTrim(segment: Rect, room: Rect, alongX: boolean, positive: boolean): Rect {
+  if (alongX) {
+    const face = positive ? segment.maxZ : segment.minZ;
+    return {
+      minX: Math.max(segment.minX, room.minX + wallHalf), maxX: Math.min(segment.maxX, room.maxX - wallHalf),
+      minZ: positive ? face : face - trimDepth, maxZ: positive ? face + trimDepth : face,
+    };
+  }
+  const face = positive ? segment.maxX : segment.minX;
+  // Thanh dọc gặp thanh ngang ở góc mà không chồng mặt lên nhau.
+  return {
+    minX: positive ? face : face - trimDepth, maxX: positive ? face + trimDepth : face,
+    minZ: Math.max(segment.minZ, room.minZ + wallHalf + trimDepth),
+    maxZ: Math.min(segment.maxZ, room.maxZ - wallHalf - trimDepth),
+  };
+}
+
+function makeTrim(room: HouseRoom, scene: Scene, { baseboards, crownMolding }: FurnishingOptions) {
+  const pieces: BoxGeometry[] = [];
+  const ranges: { id: string; start: number; end: number }[] = [];
+  const heights: Array<[number, number]> = [];
+  if (baseboards) heights.push([0, baseHeight]);
+  if (crownMolding) heights.push([HOUSE.height - crownHeight, HOUSE.height]);
+  let end = 0;
+  for (const wall of HOUSE.walls) {
+    if (!wall.between.includes(room.id)) continue;
+    const door = doorsByWall.get(wall.id);
+    const segments = door ? doorPieces(wall, door).filter((_, index) => index !== 1) : [wall.rect];
+    const alongX = wallAlongX(wall.rect);
+    const positive = onPositiveSide(room.bounds, wall.rect, alongX);
+    const start = end;
+    for (const segment of segments) {
+      const rect = insideTrim(segment, room.bounds, alongX, positive);
+      for (const [bottom, top] of heights) {
+        const piece = box(rect, bottom, top);
+        pieces.push(piece);
+        end += piece.getIndex()!.count;
+      }
+    }
+    ranges.push({ id: wall.id, start, end });
+  }
+  const geometry = mergeBoxes(pieces);
+  const index = geometry.getIndex()!.setUsage(DynamicDrawUsage);
+  const source = index.array.slice();
+  geometry.setDrawRange(0, index.count);
+  const material = new MeshStandardMaterial({ roughness: 0.84 });
+  const mesh = new Mesh(geometry, material);
+  mesh.name = `room-trim-${room.id}`;
+  mesh.raycast = () => {};
+  mesh.receiveShadow = true;
+  scene.add(mesh);
+
+  let visibleMask = (1 << ranges.length) - 1;
+  return {
+    material,
+    setCutaway(hidden: ReadonlySet<string>) {
+      let mask = 0;
+      for (let i = 0; i < ranges.length; i++) if (!hidden.has(ranges[i].id)) mask |= 1 << i;
+      if (mask === visibleMask) return;
+      visibleMask = mask;
+      let written = 0;
+      for (let i = 0; i < ranges.length; i++) {
+        if (!(mask & (1 << i))) continue;
+        const { start, end } = ranges[i];
+        index.array.set(source.subarray(start, end), written);
+        written += end - start;
+      }
+      index.needsUpdate = true;
+      geometry.setDrawRange(0, written);
+    },
+  };
+}
+
+function addDoorFrames(walls: ReadonlyMap<string, Mesh>) {
+  let material: MeshStandardMaterial | undefined;
+  const rim = 0.065;
+  const depth = 0.035;
+  for (const door of HOUSE.doors) {
+    const wall = HOUSE.walls.find(({ id }) => id === door.wallId)!;
+    const [, opening] = doorPieces(wall, door);
+    const alongX = door.axis === 'x';
+    const start = alongX ? opening.minX : opening.minZ;
+    const end = alongX ? opening.maxX : opening.maxZ;
+    const frameRect = (min: number, max: number): Rect => alongX
+      ? { minX: min, maxX: max, minZ: opening.minZ - depth, maxZ: opening.maxZ + depth }
+      : { minX: opening.minX - depth, maxX: opening.maxX + depth, minZ: min, maxZ: max };
+    const geometry = mergeBoxes([
+      box(frameRect(start - rim, start), 0, HOUSE_DOOR_HEIGHT),
+      box(frameRect(end, end + rim), 0, HOUSE_DOOR_HEIGHT),
+      box(frameRect(start - rim, end + rim), HOUSE_DOOR_HEIGHT, HOUSE_DOOR_HEIGHT + rim),
+    ]);
+    material ??= new MeshStandardMaterial({ roughness: 0.76 });
+    const frame = new Mesh(geometry, material);
+    frame.name = `room-door-frame-${door.id}`;
+    frame.raycast = () => {};
+    frame.receiveShadow = true;
+    walls.get(door.wallId)!.add(frame);
+  }
+  return material;
+}
+
+function finishSurface(mesh: Mesh | undefined, id: string) {
+  if (!mesh || !(mesh.material instanceof MeshStandardMaterial) || !mesh.geometry.hasAttribute('uv')) {
+    throw new Error(`Missing room shell surface: ${id}`);
+  }
+  return { geometry: mesh.geometry, material: mesh.material };
+}
+
+export function createShellDetails({ scene, floors, walls, theme, furnishing, createCanvas }: ShellOptions): ShellDetails {
+  const floorSurfaces = HOUSE.rooms.map(({ id }) => ({ id, ...finishSurface(floors.get(id), id) }));
+  const wallSurfaces = HOUSE.walls.map((wall) => ({ wall, ...finishSurface(walls.get(wall.id), wall.id) }));
+  const atlas = createAtlas(createCanvas);
+  const floorFinishes = floorSurfaces.map(({ id, geometry, material }) => {
+    material.map = atlas;
+    mapToPatch(geometry, ROOM_FINISHES[id].floor);
+    return { material, tint: new Color(ROOM_FINISHES[id].floorTint) };
+  });
+  const hall = HOUSE.rooms.find(({ id }) => id === 'hall')!.bounds;
+  const wallFinishes = new Map<MeshStandardMaterial, Color | undefined>();
+  for (const { wall, geometry, material } of wallSurfaces) {
+    material.map = atlas;
+    mapToPatch(geometry, 'plaster');
+    const shared = wall.between[1] !== 'outside';
+    if (shared) colorPartition(geometry, wall, hall);
+    if (!wallFinishes.has(material)) wallFinishes.set(material, shared ? undefined : new Color(ROOM_FINISHES[wall.between[0]].wallTint));
+  }
+
+  const trims = furnishing.baseboards || furnishing.crownMolding
+    ? HOUSE.rooms.map((room) => ({ ...makeTrim(room, scene, furnishing), tint: new Color(ROOM_FINISHES[room.id].wallTint) }))
+    : [];
+  const frames = furnishing.doorFrames ? addDoorFrames(walls) : undefined;
+  const accent = new Color();
+  const floorColor = new Color();
+  const shell: ShellDetails = {
+    applyTheme(next) {
+      accent.set(next.windowGlow);
+      floorColor.set(next.floor);
+      for (const { material, tint } of floorFinishes) material.color.copy(floorColor).multiply(tint);
+      for (const [material, tint] of wallFinishes) {
+        material.color.set(next.wall);
+        if (tint) material.color.multiply(tint);
+      }
+      for (const { material, tint } of trims) material.color.set(next.wall).lerp(floorColor, 0.5).multiply(tint);
+      frames?.color.set(next.wall).lerp(accent, 0.32);
+    },
+    setCutaway(hidden) {
+      for (const trim of trims) trim.setCutaway(hidden);
+    },
+  };
+  shell.applyTheme(theme);
+  return shell;
+}

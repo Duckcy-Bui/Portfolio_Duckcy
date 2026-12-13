@@ -4,11 +4,13 @@ import {
 } from 'three';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { OVERVIEW_CAMERA_FAR, OVERVIEW_FOG_NEAR } from './camera';
+import { FURNISHING, type FurnishingOptions } from './furnishing';
 import type { Quality } from './gate';
 import { doorPieces, HOUSE, HOUSE_DOOR_HEIGHT, type HouseDoor, type HouseWall, type Rect, type RoomId } from './house';
 import { makePlaceholder } from './placeholders';
 import { ROOM_OBJECTS } from './registry';
 import { disposeObject } from './resources';
+import { createShellDetails, type ShellDetails } from './shell-details';
 import type { ThemeScene } from './theme-scene';
 import type { RoomObjectDef } from './types';
 
@@ -35,10 +37,9 @@ export interface SceneParts {
   fog: Fog;
   ambient: AmbientLight;
   key: DirectionalLight;
-  floor: MeshStandardMaterial;
   rug: MeshStandardMaterial;
-  wall: MeshStandardMaterial;
   pane: Mesh<BoxGeometry, MeshBasicMaterial>;
+  shell: ShellDetails;
 }
 
 function box({ minX, maxX, minZ, maxZ }: Rect, bottom: number, top: number): BoxGeometry {
@@ -69,9 +70,15 @@ const raycastVisibleWall: Mesh['raycast'] = function (this: Mesh, raycaster, int
 
 export function setWallCutaway(parts: SceneParts, hidden: ReadonlySet<string>): void {
   for (const { id, mesh } of parts.walls) mesh.visible = !hidden.has(id);
+  parts.shell.setCutaway(hidden);
 }
 
-export function createScene({ quality, theme }: { quality: Quality; theme: ThemeScene }): SceneParts {
+export function createScene({ quality, theme, furnishing = FURNISHING, createCanvas }: {
+  quality: Quality;
+  theme: ThemeScene;
+  furnishing?: FurnishingOptions;
+  createCanvas?: () => HTMLCanvasElement;
+}): SceneParts {
   const scene = new Scene();
   try {
     const sky = new Color();
@@ -92,13 +99,10 @@ export function createScene({ quality, theme }: { quality: Quality; theme: Theme
     key.shadow.normalBias = 0.025;
     scene.add(ambient, key, key.target);
 
-    const floor = new MeshStandardMaterial({ roughness: 0.9 });
-    const wall = new MeshStandardMaterial({ roughness: 0.88 });
-    const rug = new MeshStandardMaterial({ roughness: 1 });
     const rooms = new Map<RoomId, Mesh>();
     for (const { id, bounds } of HOUSE.rooms) {
       // Mặt trên của sàn nằm ở y = 0.
-      const mesh = new Mesh(box(bounds, -0.16, 0), floor);
+      const mesh = new Mesh(box(bounds, -0.16, 0), new MeshStandardMaterial({ roughness: 0.9 }));
       mesh.userData.roomId = id;
       mesh.name = 'room-floor-' + id;
       mesh.receiveShadow = true;
@@ -106,8 +110,17 @@ export function createScene({ quality, theme }: { quality: Quality; theme: Theme
       rooms.set(id, mesh);
     }
     const doorsByWall = new Map(HOUSE.doors.map((door) => [door.wallId, door]));
+    const wallMaterials = new Map<RoomId | 'shared', MeshStandardMaterial>();
     const walls = HOUSE.walls.map((def) => {
-      const mesh = new Mesh(wallGeometry(def, doorsByWall.get(def.id)), wall);
+      const geometry = wallGeometry(def, doorsByWall.get(def.id));
+      const shared = def.between[1] !== 'outside';
+      const materialKey = shared ? 'shared' : def.between[0];
+      let material = wallMaterials.get(materialKey);
+      if (!material) {
+        material = new MeshStandardMaterial({ roughness: 0.88, vertexColors: shared });
+        wallMaterials.set(materialKey, material);
+      }
+      const mesh = new Mesh(geometry, material);
       mesh.name = def.id;
       mesh.receiveShadow = true;
       mesh.raycast = raycastVisibleWall;
@@ -121,6 +134,7 @@ export function createScene({ quality, theme }: { quality: Quality; theme: Theme
     const northWall = walls.find(({ id }) => id === 'duckcy-north');
     if (!northWall) throw new Error('Missing Duckcy north wall for the window.');
     const duckBounds = duckRoom.bounds;
+    const rug = new MeshStandardMaterial({ roughness: 1 });
     const carpet = new Mesh(new BoxGeometry(2.75, 0.012, 2.05), rug);
     carpet.name = 'room-rug';
     carpet.position.set((duckBounds.minX + duckBounds.maxX) / 2, 0.006, (duckBounds.minZ + duckBounds.maxZ) / 2);
@@ -142,10 +156,13 @@ export function createScene({ quality, theme }: { quality: Quality; theme: Theme
     pane.raycast = () => {};
     northWall.mesh.add(pane);
 
+    const shell = createShellDetails({
+      scene, floors: rooms, walls: new Map(walls.map(({ id, mesh }) => [id, mesh])), theme, furnishing, createCanvas,
+    });
     const parts = {
       scene, camera: new PerspectiveCamera(52, 1, 0.08, OVERVIEW_CAMERA_FAR),
       rendererConfig: { shadows: quality.shadows, shadowType: PCFShadowMap },
-      objects, rooms, walls, occluders, sky, fog, ambient, key, floor, rug, wall, pane,
+      objects, rooms, walls, occluders, sky, fog, ambient, key, rug, pane, shell,
     } satisfies SceneParts;
     applyThemeScene(parts, theme);
     return parts;
@@ -163,8 +180,7 @@ export function applyThemeScene(parts: SceneParts, theme: ThemeScene): void {
   parts.key.color.set(theme.key.color);
   parts.key.intensity = theme.key.intensity;
   parts.key.position.fromArray(theme.key.direction).setLength(lightDistance).add(parts.key.target.position);
-  parts.floor.color.set(theme.floor);
-  parts.wall.color.set(theme.wall);
+  parts.shell.applyTheme(theme);
   parts.pane.material.color.set(theme.windowGlow);
   parts.rug.color.set(theme.floor).lerp(new Color(theme.windowGlow), 0.28);
 }
