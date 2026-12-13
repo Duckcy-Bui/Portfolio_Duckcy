@@ -1,8 +1,9 @@
 import { BoxGeometry, MathUtils, Mesh, MeshStandardMaterial, type Group, type Material, type PerspectiveCamera, type Vector3 } from 'three';
 import { ease } from './camera';
 import type { Quality } from './gate';
-import { HOUSE, HOUSE_DOOR_HEIGHT, obstacleRects } from './house';
+import { HOUSE, HOUSE_DOOR_HEIGHT, obstacleRects, type Rect } from './house';
 import { getObject } from './registry';
+import { createTapClickGuard } from './tap-click';
 import { eyeHeight, headBob, moveWithCollision, stepSpeed } from './walk-math';
 
 export { eyeHeight } from './walk-math';
@@ -25,6 +26,7 @@ interface WalkOptions {
 interface WalkScene {
   doors?: Group;
   doorMaterial?: Material;
+  obstacles?: readonly Rect[];
   wake?(): void;
   onHover?(id: string | null): void;
   onPosition?(x: number, z: number): void;
@@ -71,6 +73,7 @@ export function createWalk({
   stage, canvas, camera, reduced, quality, onExit, onSelect, pick, reach,
 }: WalkOptions, environment: WalkScene = {}): WalkController {
   const doc = stage.ownerDocument;
+  const tapClick = createTapClickGuard(doc);
   const win = doc.defaultView;
   const joystick = stage.querySelector<HTMLElement>('#room-walk-joystick');
   const knob = joystick?.querySelector<HTMLElement>('[data-joystick-knob]');
@@ -99,7 +102,8 @@ export function createWalk({
       : { minX: x - halfWall, maxX: x + halfWall, minZ: z - halfWidth, maxZ: z + halfWidth };
     return { mesh, rect, x, z, axis, width, progress: 0 };
   });
-  const obstacles = [...obstacleRects(), ...doors.map(({ rect }) => rect)];
+  const obstacles = environment.obstacles?.map((rect) => ({ ...rect })) ?? obstacleRects();
+  obstacles.push(...doors.map(({ rect }) => rect));
 
   const keys = new Set<string>();
   const cleanups: Array<() => void> = [];
@@ -193,13 +197,16 @@ export function createWalk({
     }
   };
 
-  const inspect = (point: { x: number; y: number } | undefined, select = false) => {
+  const inspect = (point: { x: number; y: number } | undefined, select = false, pointer?: PointerEvent) => {
     const id = pick(point?.x ?? canvasRect.left + canvasRect.width / 2, point?.y ?? canvasRect.top + canvasRect.height / 2);
     const object = id && getObject(id);
     if (!object || !id) { showAim(null, false); return; }
     const tooFar = Math.hypot(position.x - object.position[0], position.z - object.position[2]) > reach;
     showAim(tooFar ? null : id, tooFar);
-    if (select && !tooFar) onSelect(id);
+    if (select && !tooFar) {
+      if (pointer) tapClick.arm(pointer);
+      onSelect(id);
+    }
   };
 
   const release = (gesture: Gesture | undefined) => {
@@ -285,7 +292,7 @@ export function createWalk({
       if (event.type === 'pointerup' && !gesture.dragged && !joystickDrag && acceptsInput()
         && event.timeStamp - gesture.startedAt <= 250
         && Math.hypot(event.clientX - gesture.startX, event.clientY - gesture.startY) <= 5) {
-        inspect({ x: event.clientX, y: event.clientY }, true);
+        inspect({ x: event.clientX, y: event.clientY }, true, event);
       }
       aimDirty = true;
       wake();
@@ -485,6 +492,7 @@ export function createWalk({
     dispose() {
       if (disposed) return;
       disposed = true;
+      tapClick.dispose();
       clearControlsHint();
       settleFlight();
       for (const cleanup of cleanups.splice(0)) cleanup();

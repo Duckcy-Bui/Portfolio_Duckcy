@@ -1,10 +1,11 @@
-import { Box3, BufferGeometry, Color, Material, Mesh, Raycaster, Scene, Vector3, type Object3D } from 'three';
+import { Box3, BufferGeometry, Color, Material, Mesh, MeshStandardMaterial, Raycaster, Scene, Texture, Vector3, type Object3D } from 'three';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as house from '../../src/room/house';
 import { OVERVIEW_CAMERA_FAR, OVERVIEW_FOG_NEAR } from '../../src/room/camera';
 import * as placeholders from '../../src/room/placeholders';
 import { applyThemeScene, createScene, disposeScene, ROOM_WALL_HEIGHT, setWallCutaway, WINDOW_PANE_NAME } from '../../src/room/scene';
-import { themeScene } from '../../src/room/theme-scene';
+import { ROOM_FINISHES, themeScene } from '../../src/room/theme-scene';
+import { fullFurnishing } from './furnishing-fixture';
 
 const { HOUSE, HOUSE_DOOR_HEIGHT } = house;
 
@@ -12,7 +13,7 @@ describe('house scene', () => {
   let parts: ReturnType<typeof createScene>;
 
   beforeEach(() => {
-    parts = createScene({ quality: { pixelRatioMax: 2, shadows: true }, theme: themeScene('dark') });
+    parts = createScene({ quality: { pixelRatioMax: 2, shadows: true }, theme: themeScene('dark'), furnishing: fullFurnishing });
     parts.scene.updateMatrixWorld(true);
   });
 
@@ -116,14 +117,73 @@ describe('house scene', () => {
     expect(box.max.z).toBeLessThan(room.maxZ);
   });
 
-  it('applies two themes to the floor, wall, window and rug', () => {
-    for (const key of ['dark', 'ocean']) {
+  it('restores the original Light finishes after a darker theme', () => {
+    const light = themeScene('light');
+    const finishes = () => HOUSE.rooms.map(({ id }) => {
+      const floor = parts.rooms.get(id)!.material as MeshStandardMaterial;
+      const trim = parts.scene.getObjectByName(`room-trim-${id}`) as Mesh<BufferGeometry, MeshStandardMaterial>;
+      const wall = HOUSE.walls.find(({ between: [from, to] }) => from === id && to === 'outside');
+      const paint = wall ? parts.walls.find((entry) => entry.id === wall.id)!.mesh.material as MeshStandardMaterial : undefined;
+      return [floor.color.getHexString(), paint?.color.getHexString(), trim.material.color.getHexString()];
+    });
+    const expected = [
+      ['b9bab7', undefined, 'cdc8c1'],
+      ['af9a83', 'dfc9af', 'cdbba4'],
+      ['84a2bc', 'b4d1e0', 'a5c2d3'],
+      ['9ca8be', 'c5c5e2', 'b5b7d4'],
+      ['85706a', 'c8b2b2', 'b8a5a8'],
+    ];
+    applyThemeScene(parts, light);
+    expect(finishes()).toEqual(expected);
+    applyThemeScene(parts, themeScene('sunset'));
+    expect(finishes()).not.toEqual(expected);
+    applyThemeScene(parts, light);
+    expect(finishes()).toEqual(expected);
+  });
+
+  it('preserves the door frame, window and rug colors when switching themes', () => {
+    for (const key of ['dark', 'light', 'forest', 'ocean', 'sunset']) {
       const theme = themeScene(key);
       applyThemeScene(parts, theme);
-      expect(parts.floor.color.getHexString(), key).toBe(theme.floor.slice(1));
-      expect(parts.wall.color.getHexString(), key).toBe(theme.wall.slice(1));
+      for (const { id } of HOUSE.doors) {
+        const frame = parts.scene.getObjectByName(`room-door-frame-${id}`) as Mesh<BufferGeometry, MeshStandardMaterial>;
+        expect(frame.material.color).toEqual(new Color(theme.wall).lerp(new Color(theme.windowGlow), 0.32));
+      }
       expect(parts.pane.material.color.getHexString(), key).toBe(theme.windowGlow.slice(1));
       expect(parts.rug.color.getHexString(), key).toBe(new Color(theme.floor).lerp(new Color(theme.windowGlow), 0.28).getHexString());
+    }
+  });
+
+  it.each(['dark', 'light'])('keeps the two finishes of each shared wall in one mesh and one material in %s', (key) => {
+    const theme = themeScene(key);
+    applyThemeScene(parts, theme);
+    for (const { wallId, axis, between: [hall, room], center: [x, z] } of HOUSE.doors) {
+      const wall = parts.walls.find(({ id }) => id === wallId)!.mesh;
+      expect(wall.material).toBeInstanceOf(MeshStandardMaterial);
+      const material = wall.material as MeshStandardMaterial;
+      expect(material.vertexColors).toBe(true);
+      const colors = wall.geometry.getAttribute('color');
+      const points = wall.geometry.getAttribute('position');
+      const normals = wall.geometry.getAttribute('normal');
+      const roomCenter = HOUSE.rooms.find(({ id }) => id === room)!.bounds;
+      const roomOnPositive = axis === 'x'
+        ? (roomCenter.minZ + roomCenter.maxZ) / 2 > z : (roomCenter.minX + roomCenter.maxX) / 2 > x;
+      const checked = new Set<string>();
+      for (let i = 0; i < points.count; i++) {
+        const normal = axis === 'x' ? normals.getZ(i) : normals.getX(i);
+        if (!normal) continue;
+        const facing = (normal > 0) === roomOnPositive ? room : hall;
+        const finish = ROOM_FINISHES[facing];
+        const expected = theme.shell
+          ? new Color(finish.darkWall).lerp(new Color(theme.shell.wall), 0.22)
+          : new Color(theme.wall).multiply(new Color(finish.wallTint));
+        const rendered = new Color().fromBufferAttribute(colors, i).multiply(material.color);
+        expect(rendered.r, wallId).toBeCloseTo(expected.r, 6);
+        expect(rendered.g, wallId).toBeCloseTo(expected.g, 6);
+        expect(rendered.b, wallId).toBeCloseTo(expected.b, 6);
+        checked.add(facing);
+      }
+      expect(checked).toEqual(new Set([hall, room]));
     }
   });
 
@@ -177,23 +237,29 @@ it('centres the shadow target and light offset on asymmetric house bounds', asyn
 function meshResources(root: Object3D) {
   const geometries = new Set<BufferGeometry>();
   const materials = new Set<Material>();
+  const textures = new Set<Texture>();
   root.traverse((object) => {
     if (!(object instanceof Mesh)) return;
     geometries.add(object.geometry);
-    for (const material of Array.isArray(object.material) ? object.material : [object.material]) materials.add(material);
+    for (const material of Array.isArray(object.material) ? object.material : [object.material]) {
+      materials.add(material);
+      if (material instanceof MeshStandardMaterial && material.map) textures.add(material.map);
+    }
   });
-  return { geometries, materials };
+  return { geometries, materials, textures };
 }
 
 describe('house scene disposal', () => {
-  const options = { quality: { pixelRatioMax: 2, shadows: true }, theme: themeScene('dark') };
+  const options = { quality: { pixelRatioMax: 2, shadows: true }, theme: themeScene('dark'), furnishing: fullFurnishing };
   afterEach(() => vi.restoreAllMocks());
 
   it('disposes temporary doorway pieces and every geometry and material in the scene', () => {
     const translated = vi.spyOn(BufferGeometry.prototype, 'translate');
     const geometriesDisposed = vi.spyOn(BufferGeometry.prototype, 'dispose');
     const materialsDisposed = vi.spyOn(Material.prototype, 'dispose');
-    const { scene } = createScene(options);
+    const { scene } = createScene({
+      ...options, furnishing: { ...fullFurnishing, baseboards: false, crownMolding: false, doorFrames: false },
+    });
     const { geometries, materials } = meshResources(scene);
     const temporaryPieces = translated.mock.contexts.filter((geometry) => !geometries.has(geometry));
     const disposedBeforeTeardown = [...geometriesDisposed.mock.contexts];
@@ -203,6 +269,19 @@ describe('house scene disposal', () => {
     for (const piece of temporaryPieces) expect(disposedBeforeTeardown).toContain(piece);
     for (const geometry of geometries) expect(geometriesDisposed.mock.contexts).toContain(geometry);
     for (const material of materials) expect(materialsDisposed.mock.contexts).toContain(material);
+  });
+
+  it('disposes the shared atlas and all attached shell resources exactly once', () => {
+    const { scene } = createScene(options);
+    const { geometries, materials, textures } = meshResources(scene);
+    expect(textures.size).toBe(1);
+    const listeners = [...geometries, ...materials, ...textures].map((resource) => {
+      const dispose = vi.fn();
+      resource.addEventListener('dispose', dispose);
+      return dispose;
+    });
+    disposeScene(scene);
+    for (const listener of listeners) expect(listener).toHaveBeenCalledTimes(1);
   });
 
   it('disposes the partially built scene when makePlaceholder throws', () => {

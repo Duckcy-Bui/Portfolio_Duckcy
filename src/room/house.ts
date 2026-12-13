@@ -150,7 +150,7 @@ const objectFootprints = ROOM_OBJECTS.map(({ position: [x, , z], size: [width, ,
   const hz = (width * sin + depth * cos) / 2;
   return { minX: x - hx, maxX: x + hx, minZ: z - hz, maxZ: z + hz };
 });
-const obstacles = [...wallSegments, ...objectFootprints];
+const baseObstacles = [...wallSegments, ...objectFootprints];
 const roomsByObject = new Map(rooms.flatMap(({ id, objectIds }) => objectIds.map((objectId) => [objectId, id] as const)));
 
 function contains(rect: Rect, x: number, z: number): boolean {
@@ -170,8 +170,8 @@ export function objectRoom(id: string): RoomId {
   return room;
 }
 
-export function obstacleRects(): Rect[] {
-  return obstacles.map((rect) => ({ ...rect }));
+export function obstacleRects(decor: readonly Rect[] = []): Rect[] {
+  return [...baseObstacles, ...decor].map((rect) => ({ ...rect }));
 }
 
 function clearance(rect: Rect, x: number, z: number): number {
@@ -222,7 +222,8 @@ export function viewPoint(id: string): { x: number; z: number; yaw: number } {
     const dz = Math.cos(angle) * tenths / 10;
     const px = x + dx;
     const pz = z + dz;
-    if (roomOf(px, pz) !== room || obstacles.some((rect) => clearance(rect, px, pz) < viewClearance)
+    // Điểm xem là pose đã duyệt theo bố cục gốc.
+    if (roomOf(px, pz) !== room || baseObstacles.some((rect) => clearance(rect, px, pz) < viewClearance)
       || wallSegments.some((rect) => segmentIntersects(rect, x, z, dx, dz))) continue;
     // Yaw camera bằng 0 nhìn theo -Z, ngược quy ước hướng trước của vật mẫu.
     return { x: px, z: pz, yaw: Math.atan2(dx, dz) };

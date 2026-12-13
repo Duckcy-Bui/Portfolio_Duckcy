@@ -1,20 +1,25 @@
-import { Box3, Euler, Group, MathUtils, Matrix4, MeshStandardMaterial, Quaternion, Vector3, WebGLRenderer } from 'three';
+import { Box3, Euler, Group, MathUtils, Matrix4, Mesh, MeshStandardMaterial, Quaternion, Vector3, WebGLRenderer } from 'three';
 import { bindRoomUi } from './a11y';
 import { createCameraRig, ease, overviewPose, wallsToHide } from './camera';
+import { createDecor } from './decor';
+import { DECOR_LAYOUT, decorColliders } from './decor-layout';
 import { createDuckController, type DuckEvent, type DuckState } from './duck';
+import { FURNISHING } from './furnishing';
 import { renderPolicy } from './gate';
-import { doorPoint, HOUSE, objectRoom, roomOf, viewPoint, type RoomId } from './house';
+import { doorPoint, HOUSE, objectRoom, obstacleRects, roomOf, viewPoint, type RoomId } from './house';
 import { startRoomIntro } from './intro';
 import { loadModels, type LoadReport } from './loader';
-import { MODEL_URLS } from './models';
+import { DECOR_MODEL_URLS, MODEL_URLS } from './models';
 import { createModeMachine, type RoomMode } from './mode';
 import { modePath } from './mode-path';
 import { motionReduced, onMotionChange } from './motion';
 import type { PanelCloseReason } from './panel';
 import { createPicker, createRoomHitTest } from './picking';
 import { getObject, ROOM_OBJECTS } from './registry';
+import { isVisibleInScene } from './resources';
 import { applyThemeScene, createScene, disposeScene, highlightRoomObject, replaceRoomModel, setWallCutaway } from './scene';
 import { createScreenPicker } from './screen-picking';
+import type { ShellDetails } from './shell-details';
 import { themeScene } from './theme-scene';
 import type { PanelContent } from './types';
 
@@ -49,6 +54,10 @@ interface RoomTestHook {
   teleport(roomOrObject: string): Promise<void>;
   effectState(): { active: string | null; presented: boolean };
   wallsHidden(): string[];
+  ceilingRooms(): RoomId[];
+  walkDetails(): ReturnType<ShellDetails['visibleWalkDetails']>;
+  cutawayDetails(): { decor: string[]; trimWalls: string[] };
+  decorState(): Readonly<Record<string, 'glb' | 'placeholder'>>;
 }
 
 declare global {
@@ -62,6 +71,7 @@ export async function mountRoom(
   softwareRenderer = false,
   loadWalk: () => Promise<WalkModule> = () => import('./walk'),
   loadEffects: () => Promise<EffectsModule> = () => import('./effects'),
+  loadDecor: () => Promise<typeof import('./decor-models')> = () => import('./decor-models'),
 ): Promise<{ dispose(): void }> {
   const doc = root.ownerDocument;
   const win = doc.defaultView;
@@ -109,7 +119,7 @@ export async function mountRoom(
 
     const currentTheme = () => themeScene(doc.documentElement.dataset.theme ?? 'dark');
     const initialTheme = currentTheme();
-    const parts = createScene({ quality, theme: initialTheme });
+    const parts = createScene({ quality, theme: initialTheme, createCanvas: () => doc.createElement('canvas') });
     const { camera, scene } = parts;
     cleanups.push(() => disposeScene(scene));
     const doorMaterial = new MeshStandardMaterial({ color: initialTheme.windowGlow, roughness: 0.88 });
@@ -293,7 +303,12 @@ export async function mountRoom(
     };
     if (!shouldLoadModels) hideModelProgress();
     cleanups.push(hideModelProgress);
-    const pickingRoots = [...parts.objects.values(), ...parts.occluders];
+    const placements = DECOR_LAYOUT.filter(({ model }) => FURNISHING.models[model]);
+    const walkObstacles = obstacleRects(decorColliders(placements));
+    const decor = createDecor({
+      scene, walls: new Map(parts.walls.map(({ id, mesh }) => [id, mesh])), pane: parts.pane, placements, showWallDecor: shouldLoadModels,
+    });
+    const pickingRoots = [...parts.objects.values(), ...parts.occluders, ...decor.floorOccluders];
     const hitTest = createRoomHitTest(camera, pickingRoots);
     const modelIds = ROOM_OBJECTS.map(({ id }) => id);
     const loadedModels = new Set<string>();
@@ -346,6 +361,15 @@ export async function mountRoom(
         return report;
       });
       return modelBatch;
+    };
+    const loadInitialModels = async () => {
+      await loadRoomModels(urlsById);
+      const signal = modelLifetime.signal;
+      if (signal.aborted || !placements.some(({ id, model }) => decor.roots.has(id) && DECOR_MODEL_URLS[model])) return;
+      const { loadDecorModels } = await loadDecor();
+      if (signal.aborted) return;
+      const report = await loadDecorModels({ decor, placements, urls: DECOR_MODEL_URLS, signal, onChange: requestFrame });
+      if (!signal.aborted) for (const { id } of report.failed) console.warn(id);
     };
 
     const moveCamera = (flight: () => Promise<void>) => {
@@ -706,7 +730,7 @@ export async function mountRoom(
           stage, canvas, camera, reduced, quality, onExit: exitWalk, onSelect: ui.open,
           pick: (x, y) => hitTest(walkBounds, x, y), reach: 3.5,
         }, {
-          doors: walkDoors, doorMaterial, wake: requestFrame, isReduced: () => reduced,
+          doors: walkDoors, doorMaterial, obstacles: walkObstacles, wake: requestFrame, isReduced: () => reduced,
           onHover: (id) => { hovered = id; updateHighlight(); },
           onPosition: (x, z) => {
             const room = roomOf(x, z);
@@ -720,9 +744,11 @@ export async function mountRoom(
         animateMode(new Vector3(point.x, walkModule!.eyeHeight, point.z), rotation, mode, () => {
           controller.enter(point);
           controller.setInputEnabled(!paused() && !ui.hasSelection());
+          parts.shell.setWalkVisible(true);
         });
       },
       onExit(mode) {
+        parts.shell.setWalkVisible(false);
         modeFlight = undefined;
         if (mode === 'overview') {
           if (!disposed) {
@@ -879,7 +905,9 @@ export async function mountRoom(
       render.render(scene, camera);
       if (++frames === 1) {
         root.dataset.roomReady = 'true';
-        if (shouldLoadModels) void loadRoomModels(urlsById);
+        if (shouldLoadModels) void loadInitialModels().catch(() => {
+          if (!disposed) console.warn('room: không tải được mô hình');
+        });
       }
       return walkAnimating || effectAnimating;
     };
@@ -956,6 +984,23 @@ export async function mountRoom(
         },
         effectState: () => ({ active: effects?.active() ?? null, presented: selection?.presented === true }),
         wallsHidden: () => parts.walls.filter(({ mesh }) => !mesh.visible).map(({ id }) => id),
+        ceilingRooms: () => parts.shell.visibleCeilingRooms(),
+        walkDetails: () => parts.shell.visibleWalkDetails(),
+        cutawayDetails() {
+          const visibleDecor: string[] = [];
+          for (const [id, root] of decor.roots) {
+            if (!isVisibleInScene(root, scene)) continue;
+            let visible = false;
+            root.traverseVisible((object) => {
+              if (object instanceof Mesh && object.geometry.drawRange.count > 0) {
+                visible ||= [object.material].flat().some((material) => material.visible);
+              }
+            });
+            if (visible) visibleDecor.push(id);
+          }
+          return { decor: visibleDecor, trimWalls: parts.shell.visibleTrimWalls() };
+        },
+        decorState: decor.modelState,
       };
       win.__room = hook;
       cleanups.push(() => { if (win.__room === hook) delete win.__room; });

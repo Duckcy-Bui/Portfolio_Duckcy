@@ -1,14 +1,18 @@
 #!/usr/bin/env node
 import { spawnSync } from 'node:child_process';
-import { realpathSync, statSync } from 'node:fs';
+import { lstatSync, realpathSync, statSync } from 'node:fs';
 import { mkdtemp, readFile, rename, rm } from 'node:fs/promises';
 import { basename, dirname, extname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL, URL } from 'node:url';
 import { parseArgs } from 'node:util';
-import { getObject } from '../src/room/registry.ts';
+import { DECOR_LAYOUT, isDecorModelId } from '../src/room/decor-layout.ts';
+import { getObject, ROOM_OBJECTS } from '../src/room/registry.ts';
 
 const MAX_TRIANGLES = 8_000;
 const MAX_TEXTURE = 1_024;
+const MAX_DECOR_BYTES = 45_000;
+const MAX_DECOR_TRIANGLES = 1_000;
+const MAX_DECOR_TEXTURE = 512;
 export const MAX_ROOM_GLB_NODES = 64;
 const JSON_CHUNK = 0x4e4f534a;
 const BIN_CHUNK = 0x004e4942;
@@ -21,6 +25,7 @@ export function readGlb(bytes) {
     throw new Error('Invalid GLB 2.0 header.');
   }
   let json;
+  let jsonSource;
   let bin;
   for (let offset = 12; offset < bytes.length;) {
     if (offset + 8 > bytes.length) throw new Error('Truncated GLB chunk header.');
@@ -31,7 +36,8 @@ export function readGlb(bytes) {
     if (length % 4 !== 0 || end > bytes.length) throw new Error('Invalid GLB chunk length.');
     if (type === JSON_CHUNK) {
       if (offset !== 12) throw new Error('GLB contains more than one JSON chunk.');
-      try { json = JSON.parse(bytes.toString('utf8', start, end)); }
+      jsonSource = bytes.toString('utf8', start, end);
+      try { json = JSON.parse(jsonSource); }
       catch { throw new Error('Invalid GLB JSON chunk.'); }
     }
     if (type === BIN_CHUNK) {
@@ -41,7 +47,7 @@ export function readGlb(bytes) {
     offset = end;
   }
   if (!json || typeof json !== 'object' || Array.isArray(json)) throw new Error('Invalid GLB JSON object.');
-  return { json, bin };
+  return { json, bin, jsonSource };
 }
 
 function triangleCount({ meshes = [], accessors = [], nodes = [] }, countInstances) {
@@ -171,8 +177,8 @@ export function parseGlbStats(bytes) {
   return measureGlb(readGlb(bytes));
 }
 
-export function checkReleaseGlb(glb) {
-  const nodes = glb.json.nodes ?? [];
+function checkNodes(json) {
+  const nodes = json.nodes ?? [];
   if (!Array.isArray(nodes)) return ['Invalid GLB nodes.'];
   if (nodes.length > MAX_ROOM_GLB_NODES) return ['Node count exceeds ' + MAX_ROOM_GLB_NODES + '.'];
   for (const node of nodes) for (const [field, length] of [['matrix', 16], ['translation', 3], ['rotation', 4], ['scale', 3]]) {
@@ -182,25 +188,66 @@ export function checkReleaseGlb(glb) {
       return ['Non-finite node transform or invalid transform length.'];
     }
   }
-  return checkBudget(measureGlb(glb, true));
+  return [];
 }
 
-export function checkBudget({ triangles, maxTexture }) {
+function checkGeometryBudget({ triangles, maxTexture }, triangleLimit, textureLimit) {
   const violations = [];
   if (!Number.isSafeInteger(triangles) || triangles < 0) violations.push('Invalid triangle count.');
-  else if (triangles > MAX_TRIANGLES) violations.push('Triangle count ' + triangles + ' exceeds 8000.');
+  else if (triangles > triangleLimit) violations.push('Triangle count ' + triangles + ' exceeds ' + triangleLimit + '.');
   if (!Number.isSafeInteger(maxTexture) || maxTexture < 0) violations.push('Texture dimensions could not be determined.');
-  else if (maxTexture > MAX_TEXTURE) violations.push('Texture dimension ' + maxTexture + ' px exceeds 1024 px.');
+  else if (maxTexture > textureLimit) violations.push('Texture dimension ' + maxTexture + ' px exceeds ' + textureLimit + ' px.');
   return violations;
 }
 
-function optimizeArgs(input, output) {
+export function checkBudget(stats) {
+  return checkGeometryBudget(stats, MAX_TRIANGLES, MAX_TEXTURE);
+}
+
+export function checkReleaseGlb(glb) {
+  const issues = checkNodes(glb.json);
+  return issues.length ? issues : checkBudget(measureGlb(glb, true));
+}
+
+/** @param {Buffer} bytes @returns {string[]} */
+export function checkDecorGlb(bytes) {
+  if (bytes.length > MAX_DECOR_BYTES) {
+    return ['GLB byte size ' + bytes.length + ' exceeds ' + MAX_DECOR_BYTES + '.'];
+  }
+  try {
+    const glb = readGlb(bytes);
+    const issues = checkNodes(glb.json);
+    return issues.length ? issues : checkGeometryBudget(measureGlb(glb, true), MAX_DECOR_TRIANGLES, MAX_DECOR_TEXTURE);
+  } catch {
+    return ['Invalid GLB or unsupported texture dimensions.'];
+  }
+}
+
+function optimizeArgs(input, output, textureLimit) {
   return ['--yes', '@gltf-transform/cli@4.5.1', 'optimize', input, output,
-    '--compress', 'meshopt', '--texture-compress', 'webp', '--texture-size', String(MAX_TEXTURE)];
+    '--compress', 'meshopt', '--texture-compress', 'webp', '--texture-size', String(textureLimit)];
+}
+
+function isDecorInput(file, decorDirectory) {
+  const extension = extname(file);
+  return dirname(file) === decorDirectory || (extension.toLowerCase() === '.glb'
+    && isDecorModelId(basename(file, extension).replace(/^decor-/i, '')));
+}
+
+const interactiveNames = ROOM_OBJECTS.map(({ model }) => model + '.glb');
+const decorNames = [...new Set(DECOR_LAYOUT.map(({ model }) => 'decor-' + model + '.glb'))];
+const identityOptions = { bigint: true, throwIfNoEntry: false };
+
+function sameFile(left, right) {
+  return left && right && left.dev === right.dev && left.ino === right.ino;
+}
+
+function matchesRegistryFile(source, directory, names) {
+  return source && names.some((name) => sameFile(source, statSync(join(directory, name), identityOptions)));
 }
 
 async function main(args) {
-  const usage = 'Usage: node scripts/room-assets.mjs <input.glb> [--out src/room/models/<id>.glb] [--dry-run]';
+  const usage = 'Usage: node scripts/room-assets.mjs <input.glb> [--out src/room/models/<id>.glb | --out src/room/models/decor/decor-<id>.glb] [--dry-run]';
   let options;
   try {
     options = parseArgs({ args, allowPositionals: true, options: {
@@ -212,25 +259,44 @@ async function main(args) {
     throw new Error(usage);
   }
   const input = resolve(positionals[0]);
-  const models = fileURLToPath(new URL('../src/room/models', import.meta.url));
-  const filename = basename(values.out ?? input);
-  const extension = extname(filename);
-  if (extension !== '.glb' || !getObject(basename(filename, extension))) {
-    throw new Error('Output must be named <room registry id>.glb.');
+  const models = join(realpathSync(fileURLToPath(new URL('../src/room', import.meta.url))), 'models');
+  const decorDirectory = join(models, 'decor');
+  if ([models, decorDirectory].some((path) => lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink())) {
+    throw new Error('A standard models group directory is a symlink.');
   }
+  const filename = basename(values.out ?? input);
   const requestedOutput = values.out === undefined ? join(models, filename) : resolve(values.out);
   const directory = realpathSync(dirname(requestedOutput));
-  if (directory !== realpathSync(models)) {
-    throw new Error('Output must stay in src/room/models/.');
+  const decor = directory === decorDirectory && values.out !== undefined;
+  if (decor) {
+    const id = filename.match(/^decor-(.+)\.glb$/)?.[1];
+    if (!id || !isDecorModelId(id)) throw new Error('Decor output must be named decor-<decor registry id>.glb.');
+  } else {
+    if (directory !== models) throw new Error('Output must stay in its src/room/models/ group.');
+    if (extname(filename) !== '.glb' || !getObject(basename(filename, '.glb'))) {
+      throw new Error('Output must be named <room registry id>.glb.');
+    }
   }
   const output = join(directory, filename);
-  const sourceStat = statSync(input, { bigint: true, throwIfNoEntry: false });
-  const outputStat = statSync(output, { bigint: true, throwIfNoEntry: false });
-  if (output === input || (sourceStat && outputStat && sourceStat.dev === outputStat.dev && sourceStat.ino === outputStat.ino)) {
+  if (lstatSync(output, { throwIfNoEntry: false })?.isSymbolicLink() && dirname(realpathSync(output)) !== directory) {
+    throw new Error('Output symlink must stay in its models directory.');
+  }
+  const sourceStat = statSync(input, identityOptions);
+  if (decor && matchesRegistryFile(sourceStat, models, interactiveNames)) {
+    throw new Error('Interactive input requires an output in the interactive registry.');
+  }
+  if (!decor && (isDecorInput(input, decorDirectory)
+    || (sourceStat && isDecorInput(realpathSync(input), decorDirectory))
+    || matchesRegistryFile(sourceStat, decorDirectory, decorNames))) {
+    throw new Error('Decor input requires a decor output outside the interactive registry.');
+  }
+  const outputStat = statSync(output, identityOptions);
+  if (output === input || sameFile(sourceStat, outputStat)) {
     throw new Error('Input and output must be different files.');
   }
+  const textureLimit = decor ? MAX_DECOR_TEXTURE : MAX_TEXTURE;
   if (values['dry-run']) {
-    console.log(['npx', ...optimizeArgs('<input.glb>', '<output.glb>')].join(' '));
+    console.log(['npx', ...optimizeArgs('<input.glb>', '<output.glb>', textureLimit)].join(' '));
     return;
   }
 
@@ -238,13 +304,15 @@ async function main(args) {
   try {
     // Chỉ thay đích sau khi tệp nén đạt ngân sách.
     const optimized = join(temporary, filename);
-    const result = spawnSync('npx', optimizeArgs(input, optimized), { stdio: 'ignore' });
+    const result = spawnSync('npx', optimizeArgs(input, optimized, textureLimit), { stdio: 'ignore' });
     if (result.error || result.status !== 0) {
       throw new Error('GLB optimizer failed (' + (result.error?.code ?? result.status ?? result.signal) + ').');
     }
-    const stats = parseGlbStats(await readFile(optimized));
-    const violations = checkBudget(stats);
+    const bytes = await readFile(optimized);
+    const interactiveStats = decor ? null : parseGlbStats(bytes);
+    const violations = interactiveStats ? checkBudget(interactiveStats) : checkDecorGlb(bytes);
     if (violations.length) throw new Error(violations.join(' '));
+    const stats = interactiveStats ?? measureGlb(readGlb(bytes), true);
     await rename(optimized, output);
     console.log(filename + ' passed: ' + stats.triangles + ' triangles, max texture ' + stats.maxTexture + ' px.');
   } finally {

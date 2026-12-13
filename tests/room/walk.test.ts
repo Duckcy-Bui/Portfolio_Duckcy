@@ -117,6 +117,40 @@ describe('Walk controller', () => {
     expect(onSelect).toHaveBeenCalledExactlyOnceWith('theme-lamp');
   });
 
+  it.each(['touch', 'pen'])('blocks only the click from a %s tap that opened the Walk panel', (pointerType) => {
+    const { look, onSelect, pick } = fixture(true, { x: 1.5, z: -5.5, yaw: 0 });
+    const panel = document.querySelector<HTMLElement>('#room-panel')!;
+    const link = document.createElement('a');
+    link.href = '/';
+    panel.append(link);
+    const activate = vi.fn((event: Event) => event.preventDefault());
+    link.addEventListener('click', activate);
+    pick.mockReturnValue('cv');
+    onSelect.mockImplementation(() => { panel.hidden = false; });
+
+    pointer(look, 'pointerdown', 33, 320, 251, pointerType);
+    pointer(look, 'pointerup', 33, 320, 251, pointerType);
+    expect(onSelect).toHaveBeenCalledExactlyOnceWith('cv');
+    expect(panel.hidden).toBe(false);
+
+    const click = (type: string, id: number, detail = 1) => {
+      const event = Object.assign(new MouseEvent('click', { clientX: 320, clientY: 251, detail, cancelable: true, bubbles: true }), {
+        pointerType: type, pointerId: id,
+      });
+      link.dispatchEvent(event);
+      return event;
+    };
+    click('mouse', 1);
+    click('', -1, 0);
+    click(pointerType, 34);
+    expect(activate).toHaveBeenCalledTimes(3);
+    const generated = click(pointerType, 33);
+    expect(generated.defaultPrevented).toBe(true);
+    expect(activate).toHaveBeenCalledTimes(3);
+    click(pointerType, 33);
+    expect(activate).toHaveBeenCalledTimes(4);
+  });
+
   it('selects a visible object within reach, but shows Get closer for a distant one', () => {
     const { controller, stage, canvas, onSelect, pick, hint } = fixture(true);
     expect(hint.getAttribute('role')).toBe('status');
